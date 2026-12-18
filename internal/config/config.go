@@ -329,7 +329,8 @@ func Default() Config {
 			MaxParallelTools:       4,
 		},
 		Permissions: PermissionsConfig{
-			Mode: "auto",
+			Mode:            "auto",
+			AllowPrivateNet: true,
 			ProtectedPaths: []string{
 				"~/.ssh/**",
 				"~/.aws/**",

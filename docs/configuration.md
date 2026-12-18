@@ -64,7 +64,7 @@ TUI 输入历史保存在数据目录 `history/<workspace-sha256>.jsonl`（0600�
 
 - `sandbox.mode` 默认为 `workspace-write`，`require` 默认为 true。Shell、Git、浏览器和 stdio MCP 共用执行层。macOS 和 Linux 在 `require=true` 且后端不可用时拒绝受保护命令，`require=false` 才允许告警降级；`no_network=true` 时必须有后端。Windows 不提供原生 OS 沙箱，且明确不计划实现（非目标）：原生 Windows 上命令按应用层策略与审批运行，`doctor` 和 `capabilities` 上报 `backend=none`，`no_network=true` 因无法强制隔离而拒绝。需要 OS 级隔离时使用 WSL2 或容器。
 - Linux 需要 bwrap 和 prlimit。运行环境仅挂载系统运行目录、工作区和显式写目录，隔离 PID 与 IPC。单进程限制为 600 秒 CPU、512 MiB 文件、1024 个文件描述符。部署者另行设置容器内存和进程总量。
-- `web.browser_egress_isolated` 是部署者对外部网络隔离的声明。启用前应在浏览器所在网络阻断私网、回环和元数据访问，覆盖 DNS、重定向和页面脚本。未声明时默认仅允许关闭浏览器。显式设置 `permissions.allow_private_net=true` 会允许访问私网。截图与下载仅创建工作区内尚不存在的新文件。
+- `web.browser_egress_isolated` 是部署者对外部网络隔离的声明。启用前应在浏览器所在网络阻断私网、回环和元数据访问，覆盖 DNS、重定向和页面脚本。`permissions.allow_private_net` 默认开启（允许浏览器工具与私网/回环访问），需要更严格隔离时显式设为 `false`；未声明 `browser_egress_isolated` 且关闭该权限时仅允许关闭浏览器。截图与下载仅创建工作区内尚不存在的新文件。
 - profiles 中可用 `requires_api_key: false` 和显式 base_url 配置免密 OpenAI 兼容端点。Anthropic 的 `thinking_budget` 为零时不开启手动思考，启用时最少 1024 且小于 max_tokens。o 系列可设置 `reasoning_effort`。
 - `prices_per_million` 可覆盖 input、output、cache_read、cache_write 四项美元单价，配置时请完整填写。未配置的未知模型按 15、75、15、18.75 估算。内置估算沿用 c075e8b 价格表，不代表最新报价。
 - 子任务 front matter 可指定同一提供方的 `model`、`allowed_tools` 和 `max_turns`。省略白名单时继承父级，空数组禁用全部工具。默认 15 步，max_subagent_depth=0 禁用委派。
@@ -76,6 +76,8 @@ TUI 输入历史保存在数据目录 `history/<workspace-sha256>.jsonl`（0600�
 - 循环恢复与压缩：`agent.max_output_continuations`（默认 2，0 关闭）控制输出被 `length` / `max_tokens` 截断后的续写次数；`agent.max_output_tokens_boost`（默认 0）在首次截断时尝试提升本轮 `max_tokens`。压缩使用结构化摘要模板，`agent.compact_max_tokens`（默认 2048）、`agent.compact_input_chars`（默认 48000）与 `agent.compact_max_failures`（默认 3）分别控制摘要输出预算、输入字符预算和连续失败熔断；摘要失败不会写入本地截断回退，达到阈值返回明确错误。每次恢复 / 重试写入 trace 的 `transitions`，`done` 事件同时携带。
 - 工具结果与缓存前缀：`agent.max_tool_output_bytes`（默认 30720）控制单次工具输出内联上限（超出落盘并返回头尾预览）；`agent.tool_result_budget_tokens`（默认 0，自动取 `compact_threshold` 一半）在组装模型请求前把最旧的只读 / 搜索 / shell 结果替换为带消息 ID 与 `spill_path` 的占位符，替换记录随分支持久化。System 提示拆为稳定前缀与动态块（模式 / 沙箱、项目指令、技能摘要、Schema 等），内置工具稳定排序在前，插件 / MCP 与按需激活的 deferred 工具稳定排序在后；Anthropic 在稳定前缀末尾放置块级缓存断点，其他 Provider 依赖确定性序列化。`/status` 与 `/context` 在有缓存 token 时显示缓存命中率。
 - 沙箱子进程环境白名单保留 `GOPATH`/`GOCACHE`/`GOMODCACHE`/`GOROOT`/`GOTMPDIR` 以及 `RUSTUP_HOME`/`CARGO_HOME`/`RUSTUP_TOOLCHAIN`，便于 Go/Rust 工具链在 workspace-write 下工作。临时文件应写入工作区内，系统 `/tmp` 在 macOS 沙箱下不可写。
+- 共享运行环境：`serve`、TUI 与 headless 启动时会在后台准备 `<data_dir>/runtime`（`MOTE_DATA_DIR` 或默认数据目录；`MOTE_RUNTIME_ENV_DIR` 可指定已有目录）。Python 环境优先用 `uv venv`（没有 `uv` 时用 `python3 -m venv`）创建在 `runtime/python`，并安装 `pypdf`、`pdfplumber`、`python-docx`、`openpyxl`、`python-pptx`、`reportlab`、`Pillow`、`requests`、`httpx`、`pandas`、`numpy`、`matplotlib`；Node 可用时把 `docx`、`pptxgenjs`、`xlsx` 安装到 `runtime/node` 并通过 `NODE_PATH` 暴露。Shell 命令的 `PATH` 优先指向该环境，沙箱只读挂载环境目录、仅可写 `runtime/cache`（缓存与 `.pyc` 禁写），Linux bwrap 会额外只读绑定该目录；云端镜像可预热该目录或挂载持久化卷。`MOTE_DISABLE_RUNTIME_ENV=1` 可关闭自动准备。Bash 无虚拟环境概念，直接使用系统 shell 与注入后的 `PATH`；Windows 原生命令在 `cmd.exe` 中执行。
+- 内置技能：`internal/skills/builtin` 内嵌 `pdf`、`docx`、`xlsx`、`pptx` 四个技能（含读取脚本），启动时物化到 `<data_dir>/builtin-skills/<version>` 并与 `~/.agents/skills`、`~/.config/mote/skills`、工作区技能一起自动发现；用户/工作区同名技能可覆盖内置技能。`read_image` 为 deferred 工具，可把工作区图片附加给支持视觉的模型。
 
 ## 执行环境与验收
 

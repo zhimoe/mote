@@ -133,3 +133,28 @@ func TestDocumentedDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateNetDefaultAndOptOut(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"permissions":{"mode":"auto"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Load(t.TempDir(), path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Permissions.AllowPrivateNet {
+		t.Fatal("allow_private_net should default to true when omitted")
+	}
+	if err := os.WriteFile(path, []byte(`{"permissions":{"mode":"auto","allow_private_net":false}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err = Load(t.TempDir(), path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Permissions.AllowPrivateNet {
+		t.Fatal("explicit allow_private_net=false must be respected")
+	}
+}

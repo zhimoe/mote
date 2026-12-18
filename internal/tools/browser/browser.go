@@ -112,7 +112,7 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			}
 
 			if !allowPrivate && !cfg.BrowserEgressIsolated && action != "close" {
-				return "", fmt.Errorf("browser requires externally enforced network isolation (web.browser_egress_isolated) or explicit allow_private_net")
+				return "", fmt.Errorf("browser network access is disabled by Mote policy: enable permissions.allow_private_net in Mote config (MoteBench: 设置 → 权限与沙箱 → 允许访问私有网络和浏览器), or set web.browser_egress_isolated=true only when the host enforces browser egress isolation externally. Passing allow_private_net as a browser tool argument has no effect")
 			}
 			closeArgs := append(cmdArgs[:len(cmdArgs):len(cmdArgs)], "close")
 			var staged, deliverTarget string
