@@ -12,7 +12,7 @@ import (
 )
 
 func TestEnvironmentPreservesToolchainVars(t *testing.T) {
-	for _, key := range []string{"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOTMPDIR", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN"} {
+	for _, key := range []string{"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOTMPDIR", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN", "AGENT_BROWSER_EXECUTABLE_PATH"} {
 		t.Setenv(key, "keep-"+key)
 	}
 	env := Environment()
@@ -22,7 +22,7 @@ func TestEnvironmentPreservesToolchainVars(t *testing.T) {
 			got[entry[:i]] = entry[i+1:]
 		}
 	}
-	for _, key := range []string{"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOTMPDIR", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN"} {
+	for _, key := range []string{"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOTMPDIR", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN", "AGENT_BROWSER_EXECUTABLE_PATH"} {
 		if got[key] != "keep-"+key {
 			t.Fatalf("Environment() missing preserved %s=%q (got %q)", key, "keep-"+key, got[key])
 		}

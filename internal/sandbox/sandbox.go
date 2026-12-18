@@ -26,10 +26,56 @@ type Status struct {
 
 // Sandbox wraps child processes in an OS-level sandbox (macOS Seatbelt or Linux bwrap).
 type Sandbox struct {
-	Cfg       config.SandboxConfig
-	Workspace string
-	detectFn  func() Status // optional override for testing
-	warnOnce  sync.Once
+	Cfg          config.SandboxConfig
+	Workspace    string
+	detectFn     func() Status // optional override for testing
+	warnOnce     sync.Once
+	extraEnv     []string
+	readOnlyDirs []string
+	writableDirs []string
+	waitEnv      func(context.Context)
+}
+
+// SetRuntimeEnv configures environment overrides and extra visible
+// directories for the managed Python/Node runtime environment.
+func (s *Sandbox) SetRuntimeEnv(extraEnv, readOnlyDirs, writableDirs []string, wait func(context.Context)) {
+	if s == nil {
+		return
+	}
+	s.extraEnv = append([]string(nil), extraEnv...)
+	s.readOnlyDirs = append([]string(nil), readOnlyDirs...)
+	s.writableDirs = append([]string(nil), writableDirs...)
+	s.waitEnv = wait
+}
+
+// WaitRuntimeEnv blocks until shared runtime provisioning settles (or ctx ends).
+func (s *Sandbox) WaitRuntimeEnv(ctx context.Context) {
+	if s != nil && s.waitEnv != nil {
+		s.waitEnv(ctx)
+	}
+}
+
+// MergeEnvironment applies extra assignments over a base environment, replacing
+// duplicate keys (case-insensitively on Windows) instead of duplicating them.
+func MergeEnvironment(base, extra []string) []string {
+	keyOf := func(entry string) string {
+		k, _, _ := strings.Cut(entry, "=")
+		if runtime.GOOS == "windows" {
+			k = strings.ToUpper(k)
+		}
+		return k
+	}
+	overrides := make(map[string]bool, len(extra))
+	for _, entry := range extra {
+		overrides[keyOf(entry)] = true
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, entry := range base {
+		if !overrides[keyOf(entry)] {
+			out = append(out, entry)
+		}
+	}
+	return append(out, extra...)
 }
 
 func New(workspace string, cfg config.SandboxConfig) *Sandbox {
@@ -102,7 +148,7 @@ func (s *Sandbox) Command(ctx context.Context, name string, args ...string) (*ex
 	}
 	cmd, err := s.command(ctx, name, args...)
 	if err == nil {
-		cmd.Env = Environment()
+		cmd.Env = MergeEnvironment(Environment(), s.extraEnv)
 	}
 	return cmd, err
 }
@@ -116,6 +162,8 @@ func Environment() []string {
 		"HOMEDRIVE", "HOMEPATH", "PSModulePath",
 		"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOTMPDIR",
 		"RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
+		"AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROFILE", "AGENT_BROWSER_CDP",
+		"AGENT_BROWSER_AUTO_CONNECT", "AGENT_BROWSER_PIN_TAB", "AGENT_BROWSER_HEADED",
 	}
 	for _, k := range keys {
 		if v, ok := os.LookupEnv(k); ok {
@@ -194,6 +242,11 @@ func (s *Sandbox) buildSeatbeltProfile(mode string) string {
 				fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", abs)
 			}
 		}
+		for _, dir := range s.writableDirs {
+			if dir != "" {
+				fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", dir)
+			}
+		}
 	}
 	if mode == "workspace-write" && s.Workspace != "" {
 		writeSeatbeltGitMetadataDenies(&b, s.Workspace)
@@ -243,6 +296,18 @@ func (s *Sandbox) buildBwrapArgs(mode, name string, args []string) []string {
 			flag = "--bind"
 		}
 		out = append(out, flag, s.Workspace, s.Workspace)
+	}
+	for _, dir := range s.readOnlyDirs {
+		if dir != "" {
+			out = append(out, "--ro-bind-try", dir, dir)
+		}
+	}
+	if mode == "workspace-write" {
+		for _, dir := range s.writableDirs {
+			if dir != "" {
+				out = append(out, "--bind-try", dir, dir)
+			}
+		}
 	}
 	for _, root := range s.Cfg.WriteRoots {
 		r := config.ExpandHome(root)
