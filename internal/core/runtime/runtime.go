@@ -19,6 +19,7 @@ import (
 	"github.com/zhimoe/mote/internal/mcp"
 	"github.com/zhimoe/mote/internal/plugins"
 	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/runtimeenv"
 	"github.com/zhimoe/mote/internal/sandbox"
 	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/skills"
@@ -46,6 +47,9 @@ type Options struct {
 	MaxUploadBytes int
 	HTTPClient     *http.Client
 	CustomProvider llm.Provider
+	// AutoProvisionEnv prepares the shared Python/Node runtime environment in
+	// the background (enabled by serve/TUI/headless entry points).
+	AutoProvisionEnv bool
 }
 
 // DoctorReport summarizes runtime health and capability checks.
@@ -80,6 +84,7 @@ type Runtime struct {
 	Redactor       *security.Redactor
 	Auditor        *security.Auditor
 	Sandbox        *sandbox.Sandbox
+	Env            *runtimeenv.Manager
 	Browsers       *browser.Manager
 	Shells         *coding.ShellManager
 	MCP            *mcp.Manager
@@ -232,6 +237,8 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	redactor := security.NewRedactor(creds.AllSecretValues()...)
 	pol := security.NewPolicyEngine(absWS, cfg.Permissions)
 	sb := sandbox.New(absWS, cfg.Sandbox)
+	envMgr := runtimeenv.New(cfg.DataDir)
+	sb.SetRuntimeEnv(envMgr.Env(), envMgr.ReadOnlyDirs(), envMgr.WritableDirs(), envMgr.Wait)
 	auditor := &security.Auditor{
 		Store:       st,
 		Redactor:    redactor,
@@ -266,10 +273,13 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	mcpMgr := mcp.NewManager(reg, sb, cfg.MCPServers)
 	mcpMgr.SetOAuthStore(mcp.NewOAuthStore(cfg.DataDir, absWS))
 	plugMgr := plugins.NewManager(cfg.Plugins, reg, absWS, trusted, nil)
-	skillsMgr := skills.Discover(absWS, cfg.SkillsDirs, trusted)
+	skillsMgr := skills.Discover(absWS, cfg.SkillsDirs, trusted, cfg.DataDir)
 	cmds := instructions.LoadCustomCommands(absWS, trusted)
 	subagents := instructions.LoadSubagentProfiles(absWS, trusted)
 	baseCtx, baseCancel := context.WithCancel(context.WithoutCancel(ctx))
+	if opts.AutoProvisionEnv {
+		envMgr.StartProvisioning(baseCtx)
+	}
 
 	rt := &Runtime{
 		Config:       cfg,
@@ -280,6 +290,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		Redactor:     redactor,
 		Auditor:      auditor,
 		Sandbox:      sb,
+		Env:          envMgr,
 		Shells:       shells,
 		MCP:          mcpMgr,
 		Plugins:      plugMgr,
@@ -298,7 +309,6 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		Provider:     prov,
 		ProviderName: provName,
 		Model:        prof.Model,
-		SystemPrompt: rt.buildSystemPrompt(),
 		Store:        st,
 		Registry:     reg,
 		Policy:       pol,
@@ -306,8 +316,6 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		Auditor:      auditor,
 		Plugins:      plugMgr,
 	})
-	stablePrompt, dynamicPrompt := rt.buildSystemPromptParts()
-	rt.Engine.SetSystemPromptParts(stablePrompt, dynamicPrompt)
 	rt.Engine.SetCheckpointSource(rt.contextCheckpoint)
 
 	if !opts.DisableTools {
@@ -325,6 +333,9 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		mcpMgr.ConnectAll(ctx)
 		mcpMgr.Monitor()
 	}
+	// Build the prompt after built-in/plugin/MCP registration so the generated
+	// tool guide reflects the tools that are actually active.
+	rt.refreshSystemPrompt()
 
 	return rt, nil
 }
@@ -411,7 +422,7 @@ func (r *Runtime) Reload(ctx context.Context) error {
 			}
 		}
 	}
-	newSkills := skills.Discover(ws, skillsDirs, trusted)
+	newSkills := skills.Discover(ws, skillsDirs, trusted, r.Config.DataDir)
 	newCmds := instructions.LoadCustomCommands(ws, trusted)
 	newSubagents := instructions.LoadSubagentProfiles(ws, trusted)
 
@@ -421,7 +432,6 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	r.Skills = newSkills
 	r.Commands = newCmds
 	r.Subagents = newSubagents
-	stablePrompt, dynamicPrompt := r.buildSystemPromptPartsLocked()
 	r.mu.Unlock()
 
 	if !r.disableTools {
@@ -431,6 +441,7 @@ func (r *Runtime) Reload(ctx context.Context) error {
 		}
 		r.skillTools = next
 	}
+	r.refreshSystemPrompt()
 	if hasMCP {
 		var failures []error
 		for _, st := range r.MCP.Reload(ctx) {
@@ -443,7 +454,6 @@ func (r *Runtime) Reload(ctx context.Context) error {
 			return errors.Join(failures...)
 		}
 	}
-	r.Engine.SetSystemPromptParts(stablePrompt, dynamicPrompt)
 	return nil
 }
 
@@ -453,6 +463,30 @@ func (r *Runtime) SubagentProfile(name string) (instructions.SubagentProfile, bo
 	defer r.mu.RUnlock()
 	p, ok := r.Subagents[name]
 	return p, ok
+}
+
+// RefreshSkills re-discovers skill directories and swaps in the updated skill
+// catalog and generated prompt summary without restarting the runtime.
+func (r *Runtime) RefreshSkills() {
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
+	r.mu.RLock()
+	ws := r.Config.Workspace
+	dirs := slices.Clone(r.Config.SkillsDirs)
+	trusted := r.Trusted
+	dataDir := r.Config.DataDir
+	r.mu.RUnlock()
+	next := skills.Discover(ws, dirs, trusted, dataDir)
+	r.mu.Lock()
+	r.Skills = next
+	r.mu.Unlock()
+	if !r.disableTools {
+		nextTools := next.Tools()
+		if err := r.Registry.ReplaceExtensions(r.skillTools, nextTools, len(next.List()) == 0); err == nil {
+			r.skillTools = nextTools
+		}
+	}
+	r.refreshSystemPrompt()
 }
 
 // ListSkills returns the current skill catalog.
@@ -503,6 +537,9 @@ func (r *Runtime) Close() error {
 		r.agentMu.Unlock()
 		r.agentWG.Wait()
 		r.closeTrees()
+	}
+	if r.Env != nil {
+		r.Env.Close()
 	}
 	if r.MCP != nil {
 		r.MCP.Close()

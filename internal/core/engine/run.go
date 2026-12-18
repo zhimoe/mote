@@ -203,10 +203,10 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	}
 	turnCtx = context.WithValue(turnCtx, stateKey{}, state)
 	if state.Mode == "plan" || in.AskHook != nil {
-		e.turnRegistry(turnCtx).Activate(turnCtx, "update_plan")
+		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "update_plan")
 	}
 	if in.AskHook != nil {
-		e.turnRegistry(turnCtx).Activate(turnCtx, "ask_question")
+		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "ask_question")
 	}
 	send(protocol.EventTurnStart, map[string]any{
 		"provider": provName,

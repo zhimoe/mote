@@ -193,7 +193,9 @@ func runTUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		printTUIHelp(stdout)
 		return 0
 	}
-	rt, err := runtime.New(ctx, parsed.toRuntimeOptions())
+	tuiOpts := parsed.toRuntimeOptions()
+	tuiOpts.AutoProvisionEnv = true
+	rt, err := runtime.New(ctx, tuiOpts)
 	if err != nil {
 		fmt.Fprintf(stderr, "init error: %v\n", err)
 		return 1
@@ -244,7 +246,9 @@ func runHeadless(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return 2
 	}
 
-	rt, err := runtime.New(ctx, parsed.toRuntimeOptions())
+	headlessOpts := parsed.toRuntimeOptions()
+	headlessOpts.AutoProvisionEnv = true
+	rt, err := runtime.New(ctx, headlessOpts)
 	if err != nil {
 		fmt.Fprintf(stderr, "init error: %v\n", err)
 		return 1
@@ -386,6 +390,7 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	opts := cf.toRuntimeOptions()
 	opts.EnableFiles = *enableFiles
 	opts.MaxUploadBytes = *uploadLimit
+	opts.AutoProvisionEnv = true
 	rt, err := runtime.New(serveCtx, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "init error: %v\n", err)

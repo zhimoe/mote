@@ -54,6 +54,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSkills(w http.ResponseWriter, _ *http.Request) {
+	s.rt.RefreshSkills()
 	writeJSON(w, http.StatusOK, map[string]any{"skills": s.rt.ListSkills()})
 }
 

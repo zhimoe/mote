@@ -408,7 +408,7 @@ func (e *Engine) EstimateContext(ctx context.Context, sid string, allowed []stri
 	system += "\n\n" + runtimePromptBlock(mode, e.cfg.Sandbox.Mode, false)
 	scope := tools.WithScope(ctx, sid, allowed)
 	if mode == "plan" {
-		e.registry.Activate(scope, "update_plan")
+		e.registry.ActivateTurn(scope, "update_plan")
 	}
 	specs := e.registry.SpecsFor(scope)
 	var chat, results int

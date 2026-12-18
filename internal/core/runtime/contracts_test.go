@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -200,5 +201,143 @@ func TestDefaultDeferredToolsAndActivation(t *testing.T) {
 	planSpecs := provider.requests[len(provider.requests)-1].Tools
 	if !hasTool(planSpecs, "update_plan") || !hasTool(planSpecs, "ask_question") {
 		t.Fatalf("expected plan + interactive turn to activate update_plan and ask_question")
+	}
+}
+
+func TestSystemPromptIncludesGeneratedToolGuideAndSkillPolicy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MOTE_CONFIG_DIR", dir)
+	t.Setenv("MOTE_DATA_DIR", filepath.Join(dir, "data"))
+	provider := &capturingProvider{}
+	rt, err := New(t.Context(), Options{
+		Workspace: dir, InMemoryStore: true, DisableMCP: true,
+		ApprovalMode: "auto", CustomProvider: provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	if _, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "s1", Prompt: "hello"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	sys := provider.requests[len(provider.requests)-1].System
+	for _, want := range []string{
+		"<tools>", "- read_file: Read a file with line numbers", "- grep: Search file contents", "- tool_search: Search and activate deferred",
+		"Additional tools may be available", "<tool_rules>", "Use read_file instead of cat/head/sed",
+		"<skills>", "<available_skills>", "<name>pdf</name>", "load_skill",
+		"call tool_search to find and activate", "Activated tools stay available for this session",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("system prompt missing %q:\n%s", want, sys)
+		}
+	}
+	for _, unwanted := range []string{
+		"tool_search to load deferred tools (read_image",
+		"Use tool_search for apply_patch",
+	} {
+		if strings.Contains(sys, unwanted) {
+			t.Fatalf("system prompt still has hard-coded deferred list %q:\n%s", unwanted, sys)
+		}
+	}
+	searchTool, ok := rt.Registry.Get("tool_search")
+	if !ok {
+		t.Fatal("tool_search missing")
+	}
+	for _, unwanted := range []string{"browser", "git_log", "read_image"} {
+		if strings.Contains(searchTool.Description(), unwanted) {
+			t.Fatalf("tool_search description hard-codes %q: %s", unwanted, searchTool.Description())
+		}
+	}
+}
+
+type searchThenTextProvider struct {
+	requests []llm.Request
+}
+
+func (p *searchThenTextProvider) Name() string { return "mock" }
+func (p *searchThenTextProvider) Stream(_ context.Context, r llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+	p.requests = append(p.requests, r)
+	if len(p.requests) == 1 {
+		return llm.Response{ToolCalls: []protocol.ToolCall{{ID: "search", Name: "tool_search", Arguments: map[string]any{"query": "read_image"}}}}, nil
+	}
+	return llm.Response{Text: "ok"}, nil
+}
+
+func TestToolSearchActivationPersistsAcrossTurnsInSession(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MOTE_CONFIG_DIR", dir)
+	provider := &searchThenTextProvider{}
+	rt, err := New(t.Context(), Options{
+		Workspace: dir, InMemoryStore: true, DisableMCP: true,
+		ApprovalMode: "auto", CustomProvider: provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	hasTool := func(req llm.Request, name string) bool {
+		for _, spec := range req.Tools {
+			if spec.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	// First request declares the deferred read_image? No: tool_search runs and
+	// activates it for the next model call within the same turn.
+	if _, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "s-sticky", Prompt: "find image tool"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Second step in the first turn is the last request of the turn; read_image should now be declared.
+	if len(provider.requests) < 2 || !hasTool(provider.requests[1], "read_image") {
+		t.Fatalf("tool_search did not activate read_image within turn: %d requests", len(provider.requests))
+	}
+	// Next turn in the same session keeps the activation.
+	if _, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "s-sticky", Prompt: "second turn"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if last := provider.requests[len(provider.requests)-1]; !hasTool(last, "read_image") {
+		t.Fatalf("session activation was lost on the next turn")
+	}
+	// A different session does not inherit it.
+	if _, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "s-other", Prompt: "other session"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if last := provider.requests[len(provider.requests)-1]; hasTool(last, "read_image") {
+		t.Fatalf("activation leaked into another session")
+	}
+}
+
+func TestSystemPromptIncludesSearchToolAvailability(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MOTE_CONFIG_DIR", dir)
+	toolsDir := t.TempDir()
+	for _, name := range []string{"rg", "fd"} {
+		exe := name
+		if goruntime.GOOS == "windows" {
+			exe += ".exe"
+		}
+		if err := os.WriteFile(filepath.Join(toolsDir, exe), []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("MOTE_TOOLS_DIR", toolsDir)
+	provider := &capturingProvider{}
+	rt, err := New(t.Context(), Options{
+		Workspace: dir, InMemoryStore: true, DisableMCP: true,
+		ApprovalMode: "auto", CustomProvider: provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	if _, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "s1", Prompt: "hello"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	sys := provider.requests[len(provider.requests)-1].System
+	for _, want := range []string{"<runtime_environment>", "# Local search tools", "`rg`", "`fd`", "Built-in grep/glob tools remain the default"} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("prompt missing search tool note %q:\n%s", want, sys)
+		}
 	}
 }

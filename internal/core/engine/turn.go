@@ -121,6 +121,9 @@ func paired(history []protocol.Message) []protocol.Message {
 }
 
 func (e *Engine) ForgetSession(id string) {
+	if e.registry != nil {
+		e.registry.ClearSession(id)
+	}
 	e.mu.Lock()
 	delete(e.sessions, id)
 	e.mu.Unlock()
