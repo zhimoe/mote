@@ -20,9 +20,20 @@ func (r *Runtime) registerAgentTools() {
 		if name == "wait_agent" {
 			props["timeout_ms"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 120000}
 		}
+		snippets := map[string]string{
+			"agent_changes": "Preview an isolated child's changes and get a review digest",
+			"merge_agent":   "Merge reviewed child changes into the current workspace",
+			"list_agents":   "List child agent IDs, status, and pending questions",
+			"wait_agent":    "Wait for a child agent to finish or ask a question",
+			"ask_parent":    "Ask the parent for clarification (background subagents)",
+			"answer_agent":  "Reply to a pending child agent question",
+			"send_agent":    "Send a follow-up message to an idle child agent",
+			"cancel_agent":  "Cancel a running child agent",
+		}
 		r.Registry.MustRegister(&tools.FuncTool{
 			ToolName: name, ToolDesc: desc, Risk: risk, IsTainted: true,
-			ToolParams: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}, ExecuteFn: fn,
+			PromptSnippet: snippets[name],
+			ToolParams:    map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}, ExecuteFn: fn,
 		})
 	}
 	arg := func(args map[string]any, key string) string { v, _ := args[key].(string); return v }

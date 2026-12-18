@@ -87,6 +87,7 @@ func (r *Runtime) Upload(ctx context.Context, sid, name string, data []byte) (pr
 func (r *Runtime) registerArtifactTool() {
 	r.Registry.MustRegister(&tools.FuncTool{
 		ToolName: "publish_artifact", ToolDesc: "Publish a generated workspace file for download in the current Web session. Call after creating a requested deliverable.",
+		PromptSnippet: "Publish a generated workspace file as a session artifact", PromptGuidelines: []string{"Call publish_artifact for requested deliverables (reports, PDFs, spreadsheets, decks, images, archives) so they appear in Artifacts."},
 		Risk: protocol.RiskWrite, ToolParams: map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
 		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
 			p, _ := args["path"].(string)

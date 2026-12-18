@@ -3,6 +3,7 @@ package coding
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -140,7 +141,8 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 	}
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "read_file",
+		ToolName:      "read_file",
+		PromptSnippet: "Read a file with line numbers and optional line range", PromptGuidelines: []string{"Use read_file instead of cat/head/sed; for large files continue with start_line/end_line.", "Batch independent read_file calls with glob/grep in parallel."},
 		ToolDesc: "Read a file with line numbers. Supports optional start_line and end_line (1-based).",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -202,7 +204,66 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "write_file",
+		ToolName:      "read_image",
+		PromptSnippet: "Read a workspace image and attach it for viewing", PromptGuidelines: []string{"Use read_image to inspect screenshots or images instead of guessing from bytes."},
+		ToolDesc: "Read a workspace image file (PNG, JPEG, GIF, WebP, BMP) and attach it to the conversation so you can see it. Use this instead of guessing image contents from file bytes.",
+		ToolParams: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path": map[string]any{"type": "string", "description": "Image path (relative to workspace or absolute)"},
+			},
+			"required": []string{"path"},
+		},
+		Risk:     protocol.RiskRead,
+		Parallel: true,
+		OutputFn: func(_ context.Context, args map[string]any) (tools.Output, error) {
+			p, _ := args["path"].(string)
+			root, err := os.OpenRoot(ws)
+			if err != nil {
+				return tools.Output{}, err
+			}
+			defer closeRoot(root)
+			rel, err := workspace.Relative(ws, p)
+			if err != nil {
+				return tools.Output{}, err
+			}
+			mime := ""
+			switch strings.ToLower(filepath.Ext(rel)) {
+			case ".png":
+				mime = "image/png"
+			case ".jpg", ".jpeg":
+				mime = "image/jpeg"
+			case ".gif":
+				mime = "image/gif"
+			case ".webp":
+				mime = "image/webp"
+			case ".bmp":
+				mime = "image/bmp"
+			default:
+				return tools.Output{}, fmt.Errorf("unsupported image type %q (use png, jpeg, gif, webp, or bmp)", filepath.Ext(rel))
+			}
+			const maxImageBytes = 8 << 20
+			img, err := workspace.ReadLimited(root, rel, maxImageBytes)
+			if err != nil {
+				return tools.Output{}, err
+			}
+			if !img.Exists {
+				return tools.Output{}, fmt.Errorf("%s: %w", p, os.ErrNotExist)
+			}
+			return tools.Output{
+				Text: fmt.Sprintf("Attached image %s (%d bytes, %s).", p, len(img.Data), mime),
+				Images: []protocol.ImageAttachment{{
+					MIMEType: mime,
+					Data:     base64.StdEncoding.EncodeToString(img.Data),
+					Path:     filepath.ToSlash(rel),
+				}},
+			}, nil
+		},
+	})
+
+	reg.MustRegister(&tools.FuncTool{
+		ToolName:      "write_file",
+		PromptSnippet: "Create or overwrite a file with full content", PromptGuidelines: []string{"Use write_file for new files or complete rewrites; prefer edit_file for small changes."},
 		ToolDesc: "Create or overwrite a file with the given content.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -252,7 +313,8 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "edit_file",
+		ToolName:      "edit_file",
+		PromptSnippet: "Replace exact text in an existing file", PromptGuidelines: []string{"Use edit_file for targeted changes; keep target text unique and batch nearby edits in one call."},
 		ToolDesc: "Replace exact text target with replacement in an existing file.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -320,7 +382,8 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "delete_file",
+		ToolName:      "delete_file",
+		PromptSnippet: "Delete a workspace file", PromptGuidelines: []string{"Confirm the path before deleting; do not delete files outside the task scope."},
 		ToolDesc: "Delete a file from the workspace.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -350,7 +413,8 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "move_file",
+		ToolName:      "move_file",
+		PromptSnippet: "Move or rename a workspace file", PromptGuidelines: []string{"Prefer move_file over shell mv for workspace paths."},
 		ToolDesc: "Move or rename a file.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -415,7 +479,8 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "list_dir",
+		ToolName:      "list_dir",
+		PromptSnippet: "List entries in a directory", PromptGuidelines: []string{"Use glob to find files by pattern; use list_dir for a quick directory overview."},
 		ToolDesc: "List entries in a directory.",
 		ToolParams: map[string]any{
 			"type": "object",

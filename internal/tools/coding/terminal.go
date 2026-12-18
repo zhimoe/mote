@@ -137,8 +137,9 @@ func (m *ShellManager) WriteInput(ctx context.Context, owner, id, data string, e
 
 func registerInput(reg *tools.Registry, m *ShellManager) {
 	reg.MustRegister(&tools.FuncTool{ToolName: "write_stdin", Risk: protocol.RiskExec,
-		ToolDesc:   "Send exact text (include newline to submit) or EOF to an owned interactive background command. Do not send credentials.",
-		ToolParams: map[string]any{"type": "object", "properties": map[string]any{"job_id": map[string]any{"type": "string"}, "text": map[string]any{"type": "string"}, "eof": map[string]any{"type": "boolean"}}, "required": []string{"job_id", "text"}},
+		PromptSnippet: "Send input or EOF to an interactive background job",
+		ToolDesc:      "Send exact text (include newline to submit) or EOF to an owned interactive background command. Do not send credentials.",
+		ToolParams:    map[string]any{"type": "object", "properties": map[string]any{"job_id": map[string]any{"type": "string"}, "text": map[string]any{"type": "string"}, "eof": map[string]any{"type": "boolean"}}, "required": []string{"job_id", "text"}},
 		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
 			eof, _ := args["eof"].(bool)
 			if err := m.WriteInput(ctx, tools.SessionID(ctx), stringArg(args, "job_id"), stringArg(args, "text"), eof); err != nil {

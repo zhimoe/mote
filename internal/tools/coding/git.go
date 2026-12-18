@@ -59,18 +59,20 @@ func RegisterGitAndPlan(reg *tools.Registry, opts Options) {
 	}
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName:   "git_status",
-		ToolDesc:   "Show working tree git status.",
-		ToolParams: map[string]any{"type": "object", "properties": map[string]any{}},
-		Risk:       protocol.RiskRead,
-		Parallel:   true,
+		ToolName:      "git_status",
+		ToolDesc:      "Show working tree git status.",
+		PromptSnippet: "Show working tree git status",
+		ToolParams:    map[string]any{"type": "object", "properties": map[string]any{}},
+		Risk:          protocol.RiskRead,
+		Parallel:      true,
 		ExecuteFn: func(ctx context.Context, _ map[string]any) (string, error) {
 			return runGit(ctx, "status", "--short", "--branch")
 		},
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "git_diff",
+		ToolName:      "git_diff",
+		PromptSnippet: "Show git diff, optionally staged or scoped to a path", PromptGuidelines: []string{"Use git_diff to review changes; use apply_patch for multi-file edits."},
 		ToolDesc: "Show git diff (optionally staged or for a specific path).",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -101,8 +103,9 @@ func RegisterGitAndPlan(reg *tools.Registry, opts Options) {
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "git_log",
-		ToolDesc: "Show recent git commits.",
+		ToolName:      "git_log",
+		PromptSnippet: "Show recent git commits",
+		ToolDesc:      "Show recent git commits.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -118,7 +121,8 @@ func RegisterGitAndPlan(reg *tools.Registry, opts Options) {
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "git_commit",
+		ToolName:      "git_commit",
+		PromptSnippet: "Commit staged changes or explicit paths", PromptGuidelines: []string{"Use git_commit only after reviewing changes and running relevant checks."},
 		ToolDesc: "Commit staged changes only. With paths, stage and commit only those literal workspace paths.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -164,7 +168,8 @@ func RegisterGitAndPlan(reg *tools.Registry, opts Options) {
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "update_plan",
+		ToolName:      "update_plan",
+		PromptSnippet: "Maintain a live step checklist for multi-step work",
 		ToolDesc: "Shows the user a live checklist of the steps you are carrying out.\n\n" +
 			"When to use:\n" +
 			"- Call it once you have committed to an ordered list of 3 to 12 distinct steps for the current request, whether from an approved plan, a list the user gave you, a skill's procedure, or steps you worked out yourself.\n" +

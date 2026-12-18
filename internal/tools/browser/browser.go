@@ -60,8 +60,9 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 	}
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "browser",
-		ToolDesc: "Automate a headless browser via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, click, fill, type, press, download, screenshot, get_text, eval, wait, back, reload, close. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled.",
+		ToolName:      "browser",
+		PromptSnippet: "Automate a headless browser via agent-browser", PromptGuidelines: []string{"Use browser only when web_fetch cannot handle interactive pages; requires network permission."},
+		ToolDesc: "Automate a headless browser via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, click, fill, type, press, download, screenshot, get_text, eval, wait, back, reload, close. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Requires permissions.allow_private_net=true in Mote config (or externally enforced browser egress isolation); there is no per-call allow_private_net argument.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

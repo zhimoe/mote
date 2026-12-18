@@ -162,6 +162,7 @@ func patchChanges(root *os.Root, patch string) ([]workspace.Change, error) {
 func registerPatch(reg *tools.Registry, opts Options, mu *sync.Mutex) {
 	reg.MustRegister(&tools.FuncTool{
 		ToolName: "apply_patch", Risk: protocol.RiskWrite,
+		PromptSnippet: "Apply a unified diff to one or more workspace files", PromptGuidelines: []string{"Use apply_patch for multi-file changes after loading it via tool_search; keep diffs minimal and exact."},
 		ToolDesc:   "Apply a unified UTF-8 diff to one or more files in a single batch. Use --- a/path, +++ b/path, numbered @@ hunks and exact context. /dev/null creates or deletes. No renames or binary changes.",
 		ToolParams: map[string]any{"type": "object", "properties": map[string]any{"patch": map[string]any{"type": "string"}}, "required": []string{"patch"}},
 		PreviewFn:  func(args map[string]any) string { return stringArg(args, "patch") },

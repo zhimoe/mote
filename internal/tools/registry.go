@@ -54,21 +54,41 @@ type StructuredTool interface {
 	ExecuteOutput(context.Context, map[string]any) (Output, error)
 }
 type FuncTool struct {
-	OutputFn    func(context.Context, map[string]any) (Output, error)
-	ToolName    string
-	ToolDesc    string
-	ToolParams  map[string]any
-	Risk        string
-	Parallel    bool
-	IsTainted   bool
-	IsEgress    bool
-	SkipConfirm bool
-	PreviewFn   func(args map[string]any) string
-	ExecuteFn   func(ctx context.Context, args map[string]any) (string, error)
+	OutputFn      func(context.Context, map[string]any) (Output, error)
+	ToolName      string
+	ToolDesc      string
+	ToolParams    map[string]any
+	Risk          string
+	Parallel      bool
+	IsTainted     bool
+	IsEgress      bool
+	SkipConfirm   bool
+	PreviewFn     func(args map[string]any) string
+	ExecuteFn     func(ctx context.Context, args map[string]any) (string, error)
+	PromptSnippet string
+	// PromptGuidelines are short cross-tool usage rules listed in the system
+	// prompt only when this tool is active.
+	PromptGuidelines []string
 }
 
-func (f *FuncTool) Name() string               { return f.ToolName }
-func (f *FuncTool) Description() string        { return f.ToolDesc }
+// PromptMetadata is implemented by tools that contribute a compact snippet
+// and usage guidelines to the generated system prompt tool guide.
+type PromptMetadata interface {
+	PromptInfo() (snippet string, guidelines []string)
+}
+
+// PromptTool is one active tool's prompt-facing summary.
+type PromptTool struct {
+	Name       string
+	Snippet    string
+	Guidelines []string
+}
+
+func (f *FuncTool) Name() string        { return f.ToolName }
+func (f *FuncTool) Description() string { return f.ToolDesc }
+func (f *FuncTool) PromptInfo() (string, []string) {
+	return strings.TrimSpace(f.PromptSnippet), f.PromptGuidelines
+}
 func (f *FuncTool) Parameters() map[string]any { return f.ToolParams }
 func (f *FuncTool) RiskLevel() string          { return cmp.Or(f.Risk, protocol.RiskExec) }
 func (f *FuncTool) ParallelSafe() bool         { return f.Parallel }
@@ -98,17 +118,19 @@ func (f *FuncTool) SkipConfirmation() bool { return f.SkipConfirm }
 
 // Registry manages active and deferred tools with thread-safe lookup and dynamic activation.
 type Registry struct {
-	mu         sync.RWMutex
-	active     map[string]Tool
-	deferred   map[string]Tool
-	extensions map[string]bool
+	mu               sync.RWMutex
+	active           map[string]Tool
+	deferred         map[string]Tool
+	extensions       map[string]bool
+	sessionActivated map[string]map[string]bool
 }
 
 func NewRegistry() *Registry {
 	return &Registry{
-		active:     make(map[string]Tool),
-		deferred:   make(map[string]Tool),
-		extensions: make(map[string]bool),
+		active:           make(map[string]Tool),
+		deferred:         make(map[string]Tool),
+		extensions:       make(map[string]bool),
+		sessionActivated: make(map[string]map[string]bool),
 	}
 }
 
@@ -148,33 +170,68 @@ func (r *Registry) Defer(names ...string) {
 	}
 }
 
-// Activate exposes named deferred tools within the calling turn scope only.
+// Activate exposes named deferred tools for the current session. Activations
+// persist across turns of the same session (like a tool loadout), and remain
+// bounded by the current turn's allowed-tool scope.
 func (r *Registry) Activate(ctx context.Context, names ...string) {
+	v := current(ctx)
+	if v == nil || len(names) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var set map[string]bool
+	if v.id != "" {
+		set = r.sessionActivated[v.id]
+		if set == nil {
+			set = make(map[string]bool)
+			r.sessionActivated[v.id] = set
+		}
+	} else {
+		set = v.turnActivated
+	}
+	for _, name := range names {
+		if r.deferred[name] != nil && Allowed(ctx, name) {
+			set[name] = true
+		}
+	}
+}
+
+// ActivateTurn exposes deferred tools only for the current turn (used for
+// context-dependent tools such as update_plan or ask_question).
+func (r *Registry) ActivateTurn(ctx context.Context, names ...string) {
 	v := current(ctx)
 	if v == nil || len(names) == 0 {
 		return
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	v.mu.Lock()
-	defer v.mu.Unlock()
 	for _, name := range names {
 		if r.deferred[name] != nil && Allowed(ctx, name) {
-			v.activated[name] = true
+			v.turnActivated[name] = true
 		}
 	}
 }
 
+// ClearSession drops persistent tool activations for a deleted session.
+func (r *Registry) ClearSession(id string) {
+	if id == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.sessionActivated, id)
+}
+
 type scopeKey struct{}
 type scope struct {
-	id        string
-	allowed   []string
-	mu        sync.RWMutex
-	activated map[string]bool
+	id            string
+	allowed       []string
+	turnActivated map[string]bool
 }
 
 func WithScope(ctx context.Context, id string, allowed []string) context.Context {
-	return context.WithValue(ctx, scopeKey{}, &scope{id: id, allowed: allowed, activated: map[string]bool{}})
+	return context.WithValue(ctx, scopeKey{}, &scope{id: id, allowed: allowed, turnActivated: make(map[string]bool)})
 }
 func current(ctx context.Context) *scope { v, _ := ctx.Value(scopeKey{}).(*scope); return v }
 func SessionID(ctx context.Context) string {
@@ -266,13 +323,19 @@ func (r *Registry) SpecsFor(ctx context.Context) []protocol.ToolSpec {
 		}
 	}
 	if v := current(ctx); v != nil {
-		v.mu.RLock()
-		for name := range v.activated {
-			if t := r.deferred[name]; t != nil {
+		seen := make(map[string]bool)
+		for name := range v.turnActivated {
+			if t := r.deferred[name]; t != nil && !seen[name] {
+				seen[name] = true
 				activated = append(activated, t)
 			}
 		}
-		v.mu.RUnlock()
+		for name := range r.sessionActivated[v.id] {
+			if t := r.deferred[name]; t != nil && !seen[name] {
+				seen[name] = true
+				activated = append(activated, t)
+			}
+		}
 	}
 	sortTools := func(items []Tool) {
 		slices.SortFunc(items, func(a, b Tool) int { return cmp.Compare(a.Name(), b.Name()) })
@@ -351,24 +414,37 @@ func (r *Registry) ListNames() (active []string, deferred []string) {
 	return active, deferred
 }
 
-// SearchAndActivate exposes matches only within the calling turn.
+// SearchAndActivate ranks deferred tools and activates matches for the
+// current session (persisting across turns, bounded by the turn's allowed set).
 func (r *Registry) SearchAndActivate(ctx context.Context, query string, limit int) []protocol.ToolSpec {
 	if limit <= 0 {
 		limit = 10
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	matched := r.rankDeferred(ctx, strings.Fields(strings.ToLower(query)))
 	if len(matched) > limit {
 		matched = matched[:limit]
 	}
+	if v := current(ctx); v != nil && len(matched) > 0 {
+		var set map[string]bool
+		if v.id != "" {
+			set = r.sessionActivated[v.id]
+			if set == nil {
+				set = make(map[string]bool)
+				r.sessionActivated[v.id] = set
+			}
+		} else {
+			set = v.turnActivated
+		}
+		for _, t := range matched {
+			if Allowed(ctx, t.Name()) {
+				set[t.Name()] = true
+			}
+		}
+	}
 	out := make([]protocol.ToolSpec, 0, len(matched))
 	for _, t := range matched {
-		if v := current(ctx); v != nil {
-			v.mu.Lock()
-			v.activated[t.Name()] = true
-			v.mu.Unlock()
-		}
 		out = append(out, protocol.ToolSpec{
 			Name:        t.Name(),
 			Description: t.Description(),
@@ -378,11 +454,57 @@ func (r *Registry) SearchAndActivate(ctx context.Context, query string, limit in
 	return out
 }
 
+// PromptTools returns prompt metadata for currently active built-in and
+// extension tools in deterministic order (stable prefix friendly).
+func (r *Registry) PromptTools() []PromptTool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var builtins, extensions []Tool
+	for name, t := range r.active {
+		if r.extensions[name] {
+			extensions = append(extensions, t)
+		} else {
+			builtins = append(builtins, t)
+		}
+	}
+	sortTools := func(items []Tool) {
+		slices.SortFunc(items, func(a, b Tool) int { return cmp.Compare(a.Name(), b.Name()) })
+	}
+	sortTools(builtins)
+	sortTools(extensions)
+	out := make([]PromptTool, 0, len(builtins)+len(extensions))
+	for _, t := range append(builtins, extensions...) {
+		pm, ok := t.(PromptMetadata)
+		if !ok {
+			continue
+		}
+		snippet, guidelines := pm.PromptInfo()
+		clean := make([]string, 0, len(guidelines))
+		seen := make(map[string]bool)
+		for _, g := range guidelines {
+			g = strings.TrimSpace(g)
+			if g != "" && !seen[g] {
+				seen[g] = true
+				clean = append(clean, g)
+			}
+		}
+		if snippet == "" && len(clean) == 0 {
+			continue
+		}
+		out = append(out, PromptTool{Name: t.Name(), Snippet: snippet, Guidelines: clean})
+	}
+	return out
+}
+
 // NewToolSearchTool returns the built-in `tool_search` tool for lazy MCP/deferred tool discovery.
 func NewToolSearchTool(reg *Registry) Tool {
 	return &FuncTool{
-		ToolName: "tool_search",
-		ToolDesc: "Search and activate deferred tools (git_log, git_commit, update_plan, bash_output, kill_shell, web_search, web_fetch, browser, codemode, ask_question, spawn_agent, subagent tools, MCP) by keyword.",
+		ToolName:      "tool_search",
+		ToolDesc:      "Search and activate deferred tools by keyword. Some tools (including MCP/plugin tools and low-frequency built-ins) are not declared upfront; call this to find and activate the ones you need. Activated tools stay available for this session.\n\n# Tool discovery\n\nSearches deferred tool metadata and exposes matching tools for the next model call.",
+		PromptSnippet: "Search and activate deferred/MCP tools by keyword",
+		PromptGuidelines: []string{
+			"If a capability you need is not in the current tool list, call tool_search with keywords before giving up or using a workaround.",
+		},
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -404,7 +526,7 @@ func NewToolSearchTool(reg *Registry) Tool {
 				return "No matching deferred tools found.", nil
 			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "Activated %d tool(s):\n", len(activated))
+			fmt.Fprintf(&b, "Activated %d tool(s) for this session (available from your next call):\n", len(activated))
 			for _, spec := range activated {
 				fmt.Fprintf(&b, "- %s: %s\n", spec.Name, spec.Description)
 			}

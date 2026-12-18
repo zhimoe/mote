@@ -105,7 +105,8 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 		client := newSafeHTTPClient(timeout, allowPrivate, policy)
 
 		reg.MustRegister(&tools.FuncTool{
-			ToolName: "web_fetch",
+			ToolName:      "web_fetch",
+			PromptSnippet: "Fetch a web page and extract readable text", PromptGuidelines: []string{"Use web_fetch to read a known URL; use web_search first to discover URLs."},
 			ToolDesc: "Fetch an HTTP/HTTPS web page and extract clean readable text (SSRF protected).",
 			ToolParams: map[string]any{
 				"type": "object",
@@ -150,7 +151,8 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 	provider := cmp.Or(cfg.SearchProvider, "duckduckgo")
 	searchClient := newSafeHTTPClient(20*time.Second, allowPrivate, policy)
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "web_search",
+		ToolName:      "web_search",
+		PromptSnippet: "Search the web for matching results", PromptGuidelines: []string{"Use web_search when you need current information; cite the URLs you rely on."},
 		ToolDesc: "Search the web using the configured search provider (DuckDuckGo, Tavily, Brave, or SearXNG).",
 		ToolParams: map[string]any{
 			"type": "object",

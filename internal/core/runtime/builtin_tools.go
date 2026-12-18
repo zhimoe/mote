@@ -79,7 +79,8 @@ func (r *Runtime) registerBuiltinTools() {
 	}, r.Config.Plugins.MemoryLimitMB)
 
 	r.Registry.MustRegister(&tools.FuncTool{
-		ToolName: "ask_question",
+		ToolName:      "ask_question",
+		PromptSnippet: "Ask the user a clarifying question", PromptGuidelines: []string{"Use ask_question only when blocked by ambiguity; otherwise proceed with reasonable assumptions."},
 		ToolDesc: "Ask the user one or more clarifying questions (single/multi-choice or custom text) and wait for their answer.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -138,7 +139,8 @@ func (r *Runtime) registerBuiltinTools() {
 
 	r.registerAgentTools()
 	r.Registry.MustRegister(&tools.FuncTool{
-		ToolName: "spawn_agent",
+		ToolName:      "spawn_agent",
+		PromptSnippet: "Delegate a focused independent subtask to a subagent", PromptGuidelines: []string{"Use spawn_agent for well-scoped parallel work; do not spawn for trivial tasks."},
 		ToolDesc: "Delegate a focused, independent subtask to a subagent profile (e.g., general, explore, reviewer). Synchronous by default; set background=true to return an agent ID immediately and use wait_agent for results or questions. In one-shot mode use synchronous delegation.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -281,7 +283,7 @@ func (r *Runtime) registerBuiltinTools() {
 	// Defer specialized and low-frequency tools so default turns keep a lean
 	// tool schema. They remain callable via tool_search or context-aware activation.
 	r.Registry.Defer(
-		"apply_patch", "bash_output", "kill_shell", "write_stdin",
+		"apply_patch", "read_image", "bash_output", "kill_shell", "write_stdin",
 		"git_log", "git_commit", "update_plan",
 		"web_fetch", "web_search", "browser", "codemode",
 		"ask_question", "spawn_agent",

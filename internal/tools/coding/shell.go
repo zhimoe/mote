@@ -137,7 +137,8 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 
 	registerInput(reg, mgr)
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "run_command",
+		ToolName:      "run_command",
+		PromptSnippet: "Run a shell command in the workspace", PromptGuidelines: []string{"Use run_command for builds, tests, and shell tasks; foreground by default, background=true only for servers, watchers, or non-terminating commands.", "Prefer dedicated file tools over shell cat/sed for reading and editing files."},
 		ToolDesc: "Execute a shell command inside the workspace (respecting the active OS sandbox). Foreground by default; use background=true only for servers, watchers, or commands that do not finish. Supports optional timeout_sec.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -172,6 +173,11 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 			}
 			if _, err = ws.Relative(root, cwd); err != nil {
 				return "", err
+			}
+			if sb != nil {
+				waitCtx, waitCancel := context.WithTimeout(ctx, 90*time.Second)
+				sb.WaitRuntimeEnv(waitCtx)
+				waitCancel()
 			}
 			timeoutSec := intArg(args, "timeout_sec", 60)
 			if timeoutSec <= 0 {
@@ -292,8 +298,9 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "bash_output",
-		ToolDesc: "Read output and status of a background shell job. Optional offset and limit in bytes.",
+		ToolName:      "bash_output",
+		PromptSnippet: "Read output and status of a background shell job",
+		ToolDesc:      "Read output and status of a background shell job. Optional offset and limit in bytes.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -332,8 +339,9 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "kill_shell",
-		ToolDesc: "Terminate a background shell job.",
+		ToolName:      "kill_shell",
+		PromptSnippet: "Terminate a background shell job",
+		ToolDesc:      "Terminate a background shell job.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

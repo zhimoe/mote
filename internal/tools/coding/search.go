@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -61,7 +62,8 @@ func matchGrepGlob(globPat, path string) bool {
 // RegisterSearch registers glob and grep tools.
 func RegisterSearch(reg *tools.Registry, ws string) {
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "glob",
+		ToolName:      "glob",
+		PromptSnippet: "Find files matching a glob pattern", PromptGuidelines: []string{"Prefer glob over shell find/ls for locating files by pattern."},
 		ToolDesc: "Find files matching a glob pattern (supports **).",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -111,7 +113,8 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 	})
 
 	reg.MustRegister(&tools.FuncTool{
-		ToolName: "grep",
+		ToolName:      "grep",
+		PromptSnippet: "Search file contents with a regex (ripgrep-backed when available)", PromptGuidelines: []string{"Prefer grep over shell grep/rg for workspace content searches; it applies ignore rules, bounds output, and supports glob/context/limit filters."},
 		ToolDesc: "Search file contents with a regular expression (uses ripgrep when available). Supports optional path, glob filter, ignore_case, context lines, and match limit.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -277,10 +280,27 @@ func stringArg(args map[string]any, key string) string {
 	return s
 }
 
+func findRipgrep() string {
+	if dir := strings.TrimSpace(os.Getenv("MOTE_TOOLS_DIR")); dir != "" {
+		name := "rg"
+		if runtime.GOOS == "windows" {
+			name = "rg.exe"
+		}
+		p := filepath.Join(dir, name)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	if rg, err := exec.LookPath("rg"); err == nil {
+		return rg
+	}
+	return ""
+}
+
 // Let ripgrep apply repository ignore rules, but never let an external process
 // open a user-selected filename for reading. Content always goes through Root.
 func walkSearch(ctx context.Context, ws string, root *os.Root, target string, visit func(string) error) error {
-	if rg, err := exec.LookPath("rg"); err == nil {
+	if rg := findRipgrep(); rg != "" {
 		evalRoot, err1 := filepath.EvalSymlinks(ws)
 		evalTarget, err2 := filepath.EvalSymlinks(filepath.Join(ws, target))
 		if err1 == nil && err2 == nil {
