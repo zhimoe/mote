@@ -65,3 +65,48 @@ func TestWorkspaceSkillTrustAndResources(t *testing.T) {
 		t.Fatalf("resource escaped skill via symlink: %q, %v", got, err)
 	}
 }
+
+func TestPromptSummaryIncludesPolicyCatalogAndBudget(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	configDir := filepath.Join(home, "config")
+	t.Setenv("MOTE_CONFIG_DIR", configDir)
+	workspace := t.TempDir()
+	write := func(dir, content string) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(configDir, "skills", "alpha"), "---\nname: alpha\ndescription: Uses <tags> & \"quotes\"\n---\nBody.\n")
+	write(filepath.Join(workspace, ".mote", "skills", "beta"), "---\nname: beta\ndescription: Beta work\n---\nBody.\n")
+	// Keep the catalog under budget but check escaping and usage policy.
+	m := Discover(workspace, nil, true)
+	summary := m.PromptSummary()
+	for _, want := range []string{
+		"## Skills", "load_skill", "read_skill_resource", "User instructions take precedence",
+		"<available_skills>", "<name>alpha</name>", "Uses &lt;tags&gt; &amp; &quot;quotes&quot;",
+		"<name>beta</name>", "</available_skills>",
+	} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("PromptSummary missing %q:\n%s", want, summary)
+		}
+	}
+
+	// Add many skills to verify deterministic budget truncation.
+	for i := 0; i < 80; i++ {
+		name := "bulk-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		write(filepath.Join(configDir, "skills", name), "---\nname: "+name+"\ndescription: "+strings.Repeat("long description ", 30)+"\n---\nBody.\n")
+	}
+	m = Discover(workspace, nil, true)
+	summary = m.PromptSummary()
+	if len(summary) > maxSkillCatalogBytes+512 {
+		t.Fatalf("PromptSummary exceeded budget: %d bytes", len(summary))
+	}
+	if !strings.Contains(summary, "additional skill(s) omitted") {
+		t.Fatalf("expected budget omission marker:\n%s", summary[:400])
+	}
+}
