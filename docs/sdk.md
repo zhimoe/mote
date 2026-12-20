@@ -1,6 +1,6 @@
 # Go、Python 与 TypeScript SDK
 
-Mote 提供四类嵌入方式：Go 进程内嵌入、Python 同步与异步 HTTP/子进程客户端、TypeScript HTTP/子进程/网关客户端，以及面向多租户部署的网关客户端。它们共享同一份事件、审批与错误契约。
+Mote 提供四类嵌入方式：Go 进程内嵌入、Python 同步与异步 HTTP/子进程客户端、TypeScript HTTP/子进程/网关客户端，以及面向多租户部署的网关客户端。它们共享同一份事件、审批与错误契约；SDK 版本随 Mote 发布同步（当前 `2.2.0`，由 `scripts/release.sh` 与 Mote 版本一起更新）。
 
 | 传输 | Python | TypeScript | 适用场景 |
 |---|---|---|---|
@@ -15,6 +15,8 @@ Mote 提供四类嵌入方式：Go 进程内嵌入、Python 同步与异步 HTTP
 
 - Python 同步客户端使用 `client.run_turn(session_id, "整理结论", wait=False, queue_mode="enqueue")`，异步客户端在调用前加 `await`。
 - TypeScript 使用 `await client.prompt(sessionId, "整理结论", { wait: false, queueMode: "enqueue" })`。
+
+HTTP 事件对象原样透传 `queue_update.promoted_id` 与 `turn_start.user_message_id`：客户端可用它们在队列项晋升时替换对应条目，并在持久历史到达后按用户消息 ID 去重；字段语义与失败时的 `resync_required` 见 [Web API](web-api.md#排队重试与重连)。
 
 ## Go 嵌入
 
@@ -162,7 +164,7 @@ const result = await client.run(session.id, "修复失败的测试并运行 go t
 console.log(result.text, result.toolCalls, result.stopReason, result.trace);
 ```
 
-`MoteClient` 覆盖 `prompt`、`waitForTurn`、`queue`/`withdraw`/`clearQueue`、`retry`/`followup`、`steer`/`cancel`、会话管理、变更/回退/导出、子代理与文件接口。`streamEvents()` 是异步生成器，传入 `lastEventId` 从游标续传，`reconnect: { attempts, baseDelayMs, maxDelayMs, onReconnect }` 启用自动重连。`run()` 在 `AbortSignal` 触发时默认调用 `cancel` 取消服务端轮次。
+`MoteClient` 覆盖 `prompt`、`waitForTurn`、`queue`/`updateQueueItem`/`withdraw`/`clearQueue`、`retry`/`followup`、`steer`/`cancel`、会话管理、变更/回退/导出、子代理与文件接口。`streamEvents()` 是异步生成器，传入 `lastEventId` 从游标续传，`reconnect: { attempts, baseDelayMs, maxDelayMs, onReconnect }` 启用自动重连。`run()` 在 `AbortSignal` 触发时默认调用 `cancel` 取消服务端轮次。
 
 ### 子进程 JSON-RPC
 

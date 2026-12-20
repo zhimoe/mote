@@ -4,7 +4,7 @@
 
 ## 查找命令
 
-`mote --help` 按启动示例、工作区与会话、扩展与集成、通用选项和单次执行选项列出入口。`mote run --help` 查看脚本用法。进入终端后，输入 `/help` 浏览交互命令，或用 `/help coding` 和 `/help context` 查看分组与单项说明。
+`mote --help` 按启动示例、工作区与会话、扩展与集成、通用选项、单次执行选项、Providers 和 Help 分组列出入口。`mote run --help` 查看脚本用法。进入终端后，输入 `/help` 浏览交互命令，或用 `/help coding` 和 `/help context` 查看分组与单项说明。TUI、单次执行（`-p` / `run` / `exec`）与 `serve` 启动时会在后台准备共享 Python/Node 运行环境；`rpc` 与 `acp` 不主动触发准备，仅使用已有环境，详见[运行参数](configuration.md#运行参数)。
 
 ## 带问题启动交互会话
 

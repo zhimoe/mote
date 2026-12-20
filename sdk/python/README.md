@@ -2,6 +2,7 @@
 
 Python client for [Mote](../../README.md): local `mote serve`, `mote rpc`
 subprocess embedding, and the multi-tenant `mote-gateway` control plane.
+The SDK version is released in lockstep with Mote (currently `2.2.0`).
 
 ```sh
 python -m pip install ./sdk/python
@@ -46,9 +47,11 @@ async with AsyncMoteHTTPClient("http://127.0.0.1:4096", token) as api:
     )
 ```
 
-Sync and async clients cover sessions, turns, queueing/withdrawal/retry, files
-and artifacts, subagents, diagnostics, models, audit, and reconnecting
-`stream_events(..., last_event_id, reconnect=True)`.
+Sync and async clients cover sessions, turns, queueing/editing/withdrawal/retry,
+files and artifacts, subagents, diagnostics, models, audit, and reconnecting
+`stream_events(..., last_event_id, reconnect=True)`. Events keep
+`queue_update.promoted_id` and `turn_start.user_message_id` for promoting queued
+items and deduplicating optimistic messages.
 
 ## Subprocess JSON-RPC
 

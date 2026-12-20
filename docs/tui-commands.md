@@ -11,7 +11,7 @@
 
 ## 帮助、上下文与项目初始化
 
-输入 `/` 查看补全，`/help` 浏览分组和快捷键。用 `/help coding` 查看一组命令，或用 `/help init` 查看单个命令的用法。可选分组为 `sessions`、`coding`、`models`、`extensions`、`system` 和 `shortcuts`。有自定义或插件命令时也可查看 `/help custom`。
+输入 `/` 查看补全，`/help` 浏览分组和快捷键。用 `/help coding` 查看一组命令，或用 `/help init` 查看单个命令的用法；`/help agents`、`/help tasks` 与 `/help context` 提供对应主题的详细用法。可选分组为 `sessions`、`coding`、`models`、`extensions`、`system` 和 `shortcuts`。有自定义或插件命令时也可查看 `/help custom`。
 
 `/context` 估算下一轮加入新问题之前的输入量，按指令、工具定义、对话和工具结果分列。估算使用当前分支压缩后的历史和会话启用的工具，采用按字符类别加权的 Unicode 估算（ASCII 约 4 字符 1 token，CJK 等非 ASCII 按 rune 计权，图片按张固定预算且不计 base64 字符），并用 Provider 返回的实际输入 token 做有界校准；估算只用于阈值与展示，不替代真实 usage 计费。窗口来自模型配置，未知时不显示百分比。图片、中文和临时工具仍可能使实际用量与估算有差异。查看累计用量、缓存命中与成本用 `/status`，压缩历史用 `/compact`。
 
@@ -35,6 +35,40 @@
 
 审批弹窗显示结构化策略来源（Policy stage，如 `sensitive_path`、`ask_rule`、`destructive_command` 与命中规则）、原因与 diff / 参数；`v` 切换全屏查看长 diff 或长命令，`PgUp`/`PgDn` 滚动，`y` / `a` / `n` / `f` 键位与语义保持不变。
 
+## 底部状态栏
+
+TUI 底部使用统一的一行状态栏，左侧显示会话身份与运行状态，右侧显示上下文与 token 遥测：
+
+```text
+● auto · deepseek-flash:high · …/code/mote (main) · 2 bg · 1 sub     ctx 12% · ↑12k ↓3.4k tok
+```
+
+- 左侧依次为审批模式（`auto` 品牌色、`yolo` 警告色、`plan` 信息色）、模型与推理强度、缩短后的工作区路径（完整布局最多 28 列、紧凑布局 16 列，必要时缩短为 `…/上级/目录` 或 `…/目录`）、当前 Git 分支，以及可选徽标：运行中的后台任务 `N bg`、运行中的子代理 `N sub`、等待回答的 `N agent?`（警告色）。
+- 右侧在有模型上下文窗口时显示 `ctx N%`（70% 起警告色、90% 起错误色），并显示本轮会话累计输入 / 输出 token（紧凑记法，如 `↑12k ↓3.4k tok`）。页脚不再重复品牌，也不显示费用；累计用量、成本与缓存命中用 `/status` 查看。
+- 状态栏始终保持单行不换行，窄终端按固定顺序降级：先移除提示文本（宿主提供时），再缩短路径并移除分支，随后移除徽标与 token 用量，仅保留模式与模型；最终仍超宽时按显示宽度截断。
+- 回归见 [状态栏测试](../internal/transport/tui/statusline_test.go)。
+
+## 快捷键
+
+| 按键 | 行为 |
+|---|---|
+| `Enter` | 发送、接受补全；运行中插话（Steer） |
+| `Tab`（运行中） | 将当前输入排队为 follow-up（等同 `/queue <prompt>`） |
+| `Ctrl+J` / `Alt+Enter` / `Ctrl+Enter` | 插入换行 |
+| `Esc` / `Ctrl+C` | 中断当前轮次；`Ctrl+C` 还会清空草稿，再按退出 |
+| `PgUp` / `PgDn` / `Home` / `End` | 滚动 transcript |
+| `Tab` | 补全 `/` 命令或 `@` 文件路径 |
+| `Shift+Tab` | 在 `auto` / `yolo` 审批模式间切换 |
+| `Ctrl+O` / `Ctrl+T` | 展开或折叠输出 / 切换思考内容可见性 |
+| `Ctrl+V` / `Alt+V` | 粘贴剪贴板图片（Windows 使用 `Alt+V`） |
+| `↑` / `↓` | 在多行输入中移动；首行 / 末行时浏览输入历史 |
+| `Ctrl+P` / `Ctrl+N` | 上一条 / 下一条输入历史 |
+| `Ctrl+R` | 搜索持久输入历史 |
+| `Ctrl+G` | 使用 `$VISUAL` / `$EDITOR` 编辑当前草稿 |
+| 鼠标拖拽 | 选择并复制 transcript 文本 |
+| `@path` | 附加工作区文件；`Tab` 补全路径 |
+| `!command` | 运行本地 shell 命令 |
+
 ## 会话与工作区
 
 | 命令 | 说明 |
@@ -50,7 +84,12 @@
 | `/diff [staged\|path]` | 显示 git diff；使用 `--no-ext-diff --no-textconv --no-pager`。 |
 | `/copy [last\|user\|tool\|selection\|code]` | 复制 transcript/选中文本/最近代码块到 OSC52 + 系统剪贴板。 |
 | `/tools [+name\|-name\|reset]` | 列出/切换当前 session 的工具；关闭的工具不会出现在模型 schema，也会被 gate 拒绝。选择按会话持久化，重启和切换会话后恢复，fork 复制后独立调整；headless/ACP/HTTP/RPC 同样遵守会话禁用列表。 |
+| `/model [provider] [model]` | 查看或切换当前模型；设置随会话保存。 |
+| `/thinking [level]` | 设置当前模型的推理强度。 |
+| `/mode <auto\|yolo>` | 切换审批模式；只读规划使用 `/plan`。 |
+| `/init [apply\|cancel]` | 预览、写入或放弃工作区 `AGENTS.md` 的初始化建议（详见上文项目初始化）。 |
 | `/trust [status\|allow\|deny]` | 查看/修改 workspace trust；信任后需重启加载项目配置/插件/MCP。 |
+| `/login` | 打开模型 provider 登录向导（DeepSeek、OpenAI、Anthropic 或兼容端点）。 |
 | `/logout [provider]` | 删除已保存的 provider 凭据；环境变量 key 不会被删除。 |
 | `/clear` | 清空当前显示 transcript，不创建新 session。 |
 | `/compact` | 压缩较早的上下文。 |
@@ -58,7 +97,13 @@
 | `/queue [prompt]` | 无参数打开队列 picker（revision、kind、文本/图片预览、入队时间与 ID），可编辑、撤回或清空；有参数时忙时作为 follow-up 入队、空闲时作为普通轮次发送。编辑使用 Enter 保存、Esc 取消并保留队列。 |
 | `/transcript` | 打开冻结的只读 transcript 阅读态：PgUp/PgDn/↑/↓ 滚动，`[` / `]` 跳转用户消息，`/` 搜索并跳转，`c` 复制当前可见内容，Esc / q 退出；不影响后台流式事件。 |
 | `/settings` | 集中查看与修改模型、推理强度、审批模式、思考显示、工具输出折叠、主题、输入历史开关 / 清空；显示作用范围与生效时间。`s` 保存，Esc 取消且不写入任何设置。 |
-| `/login` | 打开模型 provider 登录向导（DeepSeek、OpenAI、Anthropic 或兼容端点）。 |
+| `/paste [clear]` | 从剪贴板附加 PNG 图片，或清除草稿图片（详见[附件](#附件)）。 |
+| `/expand [last\|all\|collapse]` | 展开或折叠最近 / 全部思考与工具输出。 |
+| `/skills`、`/plugins`、`/mcp` | 列出已发现的技能、MoeJS 插件或 MCP 服务器。 |
+| `/reload` | 重新加载技能、插件、MCP 与项目指令，并重建生成的系统提示。 |
+| `/audit` | 查看最近的安全审计事件。 |
+| `/doctor` | 查看 provider、沙箱、工具与 MCP 状态。 |
+| `/help [group\|command]` | 浏览分组命令、快捷键与主题说明。 |
 | `/quit`、`/exit` | 退出 TUI。 |
 
 队列项由所有入口共用：会话型 follow-up 只在当前轮次成功结束时自动消费，轮次失败或取消后保留队列但不自动运行，可在 `/queue` 中编辑、撤回或清空。HTTP `queue_mode=enqueue` 接受的是持久化排队轮次，语义见 [Web API](web-api.md#排队重试与重连)。

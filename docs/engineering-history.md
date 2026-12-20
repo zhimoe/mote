@@ -2,6 +2,15 @@
 
 这里保留原工程清单的编号、验证范围和测试入口。不同日期的结论以当时的版本为准。后续任务见[开发路线图](runtime-roadmap.md)。
 
+## 2.2.0 运行时与体验交付（2026-12-20）
+
+- [x] **共享 Python/Node 运行环境**。`internal/runtimeenv` 在数据目录后台准备共享 Python 虚拟环境（优先 `uv venv`，否则 `python3 -m venv`；预装 `pypdf`、`pdfplumber`、`python-docx`、`openpyxl`、`python-pptx`、`reportlab`、`Pillow`、`requests`、`httpx`、`pandas`、`numpy`、`matplotlib`）与 Node npm 前缀（`docx`、`pptxgenjs`、`xlsx`）；使用进程锁与 30 分钟失败退避，安装后与缓存命中均以 `-I` 隔离解释器加 `find_spec` 校验依赖，Node 仅在宿主具备 `node` 与 `npm` 且包清单存在时标记就绪。Shell 子进程注入 `PATH` / `NODE_PATH` / `MOTE_RUNTIME_ENV` / `MOTE_PYTHON` 与缓存目录，沙箱只读挂载环境目录、仅 `runtime/cache` 可写，并支持 `MOTE_TOOLS_DIR` 内置工具目录；`serve`、TUI 与 headless 自动启动准备，`rpc` / `acp` 不主动触发。回归见[运行环境测试](../internal/runtimeenv/runtimeenv_test.go)与[沙箱环境测试](../internal/sandbox/runtime_env_test.go)。
+- [x] **内置办公技能与技能目录策略**。内嵌 `pdf`、`docx`、`xlsx`、`pptx` 四个技能及只读解析脚本，原子物化到 `<data_dir>/builtin-skills/<version>`；发现顺序让用户、工作区与 `skills_dirs` 同名技能覆盖内置技能。`<skills>` 提示区段生成带使用策略、XML 转义、确定性排序与 16 KiB 预算的 `<available_skills>` 目录，溢出条目以注释说明省略。回归见[内置技能测试](../internal/skills/builtin_test.go)。
+- [x] **生成式工具指南与结构化系统提示**。工具注册表暴露 `PromptSnippet` / `PromptGuidelines` 元数据，系统提示据此生成 `<tools>` 与 `<tool_rules>`，不再硬编码 deferred 工具列表；项目指令、技能与运行环境分别使用 `<project_instructions>`、`<skills>`、`<runtime_environment>` 标签区段，仅在检测到 `rg` / `fd` 或托管环境激活时追加本地检索提示；提示词在工具 / 插件 / MCP 注册完成后构建，并在重载、技能刷新与指令更新后重建，`GET /api/v1/skills` 每次请求重新扫描并刷新提示。`tool_search` 激活按会话保持，自定义工具过滤限制最终下发的 Schema。回归见[契约测试](../internal/core/runtime/contracts_test.go)、[工具指南测试](../internal/core/runtime/toolguide_test.go)与[工具过滤 Schema 测试](../internal/core/engine/tool_filter_test.go)。
+- [x] **队列晋升 ID、配置默认值与审查修复**。`turn_start` 负载新增 `user_message_id`（与后续写入的用户消息 ID 相同），`queue_update` 快照始终带 `promoted_id`（HTTP 持久化队列晋升时为新轮次 `turn_id`，普通更新为空串，快照失败时为 `resync_required`）；`allow_private_net` 缺省默认开启、显式 `false` 保留并始终序列化；托管 Python 与 Node 校验补齐。详见 [2.2.0 运行时修复记录](harness-review.md) 与[队列重连测试](../internal/transport/httpapi/queue_test.go)。
+- [x] **TUI 统一底部状态栏**。页脚改为一行布局：左侧审批模式、模型与推理强度、缩短路径、分支及后台任务 / 子代理徽标，右侧上下文占比与累计输入输出 token；窄屏按固定顺序移除提示、token、分支与长路径，不换行、不重复品牌与费用。回归见[状态栏测试](../internal/transport/tui/statusline_test.go)。
+- 验证与发布：`go test ./... -count=1` 全部通过（含 `internal/runtimeenv`、`internal/sandbox`、`internal/skills`、`internal/core/runtime`、`internal/core/engine`、`internal/transport/httpapi`、`internal/transport/tui`）；2026-12-20 发布 Mote v2.2.0（macOS arm64、Linux amd64、Windows amd64）。
+
 ## Eval 失败项修复（2026-12-18）
 
 - [x] Headless / yolo 下显式配置的可信工具不再因 taint 被拒绝。`require_confirmation: false` 的 MCP 工具（以及其它声明跳过确认的扩展工具）在 taint 后按其配置执行，不追加审批，输出仍包裹为不可信内容并标记本轮已消费不可信数据；`require_confirmation: true`、显式 ask/deny、保护路径、危险命令与 plan 边界保持不变。用户 / 配置目录及受信任工作区的技能资源与项目指令同级信任，`read_skill_resource` 不再标记污点，读取后执行 helper 脚本仍经过 shell 策略与沙箱。回归见[引擎 taint 测试](../internal/core/engine/taint_test.go)与[技能资源测试](../internal/skills/skills_test.go)。

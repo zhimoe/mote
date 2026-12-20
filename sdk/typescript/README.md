@@ -3,6 +3,7 @@
 Official TypeScript/JavaScript SDK for [Mote](../../README.md): the coding agent
 and cloud agent runtime. Zero runtime dependencies — it uses the built-in
 `fetch`, Web Streams, and Node's `child_process` (for the RPC transport).
+The SDK version is released in lockstep with Mote (currently `2.2.0`).
 
 ```sh
 npm install ./sdk/typescript
@@ -67,9 +68,11 @@ for await (const event of client.streamEvents(session.id, { lastEventId: 0 })) {
 
 The client covers every `mote serve` endpoint: `capabilities`, `models`,
 `doctor`, `audit`, `reload`, `switchModel`/`setMode`/`setEffort`, session CRUD,
-messages/traces/state, queue inspect/withdraw/clear, `retry`, `followup`,
-`steer`/`cancel`, changes/diff/rewind preview/fork/compact/export, subagents,
-and uploads/artifacts/downloads (`run()` handles interactions for you).
+messages/traces/state, queue inspect/edit/withdraw/clear (`updateQueueItem`),
+`retry`, `followup`, `steer`/`cancel`, changes/diff/rewind preview/fork/compact/export,
+subagents, and uploads/artifacts/downloads (`run()` handles interactions for you).
+Events keep `queue_update.promoted_id` and `turn_start.user_message_id` for
+promoting queued items and deduplicating optimistic messages.
 
 ## Subprocess embedding: `mote rpc`
 

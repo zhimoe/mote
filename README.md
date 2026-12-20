@@ -17,14 +17,17 @@ go build -o bin/mote ./cmd/mote
 
 The current directory becomes the workspace. For a first task, enter `Summarize @README.md`. Use `/plan <task>` for a read-only plan, `/plan approve` to start work, and `/changes` to inspect edits. Use `/resume` to reopen a session.
 
+On TUI, headless and `serve` startup Mote prepares a shared Python/Node runtime environment under the data directory (`runtime/`, preinstalled with PDF, Office, data and plotting libraries) and materializes the built-in `pdf`, `docx`, `xlsx` and `pptx` skills. Bundled helpers such as `rg` and `fd` are picked up from `MOTE_TOOLS_DIR`. Set `MOTE_DISABLE_RUNTIME_ENV=1` to skip provisioning; see [configuration](docs/configuration.md#运行参数) for paths, verification and sandbox mounts.
+
 Shell, Git, browser and stdio MCP commands use an OS sandbox on macOS (Seatbelt) and Linux (bubblewrap and prlimit). Windows has no native OS sandbox and none is planned; native Windows relies on the application policy and approvals, and `no_network=true` is rejected. Use WSL2 or a container when OS-level isolation is required. Check [sandbox requirements](docs/configuration.md#执行环境与验收) before enabling tools.
 
 ## Choose an entry point
 
 | Task | Start here |
 |---|---|
-| Work interactively | [TUI commands](docs/tui-commands.md) cover attachments, approvals, interactive terminals and rewind. |
+| Work interactively | [TUI commands](docs/tui-commands.md) cover attachments, approvals, interactive terminals, rewind and the bottom status line. |
 | Automate a task | [CLI guide](docs/cli.md) covers text, JSON, JSONL and schema validation. |
+| Process PDF, Office or data files | [Built-in document skills and shared runtime](docs/configuration.md#运行参数) cover PDF, DOCX, XLSX, PPTX, Python/Node environments and bundled `rg`/`fd`. |
 | Delegate a change | [Subagents](docs/agents.md) explains worktrees, budgets and explicit merges. |
 | Connect an editor | Run `./bin/mote acp` for ACP or `./bin/mote rpc` for JSON-RPC over stdio. |
 | Embed Mote | Use the [Go, Python and TypeScript SDKs](docs/sdk.md) or the [HTTP API](docs/web-api.md) with SSE or WebSocket. |
@@ -51,4 +54,4 @@ Open [localhost](http://127.0.0.1:4096). To build the standalone server, run `go
 
 ## Development
 
-Review the [architecture](docs/architecture.md) and [configuration example](config.example.json). Cross-agent evaluation (mote / niya / pi) lives in the separate `agent-eval` repository. Run `go test ./...` for the Go suite. The [documentation index](docs/README.md) links to verification steps, planned work and historical results. Cut a release with `./scripts/release.sh X.Y.Z`; it bumps the shared version, runs tests, builds macOS arm64, Linux amd64 and Windows amd64 binaries, pushes the tag and publishes the GitHub release.
+Review the [architecture](docs/architecture.md) and [configuration example](config.example.json). Cross-agent evaluation (mote / niya / pi) lives in the separate `agent-eval` repository. Run `go test ./...` for the Go suite and `./scripts/check-fast.sh` for format, dependency, protocol, documentation and SDK checks. The [documentation index](docs/README.md) links to verification steps, planned work and historical results. Cut a release with `./scripts/release.sh X.Y.Z`; it bumps the shared version, runs tests, builds macOS arm64, Linux amd64 and Windows amd64 binaries, pushes the tag and publishes the GitHub release.

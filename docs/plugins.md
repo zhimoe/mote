@@ -113,7 +113,7 @@ mote.registerTool({
 
 | 事件名 | Payload 字段 | 返回值约定 |
 | :--- | :--- | :--- |
-| `user_prompt` | `{ session_id, prompt }` | 返回 `{ block: true, reason: "..." }` 可拦截本次用户输入 |
+| `user_prompt` | `{ session_id, prompt }` | 返回 `{ block: true, reason: "..." }` 可拦截本次用户输入；钩子在 `turn_start` 发出后执行，拦截后该轮用户消息不会写入会话历史（`turn_start.user_message_id` 仅预留） |
 | `before_tool` | `{ session_id, tool, args }` | 返回 `{ block: true, reason: "..." }` 可拦截本次工具调用并写入审计日志 |
 | `after_tool` | `{ session_id, tool, is_error, duration }` | 仅通知观察（忽略返回值） |
 | `stop` | `{ session_id, stop_reason }` | 仅通知观察（忽略返回值） |

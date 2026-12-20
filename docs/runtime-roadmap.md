@@ -4,7 +4,7 @@
 
 ## 本地 CLI 与 TUI
 
-- [ ] **P1 S04 交互设置**（并入 [Harness 演进计划](plans/2026-12-17-harness-evolution.md) M2）。增加 `/settings`，验证作用范围、生效时间和取消行为。
+- [x] **P1 S04 交互设置**（并入 [Harness 演进计划](plans/2026-12-17-harness-evolution.md) M2 并于 2.2.0 交付）。新增 `/settings`，集中查看与修改模型、推理强度、审批模式、思考显示、工具输出折叠、主题与输入历史开关，验证作用范围、生效时间、`s` 保存与 Esc 零副作用取消；回归见 [TUI P0 回归](../internal/transport/tui/harness_p0_test.go)。
 - [x] **C07a ACP 图片能力协商**。`initialize` 声明 `promptCapabilities.image=true`；`session/prompt` 解析 `image` 内容块并传给运行时，校验 MIME、base64、最多 4 张和 20 MiB 上限，拒绝不支持的块且不泄露数据（[ACP 回归](../internal/transport/acp/images_test.go)）。
 - [x] **C07c 大会话搜索性能**。TUI `/search` 改走 `Store.SearchBranch`：SQLite 使用 `search_text` 预计算列 + FTS5 trigram 索引（≥3 字符词项）和短词 `instr` 回退，只扫描活动分支；旧库启动时回填并重建索引。回归见[分支搜索测试](../internal/store/search_branch_test.go)与[大会话测试/基准](../internal/store/search_perf_test.go)（2000 条、约 4 MiB 会话稀有词约 6.8 ms、短词约 12.4 ms）。
 - [ ] **C07b Windows 原生控制台粘贴与取消**。已实现多行粘贴的剪贴板前缀检测（含 CRLF 的额外 LF 处理）和信号形式 `Ctrl+C` 转取消键，回归见 [TUI 粘贴与取消测试](../internal/transport/tui/paste_test.go)；仍需在真实 Windows CMD/conhost 手工复测粘贴与取消（清单见 [TUI 命令](tui-commands.md#windowscmd)）。

@@ -46,7 +46,7 @@ HTTP 会话列表最多返回 100 条并包含子代理会话；JSON-RPC `sessio
 
 ## 排队、重试与重连
 
-HTTP prompt 的 queue_mode 默认 reject，忙时返回 409。传 `{"prompt":"整理结论","queue_mode":"enqueue","wait":false}` 时，空闲立即启动，忙时返回 202 并保存 queued 轮次。按入队顺序执行，出队时采用当时的模型和权限设置。取消当前轮次不会取消后续显式排队项。queue_mode 为 steer 时只接受文本，不支持 wait=true、图片、Schema 和幂等键：空闲时启动轮次（返回 202，与 `POST /steer` 一致），运行时在下一安全步骤边界注入（返回 200 与 `outcome=steered`），取消中返回 409。旧版 /followup 仍在上一轮成功后消费（会话型 follow-up 队列在失败/取消后保留但不自动运行）。所有队列变更递增会话 `revision` 并由 `queue_update` 事件携带完整 `revision` / `steering` / `followup`。内嵌 Web 显式发送 enqueue。旧 WebSocket 客户端省略模式时保留忙时插话行为。
+HTTP prompt 的 queue_mode 默认 reject，忙时返回 409。传 `{"prompt":"整理结论","queue_mode":"enqueue","wait":false}` 时，空闲立即启动，忙时返回 202 并保存 queued 轮次。按入队顺序执行，出队时采用当时的模型和权限设置。取消当前轮次不会取消后续显式排队项。queue_mode 为 steer 时只接受文本，不支持 wait=true、图片、Schema 和幂等键：空闲时启动轮次（返回 202，与 `POST /steer` 一致），运行时在下一安全步骤边界注入（返回 200 与 `outcome=steered`），取消中返回 409。旧版 /followup 仍在上一轮成功后消费（会话型 follow-up 队列在失败/取消后保留但不自动运行）。所有队列变更递增会话 `revision` 并由 `queue_update` 事件携带完整 `revision` / `steering` / `followup`。`queue_update` 快照始终包含 `promoted_id`：普通变更为空串；HTTP 持久化排队轮次晋升启动时，该事件先以 `promoted_id` 为新轮次 `turn_id`（与队列项 ID 相同）发布，随后 `turn_start` 负载携带 `user_message_id` 作为将要写入历史的用户消息 ID。插件 `user_prompt` 钩子可在 `turn_start` 后拒绝输入，只有持久历史才能确认用户消息已写入，因此客户端应依据这两个 ID 将队列项与乐观消息升级为真实条目并按 ID 去重，历史到达后以服务端为准。快照不可用时 `queue_update` 负载为 `resync_required: true`；未知字段可被旧客户端忽略。JSON-RPC 的 `queue_update` 也使用同一默认空 `promoted_id` 负载，但其轮次消费路径独立。内嵌 Web 显式发送 enqueue。旧 WebSocket 客户端省略模式时保留忙时插话行为。
 
 中断重试会在当前会话新开一轮，使用原始提示词、图片和 Schema。请先核对已经生效的写操作。原轮次保留 interrupted，已领取的轮次不会自动重放。租约未过期、缺少原始请求或使用内存存储时返回 409。已中断请求在会话删除前保留于 SQLite，按敏感数据管理。
 
@@ -64,7 +64,7 @@ prompt、turn.run 和 session/prompt 可带 output_schema，Go SDK 提供 RunStr
 |---|---|
 | `GET /api/v1/capabilities` | 返回版本、工作区信任、provider/model/thinking、审批模式、沙箱状态、功能特性与限制。HTTP 面不声明 `audit.stream`；JSON-RPC `capabilities` 声明 `audit.stream`。 |
 | `GET /api/v1/models?session_id=` | 返回可选择的 provider/model 目录与当前会话有效模型（不暴露密钥）；传入已有 session 时先恢复会话设置。 |
-| `GET /api/v1/skills`、`GET /api/v1/mcp`、`GET /api/v1/plugins` | 列出技能目录、MCP 连接状态（含 `oauth`/`auth_required`）与插件信息。 |
+| `GET /api/v1/skills`、`GET /api/v1/mcp`、`GET /api/v1/plugins` | 列出技能目录、MCP 连接状态（含 `oauth`/`auth_required`）与插件信息。`/api/v1/skills` 每次请求重新扫描技能目录（含内置与用户 / 工作区技能）并刷新生成的技能摘要与系统提示；`/mcp` 与 `/plugins` 只返回当前状态。 |
 | `GET /api/v1/doctor`、`GET /api/v1/audit`、`POST /api/v1/reload` | 运行诊断、查询审计记录与热重载 MCP/插件。 |
 | `GET /api/v1/sessions/search?q=&limit=` | 跨会话 SQLite 搜索消息，返回命中会话、片段与时间。 |
 | `POST /api/v1/sessions/{id}/rename` | 以 `{"title":"..."}` 或 `{"name":"..."}` 重命名会话。 |
@@ -131,4 +131,4 @@ GET /healthz 检查 HTTP 存活。GET /readyz 检查服务未关闭、引擎已�
 
 服务在 stderr 写 JSON 轮次日志。通过 X-Request-ID 传入 1 到 128 位字母、数字、下划线、点、冒号或连字符。缺失、非法或命中脱敏规则时重新生成。HTTP 返回同名响应头。排队和执行日志可按 request_id、session_id、turn_id 关联。WS 同一连接复用握手请求 ID。
 
-异步队列、文件与 SSE 用法见 [Python SDK](sdk.md#python-异步接入)。
+异步队列、文件与 SSE 用法见 [Python SDK](sdk.md#异步接入)。

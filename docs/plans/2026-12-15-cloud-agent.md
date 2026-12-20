@@ -15,7 +15,7 @@
 | G5 | 已交付 | 前台命令输出、后台输入管道、Unix PTY 与有界日志；进程组取消/超时、长命令取消、浏览器取消与遗留临时目录清理、输出事件每通道 64 KiB 截断和脱敏均有回归。[交互终端](../tui-commands.md#交互终端) · [终端测试](../../internal/tools/coding/terminal_test.go) · [流式输出预算](../../internal/tools/coding/stream_test.go) · [浏览器清理](../../internal/tools/browser/delivery_test.go) · [输出脱敏](../../internal/core/engine/output_redaction_test.go) |
 | G6 | 未完成 | 待办为用可选检索 MCP 验证项目资料的权限与来源。Windows 不提供原生 OS 沙箱且明确不做（非目标）；无沙箱降级/拒绝行为由现有 CI 覆盖。 |
 
-Python 异步 HTTP 客户端支持审批、队列、文件和 SSE 续传，已作为配套能力交付，不单独占用 G 编号。见 [SDK 示例](../sdk.md#python-异步接入) 与[联测](../../sdk/python/tests/test_http.py)。
+Python 异步 HTTP 客户端支持审批、队列、文件和 SSE 续传，已作为配套能力交付，不单独占用 G 编号。见 [SDK 示例](../sdk.md#异步接入) 与[联测](../../sdk/python/tests/test_http.py)。
 
 ## 拟议平台职责
 

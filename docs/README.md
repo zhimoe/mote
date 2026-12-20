@@ -1,12 +1,13 @@
 # Mote 文档
 
-首次运行请从[构建与登录](../README.md#quick-start)开始。在仓库根目录运行 `./bin/mote` 进入终端，或运行 `./bin/mote serve` 启动内嵌 Web。下文用 `mote` 表示已加入 PATH 的可执行文件。
+首次运行请从[构建与登录](../README.md#quick-start)开始。在仓库根目录运行 `./bin/mote` 进入终端，或运行 `./bin/mote serve` 启动内嵌 Web。下文用 `mote` 表示已加入 PATH 的可执行文件。当前文档对应 **Mote 2.2.0**。
 
 ## 按任务查找
 
 | 我想做什么 | 阅读入口 |
 |---|---|
-| 配置模型、项目权限和运行环境 | [配置、信任与沙箱](configuration.md) · [配置样例](../config.example.json) |
+| 配置模型、项目权限和运行环境 | [配置、信任与沙箱](configuration.md) · [环境变量](configuration.md#环境变量) · [配置样例](../config.example.json) |
+| 处理 PDF、Word、Excel、PPT 或准备 Python/Node 环境 | [共享运行环境与内置技能](configuration.md#运行参数) |
 | 用终端改代码、附加文件和恢复会话 | [TUI 命令](tui-commands.md) · [修改与回退](tui-commands.md#本地修改与回退) |
 | 编写脚本、获取结构化结果或连接编辑器 | [命令行与脚本](cli.md) |
 | 让子代理并行工作并审查合并 | [子代理与工作树](agents.md) |
@@ -20,6 +21,7 @@
 ## 设计与进度
 
 - [架构](architecture.md)说明当前实现、模块职责和事件格式。
+- [2.2.0 运行时修复记录](harness-review.md)汇总队列晋升、配置默认值、运行环境校验与工具指南的审查修复和回归入口。
 - [全仓工程化审计与分批验收计划](plans/2026-12-18-engineering-audit.md)列出 29 项 P0–P3 问题、源码位置、最小修复方案和验收标准。
 - [开发路线图](runtime-roadmap.md)集中记录未完成项和验收条件。
 - [Slash 命令与 Help 改进计划](plans/2026-12-15-slash-plan.md)说明终端帮助、启动方式和拟新增的交互入口。
