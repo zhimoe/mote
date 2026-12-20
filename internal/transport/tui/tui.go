@@ -2468,24 +2468,11 @@ func (m *model) inputLines(width int) ([]string, int, int) {
 func (m *model) footerLine(width int) string {
 	prov, modelName := m.rt.Engine.SessionModel(m.sessionID)
 	prof := m.rt.Config.Profiles[prov]
-	branch := m.refreshGitBranch(false)
-	left := brandStyle.Render("◆ mote")
-	if ws := shortenPath(m.rt.Config.Workspace, max(12, width/4)); ws != "" {
-		left += mutedStyle.Render(" · " + ws)
-		if branch != "" {
-			left += dimStyle.Render(" (" + branch + ")")
-		}
+	model := modelName
+	if level := profileThinking(prof); level != "" {
+		model += ":" + level
 	}
-	if mode := m.rt.Policy.SessionMode(m.sessionID); mode != "" {
-		modeStyled := dimStyle.Render(mode)
-		switch strings.ToLower(mode) {
-		case "auto", "yolo":
-			modeStyled = warningStyle.Render(mode)
-		case "plan":
-			modeStyled = infoStyle.Render(mode)
-		}
-		left += dimStyle.Render(" · ") + modeStyled
-	}
+	var badges []statusBadge
 	if m.rt.Shells != nil {
 		runningJobs := 0
 		for _, job := range m.rt.Shells.ListJobs(m.sessionID) {
@@ -2494,7 +2481,7 @@ func (m *model) footerLine(width int) string {
 			}
 		}
 		if runningJobs > 0 {
-			left += infoStyle.Render(fmt.Sprintf(" · %d bg", runningJobs))
+			badges = append(badges, statusBadge{text: fmt.Sprintf("%d bg", runningJobs)})
 		}
 	}
 	if agents, err := m.rt.ListAgents(m.ctx, m.sessionID); err == nil && len(agents) > 0 {
@@ -2508,60 +2495,22 @@ func (m *model) footerLine(width int) string {
 			}
 		}
 		if waitingAgents > 0 {
-			left += warningStyle.Render(fmt.Sprintf(" · %d agent?", waitingAgents))
+			badges = append(badges, statusBadge{text: fmt.Sprintf("%d agent?", waitingAgents), warning: true})
 		} else if runningAgents > 0 {
-			left += infoStyle.Render(fmt.Sprintf(" · %d sub", runningAgents))
+			badges = append(badges, statusBadge{text: fmt.Sprintf("%d sub", runningAgents)})
 		}
 	}
-
-	var stats []string
-	if tokens := m.usage.InputTokens + m.usage.OutputTokens; tokens > 0 {
-		stats = append(stats, formatCompact(tokens)+" tok")
-	}
-	if m.usage.InputTokens > 0 {
-		stats = append(stats, "↑"+formatCompact(m.usage.InputTokens))
-	}
-	if m.usage.OutputTokens > 0 {
-		stats = append(stats, "↓"+formatCompact(m.usage.OutputTokens))
-	}
-	if m.usage.CostUSD > 0 {
-		stats = append(stats, fmt.Sprintf("$%.4f", m.usage.CostUSD))
-	}
-	if m.contextTokens > 0 && prof.ContextWindow > 0 {
-		pct := m.contextTokens * 100 / prof.ContextWindow
-		ctx := fmt.Sprintf("%d%%/%s", pct, formatCompact(prof.ContextWindow))
-		styled := ctx
-		if pct > 90 {
-			styled = errorStyle.Render(ctx)
-		} else if pct > 70 {
-			styled = warningStyle.Render(ctx)
-		}
-		stats = append(stats, styled)
-	}
-	right := ""
-	if len(stats) > 0 {
-		right = mutedStyle.Render(strings.Join(stats, " ") + " · ")
-	}
-	modelLabel := modelName
-	if level := profileThinking(prof); level != "" {
-		modelLabel += ":" + level
-	}
-	right += brandStyle.Render(modelLabel)
-
-	leftW, rightW := lipgloss.Width(left), lipgloss.Width(right)
-	switch {
-	case leftW+2+rightW <= width:
-		return left + spaces(width-leftW-rightW) + right
-	case rightW <= width:
-		room := width - rightW - 2
-		if room >= 8 {
-			l := truncateCells(left, room)
-			return l + spaces(max(1, width-lipgloss.Width(l)-rightW)) + right
-		}
-		return spaces(max(0, width-rightW)) + right
-	default:
-		return truncateCells(right, width)
-	}
+	return renderStatusLine(statusInfo{
+		mode:          m.rt.Policy.SessionMode(m.sessionID),
+		model:         model,
+		cwd:           m.rt.Config.Workspace,
+		branch:        m.refreshGitBranch(false),
+		contextTokens: m.contextTokens,
+		contextWindow: prof.ContextWindow,
+		inputTokens:   m.usage.InputTokens,
+		outputTokens:  m.usage.OutputTokens,
+		badges:        badges,
+	}, width)
 }
 
 func (m *model) approvalModal(width int) []string {
