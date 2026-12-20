@@ -1,6 +1,6 @@
 {
   "name": "mote-sdk",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Official TypeScript/JavaScript SDK for Mote — coding agent, cloud runtime HTTP/SSE, multi-tenant gateway, and stdio JSON-RPC.",
   "type": "module",
   "license": "MIT",
