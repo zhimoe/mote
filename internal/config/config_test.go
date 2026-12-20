@@ -166,5 +166,26 @@ func TestPrivateNetDefaultAndOptOut(t *testing.T) {
 	if err := json.Unmarshal(data, &restored); err != nil || restored.Permissions.AllowPrivateNet {
 		t.Fatalf("lost opt-out: %v", err)
 	}
+}
 
+func TestBrowserPersistenceAndDisabledSkillsConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	raw := `{"web":{"browser_enabled":true,"browser_headed":true,"browser_persist_profile":false,"browser_profile_dir":"~/custom-prof"},"disabled_skills":["skill-a","skill-b"]}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Load(t.TempDir(), path, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Web.BrowserHeaded || cfg.Web.BrowserPersistProfile {
+		t.Fatalf("unexpected browser config: %+v", cfg.Web)
+	}
+	if !strings.HasSuffix(cfg.Web.BrowserProfileDir, "custom-prof") {
+		t.Fatalf("BrowserProfileDir = %q", cfg.Web.BrowserProfileDir)
+	}
+	if !slices.Equal(cfg.DisabledSkills, []string{"skill-a", "skill-b"}) {
+		t.Fatalf("DisabledSkills = %v", cfg.DisabledSkills)
+	}
 }

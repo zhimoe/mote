@@ -110,3 +110,46 @@ func TestPromptSummaryIncludesPolicyCatalogAndBudget(t *testing.T) {
 		t.Fatalf("expected budget omission marker:\n%s", summary[:400])
 	}
 }
+
+func TestDisabledSkillsExcludedFromCatalogAndLoader(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	configDir := filepath.Join(home, "config")
+	t.Setenv("MOTE_CONFIG_DIR", configDir)
+	write := func(name, desc string) string {
+		dir := filepath.Join(configDir, "skills", name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "SKILL.md")
+		if err := os.WriteFile(path, []byte("---\nname: "+name+"\ndescription: "+desc+"\n---\nBody of "+name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	keepPath := write("keep-skill", "Always enabled")
+	offPath := write("off-skill", "Should stay on disk but excluded")
+
+	m := DiscoverWithDisabled(t.TempDir(), nil, false, []string{"off-skill"})
+	if len(m.List()) != 1 || m.List()[0].Name != "keep-skill" {
+		t.Fatalf("expected only keep-skill, got %+v", m.List())
+	}
+	summary := m.PromptSummary()
+	if strings.Contains(summary, "off-skill") || !strings.Contains(summary, "keep-skill") {
+		t.Fatalf("unexpected PromptSummary:\n%s", summary)
+	}
+	reg := tools.NewRegistry()
+	m.RegisterTool(reg)
+	loader, _ := reg.Get("load_skill")
+	if _, err := loader.Execute(t.Context(), map[string]any{"name": "off-skill"}); err == nil {
+		t.Fatal("disabled skill must not load via load_skill")
+	}
+	// Disk files remain intact.
+	if _, err := os.Stat(keepPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(offPath); err != nil {
+		t.Fatalf("disabled skill file must not be deleted: %v", err)
+	}
+}

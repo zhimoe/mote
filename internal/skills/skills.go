@@ -43,7 +43,22 @@ type Manager struct {
 // trusted), and configured skill directories. An optional dataDir enables
 // materializing embedded built-in skills there.
 func Discover(workspace string, extraDirs []string, trusted bool, dataDir ...string) *Manager {
+	return DiscoverWithDisabled(workspace, extraDirs, trusted, nil, dataDir...)
+}
+
+// DiscoverWithDisabled behaves like Discover while skipping any skill whose
+// name or directory name is listed in disabled. Disabled skills stay on disk
+// and are excluded from List(), PromptSummary(), and load_skill so they do not
+// consume the 16 KiB system-prompt catalog budget.
+func DiscoverWithDisabled(workspace string, extraDirs []string, trusted bool, disabled []string, dataDir ...string) *Manager {
 	m := &Manager{skills: make(map[string]Skill)}
+	disabledSet := make(map[string]bool, len(disabled))
+	for _, name := range disabled {
+		if n := strings.TrimSpace(name); n != "" {
+			disabledSet[n] = true
+			disabledSet[strings.ToLower(n)] = true
+		}
+	}
 	home, _ := os.UserHomeDir()
 	type location struct {
 		path   string
@@ -85,6 +100,9 @@ func Discover(workspace string, extraDirs []string, trusted bool, dataDir ...str
 			}
 			fm, body := parseFrontmatter(data)
 			name := cmp.Or(strings.TrimSpace(fm.Name), e.Name())
+			if disabledSet[name] || disabledSet[strings.ToLower(name)] || disabledSet[e.Name()] || disabledSet[strings.ToLower(e.Name())] {
+				continue
+			}
 			m.skills[name] = Skill{
 				Name:        name,
 				Description: strings.TrimSpace(fm.Description),

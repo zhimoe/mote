@@ -1,0 +1,242 @@
+# Mote Cloud — local multi-instance stack (real MySQL, real 3-master Redis Cluster,
+# COS-signature mock, mock sandbox service, deterministic mock LLM/MCP, app x2 behind nginx).
+# Start with: docker compose -f deploy/cloud/docker-compose.yml up -d --build
+name: mote-cloud
+
+x-cloud-env: &cloud-env
+  MYSQL_DSN: "motecloud:motecloud@tcp(mysql:3306)/mote_cloud?parseTime=true&loc=UTC&charset=utf8mb4"
+  REDIS_ADDRS: "172.31.0.11:6379,172.31.0.12:6379,172.31.0.13:6379"
+  REDIS_PASSWORD: ""
+  COS_SECRET_ID: "${COS_SECRET_ID:-test-ak}"
+  COS_SECRET_KEY: "${COS_SECRET_KEY:-test-sk}"
+  COS_REGION: "${COS_REGION:-ap-guangzhou}"
+  COS_BUCKET: "${COS_BUCKET:-mote-cloud}"
+  COS_ENDPOINT: "${COS_ENDPOINT:-http://mock-cos:9000}"
+  COS_USE_SSL: "${COS_USE_SSL:-false}"
+  SANDBOX_URL: "${SANDBOX_URL:-http://sandboxd:8095}"
+  SANDBOX_TOKEN: "${SANDBOX_TOKEN:-local-sandbox-token}"
+  MOTE_CLOUD_SECRET_KEY: "${MOTE_CLOUD_SECRET_KEY:-local-dev-mote-cloud-secret-change-me}"
+  LLM_PROVIDER: "${LLM_PROVIDER:-openai}"
+  LLM_BASE_URL: "${LLM_BASE_URL:-http://mock-llm:4010/v1}"
+  LLM_MODEL: "${LLM_MODEL:-mote-cloud-mock}"
+  LLM_API_KEY: "${LLM_API_KEY:-}"
+  LLM_REQUIRES_API_KEY: "${LLM_REQUIRES_API_KEY:-false}"
+  COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+  MAX_UPLOAD_BYTES: "${MAX_UPLOAD_BYTES:-52428800}"
+  MAX_SESSION_ARTIFACTS: "${MAX_SESSION_ARTIFACTS:-64}"
+  ALLOW_STDIO_MCP: "${ALLOW_STDIO_MCP:-false}"
+  DEMO_MCP_URL: "${DEMO_MCP_URL:-http://mock-mcp:8090/mcp}"
+  DISABLE_SIGNUP: "${DISABLE_SIGNUP:-false}"
+
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: mote_cloud
+      MYSQL_USER: motecloud
+      MYSQL_PASSWORD: motecloud
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "127.0.0.1:${MYSQL_HOST_PORT:-13308}:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    networks:
+      cloudnet:
+        ipv4_address: 172.31.0.21
+
+  redis-1:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000", "--appendonly", "yes", "--dir", "/data", "--cluster-announce-ip", "172.31.0.11", "--cluster-announce-port", "6379", "--cluster-announce-bus-port", "16379"]
+    ports:
+      - "127.0.0.1:${REDIS_1_PORT:-17011}:6379"
+    volumes:
+      - redis-1-data:/data
+    networks:
+      cloudnet:
+        ipv4_address: 172.31.0.11
+
+  redis-2:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000", "--appendonly", "yes", "--dir", "/data", "--cluster-announce-ip", "172.31.0.12", "--cluster-announce-port", "6379", "--cluster-announce-bus-port", "16379"]
+    ports:
+      - "127.0.0.1:${REDIS_2_PORT:-17012}:6379"
+    volumes:
+      - redis-2-data:/data
+    networks:
+      cloudnet:
+        ipv4_address: 172.31.0.12
+
+  redis-3:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000", "--appendonly", "yes", "--dir", "/data", "--cluster-announce-ip", "172.31.0.13", "--cluster-announce-port", "6379", "--cluster-announce-bus-port", "16379"]
+    ports:
+      - "127.0.0.1:${REDIS_3_PORT:-17013}:6379"
+    volumes:
+      - redis-3-data:/data
+    networks:
+      cloudnet:
+        ipv4_address: 172.31.0.13
+
+  redis-cluster-init:
+    image: redis:7.2-alpine
+    restart: "no"
+    depends_on:
+      - redis-1
+      - redis-2
+      - redis-3
+    volumes:
+      - ./redis-cluster-init.sh:/init.sh:ro
+    entrypoint: ["/bin/sh", "/init.sh"]
+    networks:
+      cloudnet:
+        ipv4_address: 172.31.0.14
+
+  mock-cos:
+    image: ${CLOUD_IMAGE:-mote-cloud:local}
+    command: ["/usr/local/bin/mote-cloud-mock-cos"]
+    restart: unless-stopped
+    environment:
+      MOCK_COS_LISTEN: ":9000"
+      MOCK_COS_DATA: "/data"
+      MOCK_COS_SECRET_ID: "${COS_SECRET_ID:-test-ak}"
+      MOCK_COS_SECRET_KEY: "${COS_SECRET_KEY:-test-sk}"
+    ports:
+      - "127.0.0.1:${MOCK_COS_PORT:-19010}:9000"
+    volumes:
+      - cos-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks:
+      - cloudnet
+
+  mock-llm:
+    image: ${CLOUD_IMAGE:-mote-cloud:local}
+    command: ["/usr/local/bin/mote-cloud-mock-llm"]
+    restart: unless-stopped
+    environment:
+      MOCK_LLM_LISTEN: ":4010"
+    ports:
+      - "127.0.0.1:${MOCK_LLM_PORT:-14020}:4010"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4010/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks:
+      - cloudnet
+
+  mock-mcp:
+    image: ${CLOUD_IMAGE:-mote-cloud:local}
+    command: ["/usr/local/bin/mote-cloud-mock-mcp"]
+    restart: unless-stopped
+    environment:
+      MOCK_MCP_LISTEN: ":8090"
+    ports:
+      - "127.0.0.1:${MOCK_MCP_PORT:-18100}:8090"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks:
+      - cloudnet
+
+  sandboxd:
+    image: ${CLOUD_IMAGE:-mote-cloud:local}
+    command: ["/usr/local/bin/mote-cloud-sandboxd"]
+    restart: unless-stopped
+    environment:
+      SANDBOXD_LISTEN: ":8095"
+      SANDBOXD_ADVERTISE_URL: "http://sandboxd:8095"
+      SANDBOXD_DATA_DIR: "/data"
+      SANDBOXD_TOKEN: "${SANDBOX_TOKEN:-local-sandbox-token}"
+      SANDBOXD_MAX_WORKERS: "${SANDBOXD_MAX_WORKERS:-64}"
+      MOTE_BINARY: "/usr/local/bin/mote"
+      MOTE_SANDBOX_RUNTIME_ENV: "0"
+    ports:
+      - "127.0.0.1:${SANDBOXD_PORT:-18095}:8095"
+    volumes:
+      - sandbox-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks:
+      - cloudnet
+
+  # Stateless control plane + embedded frontend. Two replicas by default and no
+  # session affinity: every replica can serve every request and every SSE stream.
+  app:
+    image: ${CLOUD_IMAGE:-mote-cloud:local}
+    restart: unless-stopped
+    environment:
+      <<: *cloud-env
+      MOTE_CLOUD_LISTEN: ":8080"
+    deploy:
+      replicas: ${APP_REPLICAS:-2}
+      resources:
+        limits:
+          memory: 768M
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis-cluster-init:
+        condition: service_completed_successfully
+      mock-cos:
+        condition: service_healthy
+      sandboxd:
+        condition: service_healthy
+      mock-llm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks:
+      - cloudnet
+
+  lb:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${MOTE_CLOUD_PORT:-28080}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - cloudnet
+
+volumes:
+  mysql-data:
+  redis-1-data:
+  redis-2-data:
+  redis-3-data:
+  cos-data:
+  sandbox-data:
+
+networks:
+  cloudnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24

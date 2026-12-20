@@ -43,7 +43,60 @@ func (r *Runtime) registerBuiltinTools() {
 	coding.RegisterShell(r.Registry, r.Config.Workspace, r.Sandbox, r.Shells)
 	coding.RegisterGitAndPlan(r.Registry, codingOpts)
 	web.Register(r.Registry, r.Config.Web, r.Config.Permissions.AllowPrivateNet)
-	var browserHooks browser.Hooks
+	browserHooks := browser.Hooks{
+		DataDir: r.Config.DataDir,
+		Handoff: func(ctx context.Context, message string) (string, error) {
+			tc := turnContextFrom(ctx)
+			if tc.askHook == nil {
+				return "", errors.New("browser handoff unavailable in non-interactive mode")
+			}
+			req := protocol.AskRequest{
+				ID:        uuid.New().String(),
+				SessionID: tc.sessionID,
+				Question:  message,
+				Options:   []string{"已完成，继续执行", "取消操作"},
+				Questions: []protocol.AskQuestion{{
+					ID:         "handoff",
+					Header:     "浏览器人工接管",
+					Question:   message,
+					Options:    []protocol.AskOption{{Label: "已完成，继续执行", Description: "我已在 Chrome 窗口完成登录、扫码或验证"}, {Label: "取消操作", Description: "停止当前浏览器任务"}},
+					AllowOther: true,
+				}},
+			}
+			resp, err := tc.askHook.Ask(ctx, req)
+			if err != nil {
+				return "", err
+			}
+			answer := formatAskToolResponse(resp, false)
+			if resp.Cancelled || strings.Contains(answer, "取消") {
+				return "User cancelled browser handoff.", nil
+			}
+			return "User completed manual browser step (" + answer + "). Continue by taking a fresh snapshot.", nil
+		},
+		Confirm: func(ctx context.Context, summary, reason string) (bool, error) {
+			tc := turnContextFrom(ctx)
+			if tc.approvalHook == nil {
+				return false, errors.New("browser action confirmation unavailable in non-interactive mode")
+			}
+			turnID := ""
+			if state := engine.CurrentTurn(ctx); state != nil {
+				turnID = state.ID
+			}
+			dec, err := tc.approvalHook.RequestApproval(ctx, protocol.ApprovalRequest{
+				ID:        uuid.New().String(),
+				SessionID: tc.sessionID,
+				TurnID:    turnID,
+				ToolName:  "browser",
+				RiskLevel: string(protocol.RiskExec),
+				Summary:   summary,
+				Reason:    reason,
+			})
+			if err != nil {
+				return false, err
+			}
+			return dec.Approved, nil
+		},
+	}
 	if r.filesEnabled {
 		browserHooks.Publish = func(ctx context.Context, path string) (string, error) {
 			a, err := r.publishWorkspaceArtifact(ctx, sessionIDFromCtx(ctx), path)

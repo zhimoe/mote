@@ -273,7 +273,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	mcpMgr := mcp.NewManager(reg, sb, cfg.MCPServers)
 	mcpMgr.SetOAuthStore(mcp.NewOAuthStore(cfg.DataDir, absWS))
 	plugMgr := plugins.NewManager(cfg.Plugins, reg, absWS, trusted, nil)
-	skillsMgr := skills.Discover(absWS, cfg.SkillsDirs, trusted, cfg.DataDir)
+	skillsMgr := skills.DiscoverWithDisabled(absWS, cfg.SkillsDirs, trusted, cfg.DisabledSkills, cfg.DataDir)
 	cmds := instructions.LoadCustomCommands(absWS, trusted)
 	subagents := instructions.LoadSubagentProfiles(absWS, trusted)
 	baseCtx, baseCancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -422,7 +422,7 @@ func (r *Runtime) Reload(ctx context.Context) error {
 			}
 		}
 	}
-	newSkills := skills.Discover(ws, skillsDirs, trusted, r.Config.DataDir)
+	newSkills := skills.DiscoverWithDisabled(ws, skillsDirs, trusted, r.Config.DisabledSkills, r.Config.DataDir)
 	newCmds := instructions.LoadCustomCommands(ws, trusted)
 	newSubagents := instructions.LoadSubagentProfiles(ws, trusted)
 
@@ -476,7 +476,7 @@ func (r *Runtime) RefreshSkills() {
 	trusted := r.Trusted
 	dataDir := r.Config.DataDir
 	r.mu.RUnlock()
-	next := skills.Discover(ws, dirs, trusted, dataDir)
+	next := skills.DiscoverWithDisabled(ws, dirs, trusted, r.Config.DisabledSkills, dataDir)
 	r.mu.Lock()
 	r.Skills = next
 	r.mu.Unlock()

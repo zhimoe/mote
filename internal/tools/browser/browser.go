@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,12 +34,138 @@ func Available(binary string) (string, bool) {
 	return p, err == nil
 }
 
-// Hooks delivers browser-produced files into hosted sessions.
+// Hooks delivers browser-produced files and human-in-the-loop prompts into hosted sessions.
 type Hooks struct {
+	// DataDir is Mote's data directory used to place the default persistent Chrome profile.
+	DataDir string
 	// Publish snapshots a freshly delivered workspace file as a session artifact
 	// and returns a short summary. An error is reported as a warning in the tool
 	// result while the local file remains available.
 	Publish func(ctx context.Context, path string) (string, error)
+	// Handoff asks the user to complete a manual step (login, QR scan, CAPTCHA,
+	// MFA) in the visible Chrome window and waits until they continue or cancel.
+	Handoff func(ctx context.Context, message string) (string, error)
+	// Confirm requests explicit user approval before a high-risk browser action.
+	Confirm func(ctx context.Context, summary, reason string) (bool, error)
+}
+
+// ResolveProfileDir returns the effective persistent Chrome profile directory
+// when persistence is enabled, or an empty string otherwise.
+func ResolveProfileDir(cfg config.WebToolsConfig, dataDir string) string {
+	home, _ := os.UserHomeDir()
+	return ResolveProfileDirForOS(cfg, dataDir, runtime.GOOS, os.Getenv, home)
+}
+
+// ResolveProfileDirForOS resolves the persistent Chrome profile directory for
+// the given platform and environment lookup function.
+func ResolveProfileDirForOS(cfg config.WebToolsConfig, dataDir, goos string, getenv func(string) string, home string) string {
+	if !cfg.BrowserPersistProfile {
+		return ""
+	}
+	if custom := strings.TrimSpace(cfg.BrowserProfileDir); custom != "" {
+		if custom == "~" && home != "" {
+			return home
+		}
+		if rest, ok := strings.CutPrefix(custom, "~/"); ok && home != "" {
+			return filepath.Join(home, rest)
+		}
+		if rest, ok := strings.CutPrefix(custom, `~\`); ok && home != "" {
+			if goos == "windows" {
+				return strings.TrimRight(home, `\`) + `\` + strings.ReplaceAll(rest, "/", `\`)
+			}
+			return filepath.Join(home, rest)
+		}
+		return custom
+	}
+	localAppData := ""
+	if getenv != nil {
+		localAppData = getenv("LOCALAPPDATA")
+	}
+	return config.BrowserProfileDirForOS(goos, dataDir, localAppData, home)
+}
+
+// BuildBaseArgs builds the global agent-browser flags for launching/operating a session.
+// Note that `agent-browser` rejects combining --allowed-domains with --profile.
+func BuildBaseArgs(sessionName string, cfg config.WebToolsConfig, allowedDomains []string, profileDir string, seatbeltNested bool) ([]string, error) {
+	cmdArgs := []string{"--session", sessionName}
+	if len(allowedDomains) > 0 {
+		if profileDir != "" {
+			return nil, fmt.Errorf("browser persistent profile cannot be combined with web.allowed_domains in agent-browser; disable browser_persist_profile or clear allowed_domains")
+		}
+		cmdArgs = append(cmdArgs, "--allowed-domains", strings.Join(allowedDomains, ","))
+	} else if profileDir != "" {
+		cmdArgs = append(cmdArgs, "--profile", profileDir)
+	}
+	if cfg.BrowserHeaded {
+		cmdArgs = append(cmdArgs, "--headed")
+	}
+	if cfg.BrowserProvider != "" {
+		cmdArgs = append(cmdArgs, "-p", cfg.BrowserProvider)
+	}
+	if seatbeltNested {
+		cmdArgs = append(cmdArgs, "--args", "--no-sandbox")
+	}
+	return cmdArgs, nil
+}
+
+// BuildCloseArgs builds the minimal flags accepted by `agent-browser close`.
+func BuildCloseArgs(sessionName, provider string) []string {
+	args := []string{"--session", sessionName}
+	if provider != "" {
+		args = append(args, "-p", provider)
+	}
+	return append(args, "close")
+}
+
+func canonicalizePath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	p = filepath.Clean(p)
+	// Walk upward until an existing ancestor can be symlink-resolved so
+	// macOS /var -> /private/var cannot bypass checks on not-yet-created dirs.
+	var tail []string
+	cur := p
+	for {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return filepath.Clean(real)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+var darwinTempDirOnce = sync.OnceValue(func() string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	out, err := exec.Command("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+})
+
+func isRestrictedSecretPath(target, home string) bool {
+	if target == "" || home == "" {
+		return false
+	}
+	t := canonicalizePath(target)
+	h := canonicalizePath(home)
+	for _, rel := range []string{".ssh", ".aws", ".gnupg", filepath.Join(".config", "mote")} {
+		sec := canonicalizePath(filepath.Join(h, rel))
+		if t == sec || strings.HasPrefix(t, sec+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Register registers the `browser` tool powered by Vercel's `agent-browser` CLI.
@@ -61,20 +189,27 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "browser",
-		PromptSnippet: "Automate a headless browser via agent-browser", PromptGuidelines: []string{"Use browser only when web_fetch cannot handle interactive pages; requires network permission."},
-		ToolDesc: "Automate a headless browser via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, click, fill, type, press, download, screenshot, get_text, eval, wait, back, reload, close. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Requires permissions.allow_private_net=true in Mote config (or externally enforced browser egress isolation); there is no per-call allow_private_net argument.",
+		PromptSnippet: "Automate Chrome via agent-browser with optional headed mode and persistent login profile",
+		PromptGuidelines: []string{
+			"Use browser only when web_fetch cannot handle interactive pages; requires network permission.",
+			"When a page requires QR scan, SSO login, MFA, or CAPTCHA, call browser with action=handoff and a clear instruction so the user can complete it in the visible Chrome window before continuing.",
+			"For high-risk actions (approving requests, submitting irreversible forms, deleting data, sending messages/emails, payments), pass confirm=true and a concise reason so the user explicitly approves first.",
+		},
+		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, click, fill, type, press, download, screenshot, get_text, eval, wait, back, reload, handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Requires permissions.allow_private_net=true in Mote config (or externally enforced browser egress isolation); there is no per-call allow_private_net argument.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type": "string",
-					"enum": []string{"open", "snapshot", "click", "fill", "type", "press", "download", "screenshot", "get_text", "eval", "wait", "back", "reload", "close"},
+					"enum": []string{"open", "snapshot", "click", "fill", "type", "press", "download", "screenshot", "get_text", "eval", "wait", "back", "reload", "handoff", "close"},
 				},
 				"url":     map[string]any{"type": "string", "description": "Target URL (for action=open)"},
 				"ref":     map[string]any{"type": "string", "description": "Element ref like @e1 or CSS selector (for click/fill/type/get_text)"},
-				"value":   map[string]any{"type": "string", "description": "Text, key, JS expression, file path, or wait ms"},
+				"value":   map[string]any{"type": "string", "description": "Text, key, JS expression, file path, wait ms, or handoff instructions"},
 				"session": map[string]any{"type": "string", "description": "Optional browser label within the current Mote session"},
 				"full":    map[string]any{"type": "boolean", "description": "Full page screenshot or full snapshot"},
+				"confirm": map[string]any{"type": "boolean", "description": "Ask explicit user approval before executing a high-risk click/fill/type/press/eval/open/download action"},
+				"reason":  map[string]any{"type": "string", "description": "Short explanation shown to the user when confirm=true or action=handoff"},
 			},
 			"required": []string{"action"},
 		},
@@ -83,17 +218,27 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 		IsTainted: true,
 		IsEgress:  true,
 		ExecuteFn: func(ctx context.Context, args map[string]any) (output string, retErr error) {
-			binPath, ok := Available(bin)
-			if !ok {
-				return "", fmt.Errorf("agent-browser binary %q not found on PATH. Install with: npm install -g agent-browser && agent-browser install", bin)
-			}
-
 			action, _ := args["action"].(string)
 			urlStr, _ := args["url"].(string)
 			ref, _ := args["ref"].(string)
 			val, _ := args["value"].(string)
 			sess, _ := args["session"].(string)
 			full, _ := args["full"].(bool)
+			confirm, _ := args["confirm"].(bool)
+			reason, _ := args["reason"].(string)
+
+			if action == "handoff" {
+				if hooks.Handoff == nil {
+					return "", fmt.Errorf("browser handoff requires an interactive session")
+				}
+				msg := cmp.Or(strings.TrimSpace(val), strings.TrimSpace(reason), "请在可见的 Chrome 窗口中完成登录、扫码或验证码操作，完成后点击继续。")
+				return hooks.Handoff(ctx, msg)
+			}
+
+			binPath, ok := Available(bin)
+			if !ok {
+				return "", fmt.Errorf("agent-browser binary %q not found on PATH. Install with: npm install -g agent-browser && agent-browser install", bin)
+			}
 			if strings.HasPrefix(ref, "-") || strings.HasPrefix(val, "--") || val == "-p" {
 				return "", fmt.Errorf("browser ref and value cannot supply command options")
 			}
@@ -103,18 +248,83 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				return "", fmt.Errorf("browser requires an active Mote session")
 			}
 			name := browserSessionName(namespace, sid, sess)
-			cmdArgs := []string{"--session", name}
-			if allowed := egress.AllowedDomains(); len(allowed) > 0 {
-				cmdArgs = append(cmdArgs, "--allowed-domains", strings.Join(allowed, ","))
-			}
-			if cfg.BrowserProvider != "" {
-				cmdArgs = append(cmdArgs, "-p", cfg.BrowserProvider)
-			}
 
 			if !allowPrivate && !cfg.BrowserEgressIsolated && action != "close" {
 				return "", fmt.Errorf("browser network access is disabled by Mote policy: enable permissions.allow_private_net in Mote config (MoteBench: 设置 → 权限与沙箱 → 允许访问私有网络和浏览器), or set web.browser_egress_isolated=true only when the host enforces browser egress isolation externally. Passing allow_private_net as a browser tool argument has no effect")
 			}
-			closeArgs := append(cmdArgs[:len(cmdArgs):len(cmdArgs)], "close")
+
+			profileDir := ResolveProfileDir(cfg, hooks.DataDir)
+			home, _ := os.UserHomeDir()
+			if profileDir != "" && isRestrictedSecretPath(profileDir, home) {
+				return "", fmt.Errorf("browser_profile_dir %q cannot be inside a protected credential directory (.ssh, .aws, .gnupg, .config/mote); choose another path such as ~/.local/share/mote/browser-profile", profileDir)
+			}
+
+			seatbeltActive := false
+			if sb != nil {
+				st := sb.Detect()
+				seatbeltActive = st.Backend == "seatbelt" && st.Mode != "" && st.Mode != "off"
+			}
+
+			closeArgs := BuildCloseArgs(name, cfg.BrowserProvider)
+			var cmdArgs []string
+			if action == "close" {
+				cmdArgs = slices.Clone(closeArgs)
+			} else {
+				var buildErr error
+				cmdArgs, buildErr = BuildBaseArgs(name, cfg, egress.AllowedDomains(), profileDir, seatbeltActive)
+				if buildErr != nil {
+					return "", buildErr
+				}
+			}
+
+			if confirm && action != "close" && action != "snapshot" && action != "get_text" && action != "screenshot" && action != "wait" {
+				if hooks.Confirm == nil {
+					return "", fmt.Errorf("high-risk browser action %q requires interactive confirmation", action)
+				}
+				summary := fmt.Sprintf("browser %s", action)
+				if ref != "" {
+					summary += " " + ref
+				}
+				if urlStr != "" {
+					summary += " " + urlStr
+				}
+				approved, err := hooks.Confirm(ctx, summary, cmp.Or(strings.TrimSpace(reason), "Agent 标记此浏览器操作为高风险动作"))
+				if err != nil {
+					return "", err
+				}
+				if !approved {
+					return "Browser action denied by user.", nil
+				}
+			}
+
+			if profileDir != "" && action != "close" {
+				if err := os.MkdirAll(profileDir, 0o700); err != nil {
+					return "", fmt.Errorf("create browser profile dir %q: %w", profileDir, err)
+				}
+			}
+
+			browserSB := sb
+			if sb != nil && (profileDir != "" || seatbeltActive) {
+				var extraWrite []string
+				if profileDir != "" {
+					extraWrite = append(extraWrite, profileDir)
+				}
+				if seatbeltActive {
+					if home != "" {
+						abDir := filepath.Join(home, ".agent-browser")
+						_ = os.MkdirAll(abDir, 0o700)
+						extraWrite = append(extraWrite, abDir)
+					}
+					if tmp := os.TempDir(); tmp != "" && !isRestrictedSecretPath(tmp, home) {
+						extraWrite = append(extraWrite, tmp)
+					}
+					if dtmp := darwinTempDirOnce(); dtmp != "" && !isRestrictedSecretPath(dtmp, home) {
+						extraWrite = append(extraWrite, dtmp)
+					}
+				}
+				browserSB = sb.WithWritableDirs(extraWrite...).WithExtraEnv("AGENT_BROWSER_NO_VERSION_CHECK=1")
+			}
+
 			var staged, deliverTarget string
 			switch action {
 			case "open":
@@ -194,7 +404,7 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			case "reload":
 				cmdArgs = append(cmdArgs, "reload")
 			case "close":
-				cmdArgs = append(cmdArgs, "close")
+				// closeArgs already ends with "close"; do not append it twice.
 			default:
 				return "", fmt.Errorf("unsupported browser action %q", action)
 			}
@@ -207,7 +417,7 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				return "", errors.New("browser manager closed")
 			}
 			run := func(ctx context.Context, action string, cmdArgs []string) (string, error) {
-				cmd, err := sb.Command(ctx, binPath, cmdArgs...)
+				cmd, err := browserSB.Command(ctx, binPath, cmdArgs...)
 				if err != nil {
 					return "", err
 				}
@@ -288,7 +498,7 @@ func (m *Manager) CloseSession(id string) error {
 	if id == "" {
 		m.closed = true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	var result error
 	for name, s := range m.sessions {

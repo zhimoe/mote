@@ -32,6 +32,7 @@ Shell, Git, browser and stdio MCP commands use an OS sandbox on macOS (Seatbelt)
 | Connect an editor | Run `./bin/mote acp` for ACP or `./bin/mote rpc` for JSON-RPC over stdio. |
 | Embed Mote | Use the [Go, Python and TypeScript SDKs](docs/sdk.md) or the [HTTP API](docs/web-api.md) with SSE or WebSocket. |
 | Add tools | Write a [JS/TS plugin](docs/plugins.md), use [Codemode](docs/codemode.md), or connect an [MCP server](examples/office/analysis.md). |
+| Run the cloud agent platform | [Mote Cloud](docs/cloud.md) covers the multi-instance web platform (chat, files, artifacts, skills, MCP, MySQL + Redis Cluster + Tencent COS). |
 
 ## Run a script
 

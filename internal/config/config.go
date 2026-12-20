@@ -170,6 +170,9 @@ type WebToolsConfig struct {
 	BrowserEnabled        bool     `json:"browser_enabled"`
 	BrowserBinary         string   `json:"browser_binary,omitempty"` // defaults to "agent-browser"
 	BrowserProvider       string   `json:"browser_provider,omitempty"`
+	BrowserHeaded         bool     `json:"browser_headed"`
+	BrowserPersistProfile bool     `json:"browser_persist_profile"`
+	BrowserProfileDir     string   `json:"browser_profile_dir,omitempty"`
 	AllowedDomains        []string `json:"allowed_domains,omitempty"`
 	DeniedDomains         []string `json:"denied_domains,omitempty"`
 }
@@ -255,6 +258,7 @@ type Config struct {
 	Server          ServerConfig               `json:"server"`
 	MCPServers      map[string]MCPServerConfig `json:"mcp_servers,omitempty"`
 	SkillsDirs      []string                   `json:"skills_dirs,omitempty"`
+	DisabledSkills  []string                   `json:"disabled_skills,omitempty"`
 	ShowThoughts    bool                       `json:"show_thoughts"`
 }
 
@@ -280,6 +284,52 @@ func DefaultDataDir() string {
 		return ".mote-data"
 	}
 	return filepath.Join(home, ".local", "share", "mote")
+}
+
+// DefaultBrowserProfileDir returns the persistent Chrome profile directory
+// managed by Mote so agent sessions reuse login state without touching the
+// user's personal Chrome profile.
+func DefaultBrowserProfileDir(dataDir string) string {
+	home, _ := os.UserHomeDir()
+	return BrowserProfileDirForOS(runtime.GOOS, dataDir, os.Getenv("LOCALAPPDATA"), home)
+}
+
+// BrowserProfileDirForOS computes the default persistent Chrome profile path
+// for the given OS and environment directories.
+func BrowserProfileDirForOS(goos, dataDir, localAppData, home string) string {
+	sep := "/"
+	if goos == "windows" {
+		sep = `\`
+	}
+	join := func(parts ...string) string {
+		if goos == "windows" {
+			var cleaned []string
+			for i, p := range parts {
+				p = strings.ReplaceAll(p, "/", `\`)
+				if i > 0 {
+					p = strings.TrimLeft(p, `\`)
+				}
+				if i < len(parts)-1 {
+					p = strings.TrimRight(p, `\`)
+				}
+				if p != "" {
+					cleaned = append(cleaned, p)
+				}
+			}
+			return strings.Join(cleaned, sep)
+		}
+		return filepath.Join(parts...)
+	}
+	if d := strings.TrimSpace(dataDir); d != "" {
+		return join(d, "browser-profile")
+	}
+	if goos == "windows" && strings.TrimSpace(localAppData) != "" {
+		return join(localAppData, "Mote", "browser-profile")
+	}
+	if h := strings.TrimSpace(home); h != "" {
+		return join(h, ".local", "share", "mote", "browser-profile")
+	}
+	return join(".mote-data", "browser-profile")
 }
 
 // Default returns a fully populated default Config.
@@ -343,12 +393,13 @@ func Default() Config {
 			Mode: "workspace-write", Require: true,
 		},
 		Web: WebToolsConfig{
-			FetchEnabled:    true,
-			FetchMaxBytes:   1 << 20,
-			FetchTimeoutSec: 30,
-			SearchProvider:  "duckduckgo",
-			BrowserEnabled:  true,
-			BrowserBinary:   "agent-browser",
+			FetchEnabled:          true,
+			FetchMaxBytes:         1 << 20,
+			FetchTimeoutSec:       30,
+			SearchProvider:        "duckduckgo",
+			BrowserEnabled:        true,
+			BrowserBinary:         "agent-browser",
+			BrowserPersistProfile: true,
 		},
 		Plugins: PluginsConfig{
 			Enabled:       true,
@@ -431,6 +482,7 @@ func Load(workspace string, configPath string, trustProject bool) (Config, *Cred
 
 	cfg.DataDir = ExpandHome(cfg.DataDir)
 	cfg.SessionDB = ExpandHome(cfg.SessionDB)
+	cfg.Web.BrowserProfileDir = ExpandHome(strings.TrimSpace(cfg.Web.BrowserProfileDir))
 	if err := cfg.Validate(); err != nil {
 		return cfg, nil, err
 	}

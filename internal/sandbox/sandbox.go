@@ -55,6 +55,47 @@ func (s *Sandbox) WaitRuntimeEnv(ctx context.Context) {
 	}
 }
 
+// WithWritableDirs returns a shallow clone of s with additional writable
+// directories scoped to the returned Sandbox (for example, the browser's
+// persistent Chrome profile dir), without widening the shared sandbox used by
+// shell commands.
+func (s *Sandbox) WithWritableDirs(dirs ...string) *Sandbox {
+	if s == nil {
+		return nil
+	}
+	clone := &Sandbox{
+		Cfg:          s.Cfg,
+		Workspace:    s.Workspace,
+		detectFn:     s.detectFn,
+		extraEnv:     append([]string(nil), s.extraEnv...),
+		readOnlyDirs: append([]string(nil), s.readOnlyDirs...),
+		writableDirs: append([]string(nil), s.writableDirs...),
+		waitEnv:      s.waitEnv,
+	}
+	for _, dir := range dirs {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(d); err == nil {
+			d = abs
+		}
+		clone.writableDirs = append(clone.writableDirs, d)
+	}
+	return clone
+}
+
+// WithExtraEnv returns a shallow clone of s with additional environment
+// overrides appended without mutating the shared Sandbox.
+func (s *Sandbox) WithExtraEnv(env ...string) *Sandbox {
+	if s == nil {
+		return nil
+	}
+	clone := s.WithWritableDirs()
+	clone.extraEnv = append(clone.extraEnv, env...)
+	return clone
+}
+
 // MergeEnvironment applies extra assignments over a base environment, replacing
 // duplicate keys (case-insensitively on Windows) instead of duplicating them.
 func MergeEnvironment(base, extra []string) []string {
@@ -164,6 +205,7 @@ func Environment() []string {
 		"RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
 		"AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROFILE", "AGENT_BROWSER_CDP",
 		"AGENT_BROWSER_AUTO_CONNECT", "AGENT_BROWSER_PIN_TAB", "AGENT_BROWSER_HEADED",
+		"AGENT_BROWSER_NO_VERSION_CHECK",
 	}
 	for _, k := range keys {
 		if v, ok := os.LookupEnv(k); ok {
@@ -245,6 +287,9 @@ func (s *Sandbox) buildSeatbeltProfile(mode string) string {
 		for _, dir := range s.writableDirs {
 			if dir != "" {
 				fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", dir)
+				if realDir, err := filepath.EvalSymlinks(dir); err == nil && realDir != dir {
+					fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", realDir)
+				}
 			}
 		}
 	}

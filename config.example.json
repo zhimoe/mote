@@ -66,6 +66,9 @@
     "search_provider": "duckduckgo",
     "browser_enabled": true,
     "browser_binary": "agent-browser",
+    "browser_headed": false,
+    "browser_persist_profile": true,
+    "browser_profile_dir": "",
     "allowed_domains": [],
     "denied_domains": []
   },
