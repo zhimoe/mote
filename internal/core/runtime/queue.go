@@ -231,5 +231,5 @@ func (r *Runtime) QueueUpdatePayload(ctx context.Context, sessionID string) map[
 	if err != nil {
 		return map[string]any{"resync_required": true}
 	}
-	return map[string]any{"revision": state.Revision, "steering": state.Steering, "followup": state.FollowUp}
+	return map[string]any{"promoted_id": "", "revision": state.Revision, "steering": state.Steering, "followup": state.FollowUp}
 }

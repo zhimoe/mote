@@ -161,7 +161,9 @@ func (s *Server) startLocked(ctx context.Context, broker *sessionBroker, job sto
 	}
 
 	if job.FromQueue {
-		s.publishQueueLocked(broker, sid)
+		payload := s.rt.QueueUpdatePayload(s.lifetime, sid)
+		payload["promoted_id"] = turnID
+		broker.PublishLocked(protocol.Event{SessionID: sid, Type: protocol.EventQueueUpdate, Payload: payload})
 	}
 	broker.Unlock()
 	approvalHook := protocol.ApprovalHookFunc(func(aCtx context.Context, req protocol.ApprovalRequest) (decision protocol.ApprovalDecision, err error) {

@@ -208,9 +208,11 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	if in.AskHook != nil {
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "ask_question")
 	}
+	userMessageID := uuid.New().String()
 	send(protocol.EventTurnStart, map[string]any{
-		"provider": provName,
-		"model":    model,
+		"user_message_id": userMessageID,
+		"provider":        provName,
+		"model":           model,
 	})
 
 	if e.plugins != nil {
@@ -225,7 +227,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 
 	// Append user message to session tree.
 	userMsg := protocol.Message{
-		ID:        uuid.New().String(),
+		ID:        userMessageID,
 		ParentID:  sess.HeadEventID,
 		SessionID: sess.ID,
 		Role:      protocol.RoleUser,

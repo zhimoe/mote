@@ -128,7 +128,7 @@ type PermissionsConfig struct {
 	Ask             []string `json:"ask,omitempty"`
 	Deny            []string `json:"deny,omitempty"`
 	ProtectedPaths  []string `json:"protected_paths,omitempty"`
-	AllowPrivateNet bool     `json:"allow_private_net,omitzero"`
+	AllowPrivateNet bool     `json:"allow_private_net"`
 }
 
 // SandboxConfig configures OS-level process sandboxing.

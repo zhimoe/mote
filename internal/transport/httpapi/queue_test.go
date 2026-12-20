@@ -313,4 +313,13 @@ func TestWebQueueReconnect(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "mote_queue_depth 1\n") || !strings.Contains(w.Body.String(), "mote_active_turns 1\n") {
 		t.Fatal(w.Body)
 	}
+	p.release <- struct{}{}
+	if update := read(c, "queue_update"); !strings.Contains(update, `"promoted_id":"`) {
+		t.Fatal(update)
+	}
+	if start := read(c, "turn_start"); !strings.Contains(start, `"user_message_id":"`) {
+		t.Fatal(start)
+	}
+	p.release <- struct{}{}
+	read(c, "done")
 }

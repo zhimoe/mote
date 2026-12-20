@@ -312,10 +312,14 @@ func (m *Manager) provision(ctx context.Context) {
 	} else {
 		m.pyReady.Store(true)
 	}
-	if err := m.ensureNode(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("node environment: %w", err))
-	} else {
-		m.ndReady.Store(true)
+	_, nodeErr := exec.LookPath("node")
+	npm, npmErr := lookNPM()
+	if nodeErr == nil && npmErr == nil {
+		if err := m.ensureNode(ctx, npm); err != nil {
+			errs = append(errs, fmt.Errorf("node environment: %w", err))
+		} else {
+			m.ndReady.Store(true)
+		}
 	}
 	m.setErr(errors.Join(errs...))
 }
@@ -359,13 +363,29 @@ func failureRecent(marker string) bool {
 	return time.Since(info.ModTime()) < failureBackoff
 }
 
+// Probe the managed interpreter in isolated mode. A workspace module or
+// PYTHONPATH override must not mask a damaged shared environment.
+func (m *Manager) checkPythonModules(ctx context.Context) error {
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	const script = `import sys, importlib.util
+aliases = {"python-docx":"docx", "python-pptx":"pptx", "Pillow":"PIL"}
+missing = [p for p in sys.argv[1:] if importlib.util.find_spec(aliases.get(p,p)) is None]
+if missing: sys.exit("missing packages: " + ", ".join(missing))`
+	args := append([]string{"-I", "-c", script}, PythonPackages...)
+	if out, err := runCaptured(probe, m.PythonDir(), nil, m.PythonExe(), args...); err != nil {
+		return fmt.Errorf("managed Python probe failed: %w: %s", err, out)
+	}
+	return nil
+}
+
 func (m *Manager) ensurePython(ctx context.Context) error {
 	digest := digestOf(append([]string{envVersion, runtime.GOOS, runtime.GOARCH}, PythonPackages...)...)
 	pyDir := m.PythonDir()
 	marker := filepath.Join(pyDir, ".mote-env.json")
 	failed := filepath.Join(m.Root, ".python-failed")
 	if _, err := os.Stat(m.PythonExe()); err == nil && markerMatches(marker, digest) {
-		return nil
+		return m.checkPythonModules(ctx)
 	}
 	if failureRecent(failed) {
 		return errors.New("recent setup failure; will retry later")
@@ -415,6 +435,9 @@ func (m *Manager) installPythonWithUV(ctx context.Context, uv, pyDir, digest, ma
 	if _, err := os.Stat(m.PythonExe()); err != nil {
 		return fmt.Errorf("managed python missing after install: %w", err)
 	}
+	if err := m.checkPythonModules(ctx); err != nil {
+		return err
+	}
 	return writeMarker(marker, digest)
 }
 
@@ -449,24 +472,28 @@ func (m *Manager) installPythonWithVenv(ctx context.Context, base string, baseAr
 	if out, err := runCaptured(ctx, "", []string{"PIP_DISABLE_PIP_VERSION_CHECK=1"}, m.PythonExe(), installArgs...); err != nil {
 		return fmt.Errorf("pip install: %w\n%s", err, out)
 	}
+	if err := m.checkPythonModules(ctx); err != nil {
+		return err
+	}
 	return writeMarker(marker, digest)
 }
 
-func (m *Manager) ensureNode(ctx context.Context) error {
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		return nil // Node is optional on the host.
+func (m *Manager) nodePackagesPresent() bool {
+	for _, name := range NodePackages {
+		info, err := os.Stat(filepath.Join(m.NodeModulesDir(), name, "package.json"))
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
 	}
-	npmPath, err := lookNPM()
-	if err != nil {
-		return nil
-	}
-	_ = nodeBin
+	return true
+}
+
+func (m *Manager) ensureNode(ctx context.Context, npmPath string) error {
 	digest := digestOf(append([]string{envVersion, runtime.GOOS, runtime.GOARCH}, NodePackages...)...)
 	nodeDir := m.NodeDir()
 	marker := filepath.Join(nodeDir, ".mote-env.json")
 	failed := filepath.Join(m.Root, ".node-failed")
-	if markerMatches(marker, digest) {
+	if markerMatches(marker, digest) && m.nodePackagesPresent() {
 		return nil
 	}
 	if failureRecent(failed) {
@@ -486,6 +513,9 @@ func (m *Manager) ensureNode(ctx context.Context) error {
 			_ = os.WriteFile(failed, []byte(msg.Error()), 0o600)
 		}
 		return msg
+	}
+	if !m.nodePackagesPresent() {
+		return errors.New("npm install left missing package manifests")
 	}
 	_ = os.Remove(failed)
 	return writeMarker(marker, digest)

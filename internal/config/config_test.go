@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -157,4 +158,13 @@ func TestPrivateNetDefaultAndOptOut(t *testing.T) {
 	if cfg.Permissions.AllowPrivateNet {
 		t.Fatal("explicit allow_private_net=false must be respected")
 	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := Default()
+	if err := json.Unmarshal(data, &restored); err != nil || restored.Permissions.AllowPrivateNet {
+		t.Fatalf("lost opt-out: %v", err)
+	}
+
 }

@@ -202,19 +202,36 @@ esac
 		func(context.Context) string { return "s" }, nil)
 	defer mgr.CloseSession("")
 	tool, _ := reg.Get("browser")
-	ctx, cancel := context.WithTimeout(ctxForSession("s"), 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), sidKey{}, "s"), 10*time.Second)
 	defer cancel()
-	_, err := tool.Execute(ctx, map[string]any{"action": "snapshot"})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("cancelled snapshot error = %v", err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.Execute(ctx, map[string]any{"action": "snapshot"})
+		done <- err
+	}()
+	// Cancel only after the shell has started its child and published its PID.
+	var pid int
+	for pid <= 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("snapshot exited before child was ready: %v", err)
+		case <-ctx.Done():
+			t.Fatal("child startup timed out")
+		case <-time.After(10 * time.Millisecond):
+			data, err := os.ReadFile(pidFile)
+			if err == nil {
+				pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+			}
+		}
 	}
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatal("stub did not record child pid", err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 0 {
-		t.Fatalf("child pid = %q %v", data, err)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("snapshot error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot did not stop")
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {

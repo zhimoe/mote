@@ -107,3 +107,38 @@ func TestToolDirsFromEnv(t *testing.T) {
 		t.Fatalf("ReadOnlyDirs missing tools dir: %v", dirs)
 	}
 }
+
+func TestDamagedEnvironment(t *testing.T) {
+	m := New(t.TempDir())
+	if m.nodePackagesPresent() {
+		t.Fatal("empty prefix passed")
+	}
+	for _, name := range NodePackages {
+		dir := filepath.Join(m.NodeModulesDir(), name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !m.nodePackagesPresent() {
+		t.Fatal("complete prefix rejected")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := os.MkdirAll(m.pythonBinDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.PythonExe(), []byte("#!/bin/sh\necho 'missing packages: httpx' >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	digest := digestOf(append([]string{envVersion, runtime.GOOS, runtime.GOARCH}, PythonPackages...)...)
+	if err := writeMarker(filepath.Join(m.PythonDir(), ".mote-env.json"), digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ensurePython(t.Context()); err == nil || !strings.Contains(err.Error(), "httpx") {
+		t.Fatalf("cached probe: %v", err)
+	}
+}
