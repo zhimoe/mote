@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 	"uuid"
 
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/core/engine"
+	"github.com/zhimoe/mote/internal/memory"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/tools"
@@ -107,6 +110,8 @@ func (r *Runtime) registerBuiltinTools() {
 		}
 	}
 	r.Browsers = browser.RegisterWithHooks(r.Registry, r.Config.Web, r.Config.Workspace, r.Config.Permissions.AllowPrivateNet, sessionIDFromCtx, r.Sandbox, browserHooks)
+	memory.Register(r.Registry)
+	r.registerSearchSessionsTool()
 	r.skillTools = r.Skills.Tools()
 	if err := r.Registry.ReplaceExtensions(nil, r.skillTools, len(r.Skills.List()) == 0); err != nil {
 		panic(err)
@@ -339,7 +344,177 @@ func (r *Runtime) registerBuiltinTools() {
 		"apply_patch", "read_image", "bash_output", "kill_shell", "write_stdin",
 		"git_log", "git_commit", "update_plan",
 		"web_fetch", "web_search", "browser", "codemode",
-		"ask_question", "spawn_agent",
+		"ask_question", "memory", "search_sessions", "spawn_agent",
 		"agent_changes", "merge_agent", "list_agents", "wait_agent", "ask_parent", "answer_agent", "send_agent", "cancel_agent",
 	)
+}
+
+func (r *Runtime) registerSearchSessionsTool() {
+	r.Registry.MustRegister(&tools.FuncTool{
+		ToolName:      "search_sessions",
+		PromptSnippet: "Search past chat sessions in this workspace by keyword or read a concise summary of a specific past session",
+		PromptGuidelines: []string{
+			"When the user refers to prior work from an earlier session (e.g. 'last week's report', 'the error we fixed earlier', 'yesterday's draft'), call search_sessions to retrieve relevant past session snippets instead of guessing.",
+		},
+		ToolDesc: "Read-only search over past sessions in the current workspace. Pass query to search messages and titles (or omit query to list recent sessions), or pass session_id to read a concise user/assistant transcript summary of that session.",
+		ToolParams: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{
+					"type":        "string",
+					"description": "Search keywords (matches message content and session titles). Omit to list recent sessions.",
+				},
+				"session_id": map[string]any{
+					"type":        "string",
+					"description": "Optional past session ID to inspect a concise transcript summary",
+				},
+				"limit": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"maximum":     10,
+					"description": "Maximum sessions or snippets to return (default 5)",
+				},
+			},
+		},
+		Risk:     protocol.RiskRead,
+		Parallel: true,
+		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
+			if r.Store == nil {
+				return "Session history store is unavailable.", nil
+			}
+			currentSID := sessionIDFromCtx(ctx)
+			targetSID, _ := args["session_id"].(string)
+			targetSID = strings.TrimSpace(targetSID)
+			query, _ := args["query"].(string)
+			query = strings.TrimSpace(query)
+			limit := 5
+			switch v := args["limit"].(type) {
+			case int:
+				limit = v
+			case float64:
+				limit = int(v)
+			}
+			limit = min(max(limit, 1), 10)
+
+			sessions, err := r.Store.ListSessions(ctx, 100)
+			if err != nil {
+				return "", err
+			}
+			byID := make(map[string]protocol.Session, len(sessions))
+			topLevel := make([]protocol.Session, 0, len(sessions))
+			for _, s := range sessions {
+				if strings.TrimSpace(s.AgentProfile) != "" || s.ID == currentSID {
+					continue
+				}
+				byID[s.ID] = s
+				topLevel = append(topLevel, s)
+			}
+
+			if targetSID != "" {
+				sess, ok := byID[targetSID]
+				if !ok {
+					return fmt.Sprintf("Past session %q not found in this workspace.", targetSID), nil
+				}
+				msgs, err := r.Store.ListBranch(ctx, sess.ID, "")
+				if err != nil {
+					return "", err
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "Session %s | %s | updated %s\n", sess.ID, cmp.Or(strings.TrimSpace(sess.Title), "(untitled)"), sess.UpdatedAt.Format(time.DateTime))
+				const maxBudget = 4000
+				written := 0
+				for _, m := range msgs {
+					if m.Role != protocol.RoleUser && m.Role != protocol.RoleAssistant {
+						continue
+					}
+					text := strings.TrimSpace(m.Content)
+					if text == "" {
+						continue
+					}
+					runes := []rune(strings.ReplaceAll(text, "\n", " "))
+					if len(runes) > 360 {
+						runes = append(runes[:360], '…')
+					}
+					line := fmt.Sprintf("[%s] %s\n", m.Role, string(runes))
+					if b.Len()+len(line) > maxBudget {
+						b.WriteString("...(truncated)\n")
+						break
+					}
+					b.WriteString(line)
+					written++
+				}
+				if written == 0 {
+					b.WriteString("(no user/assistant messages)\n")
+				}
+				return strings.TrimSpace(b.String()), nil
+			}
+
+			if query == "" {
+				if len(topLevel) == 0 {
+					return "No prior sessions found in this workspace.", nil
+				}
+				if len(topLevel) > limit {
+					topLevel = topLevel[:limit]
+				}
+				var b strings.Builder
+				b.WriteString("Recent past sessions:\n")
+				for _, s := range topLevel {
+					fmt.Fprintf(&b, "- %s | %s | updated %s\n", s.ID, cmp.Or(strings.TrimSpace(s.Title), "(untitled)"), s.UpdatedAt.Format(time.DateTime))
+				}
+				return strings.TrimSpace(b.String()), nil
+			}
+
+			hits, err := r.Store.SearchMessages(ctx, query, 60)
+			if err != nil {
+				return "", err
+			}
+			type match struct {
+				sess    protocol.Session
+				snippet string
+			}
+			matches := make([]match, 0, limit)
+			seen := make(map[string]bool)
+			for _, h := range hits {
+				sess, ok := byID[h.SessionID]
+				if !ok || seen[h.SessionID] {
+					continue
+				}
+				seen[h.SessionID] = true
+				snippet := strings.TrimSpace(strings.ReplaceAll(h.Snippet, "\n", " "))
+				if runes := []rune(snippet); len(runes) > 220 {
+					snippet = string(runes[:220]) + "…"
+				}
+				matches = append(matches, match{sess: sess, snippet: snippet})
+				if len(matches) >= limit {
+					break
+				}
+			}
+			if len(matches) < limit {
+				lowerQ := strings.ToLower(query)
+				for _, s := range topLevel {
+					if seen[s.ID] || !strings.Contains(strings.ToLower(s.Title), lowerQ) {
+						continue
+					}
+					seen[s.ID] = true
+					matches = append(matches, match{sess: s, snippet: "(matched title)"})
+					if len(matches) >= limit {
+						break
+					}
+				}
+			}
+			if len(matches) == 0 {
+				return fmt.Sprintf("No past sessions matched %q.", query), nil
+			}
+			slices.SortStableFunc(matches, func(a, b match) int {
+				return b.sess.UpdatedAt.Compare(a.sess.UpdatedAt)
+			})
+			var b strings.Builder
+			fmt.Fprintf(&b, "Past sessions matching %q:\n", query)
+			for _, m := range matches {
+				fmt.Fprintf(&b, "- %s | %s | updated %s\n  %s\n", m.sess.ID, cmp.Or(strings.TrimSpace(m.sess.Title), "(untitled)"), m.sess.UpdatedAt.Format(time.DateTime), m.snippet)
+			}
+			b.WriteString("Use search_sessions(session_id=\"...\") to read more context from a matched session.")
+			return strings.TrimSpace(b.String()), nil
+		},
+	})
 }

@@ -396,6 +396,7 @@ func (r *Runtime) RunTurn(ctx context.Context, in engine.TurnInput, emit func(pr
 		readOnly:     in.ReadOnly,
 		depth:        in.Depth,
 	})
+	r.refreshSystemPrompt()
 	return r.Engine.RunTurn(turnCtx, in, emit)
 }
 

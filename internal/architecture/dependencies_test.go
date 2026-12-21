@@ -19,15 +19,6 @@ var dependencies = map[string][]string{
 	"cmd/mote": {
 		"internal/cli",
 	},
-	"cmd/mote-cloud": {
-		"platform/cloud",
-	},
-	"cmd/mote-cloud-mock-cos": {},
-	"cmd/mote-cloud-mock-llm": {},
-	"cmd/mote-cloud-mock-mcp": {},
-	"cmd/mote-cloud-sandboxd": {
-		"platform/cloud",
-	},
 	"cmd/mote-gateway": {
 		"platform/gateway",
 	},
@@ -73,6 +64,7 @@ var dependencies = map[string][]string{
 		"internal/instructions",
 		"internal/llm",
 		"internal/mcp",
+		"internal/memory",
 		"internal/plugins",
 		"internal/proc",
 		"internal/protocol",
@@ -108,6 +100,11 @@ var dependencies = map[string][]string{
 		"internal/sandbox",
 		"internal/tools",
 		"internal/version",
+	},
+	"internal/memory": {
+		"internal/config",
+		"internal/protocol",
+		"internal/tools",
 	},
 	"internal/plugins": {
 		"internal/config",
@@ -213,7 +210,6 @@ var dependencies = map[string][]string{
 		"internal/protocol",
 		"internal/tools",
 	},
-	"platform/cloud": {},
 	"platform/gateway": {
 		"internal/protocol",
 	},

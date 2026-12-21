@@ -173,6 +173,8 @@ type WebToolsConfig struct {
 	BrowserHeaded         bool     `json:"browser_headed"`
 	BrowserPersistProfile bool     `json:"browser_persist_profile"`
 	BrowserProfileDir     string   `json:"browser_profile_dir,omitempty"`
+	BrowserAutoConnect    bool     `json:"browser_auto_connect,omitzero"`
+	BrowserCDP            string   `json:"browser_cdp,omitempty"`
 	AllowedDomains        []string `json:"allowed_domains,omitempty"`
 	DeniedDomains         []string `json:"denied_domains,omitempty"`
 }
@@ -399,6 +401,7 @@ func Default() Config {
 			SearchProvider:        "duckduckgo",
 			BrowserEnabled:        true,
 			BrowserBinary:         "agent-browser",
+			BrowserHeaded:         runtime.GOOS == "darwin" || runtime.GOOS == "windows",
 			BrowserPersistProfile: true,
 		},
 		Plugins: PluginsConfig{

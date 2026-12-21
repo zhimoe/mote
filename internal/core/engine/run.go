@@ -207,6 +207,8 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	}
 	if in.AskHook != nil {
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "ask_question")
+		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "memory")
+		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "search_sessions")
 	}
 	userMessageID := uuid.New().String()
 	send(protocol.EventTurnStart, map[string]any{

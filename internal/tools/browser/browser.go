@@ -84,25 +84,48 @@ func ResolveProfileDirForOS(cfg config.WebToolsConfig, dataDir, goos string, get
 	return config.BrowserProfileDirForOS(goos, dataDir, localAppData, home)
 }
 
+// PersistentProfileSessionName returns a deterministic agent-browser session
+// name bound to a persistent Chrome profile directory. Reusing the same session
+// name across Mote chat sessions and restarts prevents Chrome SingletonLock /
+// exit-code-21 collisions when the previous session or login window is still open.
+func PersistentProfileSessionName(profileDir string) string {
+	canon := canonicalizePath(profileDir)
+	if runtime.GOOS == "windows" {
+		canon = strings.ToLower(canon)
+	}
+	hash := sha256.Sum256([]byte("profile:" + canon))
+	return "mote-prof-" + hex.EncodeToString(hash[:12])
+}
+
 // BuildBaseArgs builds the global agent-browser flags for launching/operating a session.
-// Note that `agent-browser` rejects combining --allowed-domains with --profile.
+// Note that `agent-browser` rejects combining --allowed-domains with --profile,
+// --cdp, or --auto-connect.
 func BuildBaseArgs(sessionName string, cfg config.WebToolsConfig, allowedDomains []string, profileDir string, seatbeltNested bool) ([]string, error) {
 	cmdArgs := []string{"--session", sessionName}
+	cdp := strings.TrimSpace(cfg.BrowserCDP)
+	attaching := cdp != "" || cfg.BrowserAutoConnect
 	if len(allowedDomains) > 0 {
+		if attaching {
+			return nil, fmt.Errorf("browser CDP/auto-connect cannot be combined with web.allowed_domains in agent-browser; disable browser_auto_connect/browser_cdp or clear allowed_domains")
+		}
 		if profileDir != "" {
 			return nil, fmt.Errorf("browser persistent profile cannot be combined with web.allowed_domains in agent-browser; disable browser_persist_profile or clear allowed_domains")
 		}
 		cmdArgs = append(cmdArgs, "--allowed-domains", strings.Join(allowedDomains, ","))
+	} else if cdp != "" {
+		cmdArgs = append(cmdArgs, "--cdp", cdp, "--pin-tab")
+	} else if cfg.BrowserAutoConnect {
+		cmdArgs = append(cmdArgs, "--auto-connect", "--pin-tab")
 	} else if profileDir != "" {
-		cmdArgs = append(cmdArgs, "--profile", profileDir)
+		cmdArgs = append(cmdArgs, "--profile", profileDir, "--restore")
 	}
-	if cfg.BrowserHeaded {
+	if !attaching && cfg.BrowserHeaded {
 		cmdArgs = append(cmdArgs, "--headed")
 	}
 	if cfg.BrowserProvider != "" {
 		cmdArgs = append(cmdArgs, "-p", cfg.BrowserProvider)
 	}
-	if seatbeltNested {
+	if !attaching && seatbeltNested {
 		cmdArgs = append(cmdArgs, "--args", "--no-sandbox")
 	}
 	return cmdArgs, nil
@@ -192,7 +215,10 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 		PromptSnippet: "Automate Chrome via agent-browser with optional headed mode and persistent login profile",
 		PromptGuidelines: []string{
 			"Use browser only when web_fetch cannot handle interactive pages; requires network permission.",
+			"Prefer snapshot and get_text over eval or screenshot for reading page content and inspecting elements; avoid eval unless structured extraction truly requires JavaScript (eval prompts the user for confirmation), and use screenshot only for visual/UI verification, high-risk audit proof, or when the user explicitly asks for an image.",
+			"When taking a screenshot after open or navigation, wait or snapshot first to confirm dynamic/SPA pages have finished loading so you do not capture a blank transition screen.",
 			"When a page requires QR scan, SSO login, MFA, or CAPTCHA, call browser with action=handoff and a clear instruction so the user can complete it in the visible Chrome window before continuing.",
+			"When using a persistent profile, do NOT call browser(action=close) after finishing a task; leave the Chrome window open so follow-up turns and new sessions reuse the live window and login state without relaunching Chrome.",
 			"For high-risk actions (approving requests, submitting irreversible forms, deleting data, sending messages/emails, payments), pass confirm=true and a concise reason so the user explicitly approves first.",
 		},
 		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, click, fill, type, press, download, screenshot, get_text, eval, wait, back, reload, handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Requires permissions.allow_private_net=true in Mote config (or externally enforced browser egress isolation); there is no per-call allow_private_net argument.",
@@ -232,6 +258,9 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 					return "", fmt.Errorf("browser handoff requires an interactive session")
 				}
 				msg := cmp.Or(strings.TrimSpace(val), strings.TrimSpace(reason), "请在可见的 Chrome 窗口中完成登录、扫码或验证码操作，完成后点击继续。")
+				if !cfg.BrowserHeaded && strings.TrimSpace(cfg.BrowserCDP) == "" && !cfg.BrowserAutoConnect {
+					msg += "\n（提示：当前未开启有头模式，如未看到 Chrome 窗口，请在「设置 → 扩展 → 浏览器」开启“有头模式”或点击“打开工作台 Chrome（提前登录）”。）"
+				}
 				return hooks.Handoff(ctx, msg)
 			}
 
@@ -247,7 +276,6 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			if sid == "" {
 				return "", fmt.Errorf("browser requires an active Mote session")
 			}
-			name := browserSessionName(namespace, sid, sess)
 
 			if !allowPrivate && !cfg.BrowserEgressIsolated && action != "close" {
 				return "", fmt.Errorf("browser network access is disabled by Mote policy: enable permissions.allow_private_net in Mote config (MoteBench: 设置 → 权限与沙箱 → 允许访问私有网络和浏览器), or set web.browser_egress_isolated=true only when the host enforces browser egress isolation externally. Passing allow_private_net as a browser tool argument has no effect")
@@ -257,6 +285,12 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			home, _ := os.UserHomeDir()
 			if profileDir != "" && isRestrictedSecretPath(profileDir, home) {
 				return "", fmt.Errorf("browser_profile_dir %q cannot be inside a protected credential directory (.ssh, .aws, .gnupg, .config/mote); choose another path such as ~/.local/share/mote/browser-profile", profileDir)
+			}
+
+			attaching := strings.TrimSpace(cfg.BrowserCDP) != "" || cfg.BrowserAutoConnect
+			name := browserSessionName(namespace, sid, sess)
+			if !attaching && profileDir != "" {
+				name = PersistentProfileSessionName(profileDir)
 			}
 
 			seatbeltActive := false
@@ -297,7 +331,7 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				}
 			}
 
-			if profileDir != "" && action != "close" {
+			if profileDir != "" && !attaching && action != "close" {
 				if err := os.MkdirAll(profileDir, 0o700); err != nil {
 					return "", fmt.Errorf("create browser profile dir %q: %w", profileDir, err)
 				}
@@ -422,16 +456,16 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 					return "", err
 				}
 				cmd.Dir = ws
-				proc.ConfigureGroup(cmd)
+				configureBrowserProcess(cmd)
 				buf := proc.NewBoundedBuffer(0)
 				cmd.Stdout = buf
 				cmd.Stderr = buf
 				if err = cmd.Start(); err == nil {
-					if attachErr := proc.AttachGroup(cmd); attachErr != nil {
-						return "", errors.Join(fmt.Errorf("attach browser process group: %w", attachErr), proc.KillGroup(cmd), cmd.Wait())
+					if attachErr := attachBrowserProcess(cmd); attachErr != nil {
+						return "", errors.Join(fmt.Errorf("attach browser process group: %w", attachErr), killBrowserProcess(cmd), cmd.Wait())
 					}
 					err = cmd.Wait()
-					proc.ReleaseGroup(cmd)
+					releaseBrowserProcess(cmd)
 				}
 				out := buf.String()
 				if ctx.Err() != nil {
@@ -447,6 +481,18 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			mgr.sessions[name] = session{sid, func(ctx context.Context) error { _, err := run(ctx, "close", closeArgs); return err }}
 			mgr.mu.Unlock()
 			out, err := run(runCtx, action, cmdArgs)
+			if err != nil && action == "open" && !attaching && profileDir != "" && isProfileLockError(err.Error()) {
+				// Release any wedged agent-browser daemon on this profile and retry once.
+				closeCtx, closeCancel := context.WithTimeout(ctx, 8*time.Second)
+				_, _ = run(closeCtx, "close", closeArgs)
+				closeCancel()
+				time.Sleep(400 * time.Millisecond)
+				if retryOut, retryErr := run(runCtx, action, cmdArgs); retryErr == nil {
+					out, err = retryOut, nil
+				} else {
+					return "", fmt.Errorf("%w\n[提示] 持久化 Chrome Profile 目录 (%s) 正被其他 Chrome 窗口占用，请先关闭该窗口后再重试，或在「设置 → 扩展 → 浏览器」中点击“打开工作台 Chrome”。", retryErr, profileDir)
+				}
+			}
 			if err != nil {
 				return "", err
 			}
@@ -573,6 +619,14 @@ func sweepStaleBrowserTemp(ws string, maxAge time.Duration) {
 			continue
 		}
 	}
+}
+
+func isProfileLockError(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "exit code: 21") ||
+		strings.Contains(lower, "process_singleton") ||
+		strings.Contains(lower, "singletonlock") ||
+		strings.Contains(lower, "devtoolsactiveport")
 }
 
 func browserSessionName(runtimeID, sessionID, label string) string {

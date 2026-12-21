@@ -62,7 +62,7 @@ func TestBuildArgsAndCloseBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildBaseArgs: %v", err)
 	}
-	want := []string{"--session", "mote-abc", "--profile", "/data/browser-profile", "--headed", "-p", "local", "--args", "--no-sandbox"}
+	want := []string{"--session", "mote-abc", "--profile", "/data/browser-profile", "--restore", "--headed", "-p", "local", "--args", "--no-sandbox"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("BuildBaseArgs = %v, want %v", args, want)
 	}
@@ -86,6 +86,40 @@ func TestBuildArgsAndCloseBoundary(t *testing.T) {
 	closeArgs := BuildCloseArgs("mote-abc", "local")
 	if !slices.Equal(closeArgs, []string{"--session", "mote-abc", "-p", "local", "close"}) {
 		t.Fatalf("BuildCloseArgs = %v", closeArgs)
+	}
+
+	// CDP attach omits --profile, --headed, and --no-sandbox, and pins tab.
+	cdpArgs, err := BuildBaseArgs("mote-abc", config.WebToolsConfig{
+		BrowserHeaded:         true,
+		BrowserPersistProfile: true,
+		BrowserCDP:            "9222",
+	}, nil, "/data/browser-profile", true)
+	if err != nil {
+		t.Fatalf("BuildBaseArgs CDP: %v", err)
+	}
+	wantCDP := []string{"--session", "mote-abc", "--cdp", "9222", "--pin-tab"}
+	if !slices.Equal(cdpArgs, wantCDP) {
+		t.Fatalf("BuildBaseArgs CDP = %v, want %v", cdpArgs, wantCDP)
+	}
+
+	// Auto-connect attach omits --profile, --headed, and --no-sandbox, and pins tab.
+	autoArgs, err := BuildBaseArgs("mote-abc", config.WebToolsConfig{
+		BrowserHeaded:      true,
+		BrowserAutoConnect: true,
+	}, nil, "/data/browser-profile", true)
+	if err != nil {
+		t.Fatalf("BuildBaseArgs auto-connect: %v", err)
+	}
+	wantAuto := []string{"--session", "mote-abc", "--auto-connect", "--pin-tab"}
+	if !slices.Equal(autoArgs, wantAuto) {
+		t.Fatalf("BuildBaseArgs auto-connect = %v, want %v", autoArgs, wantAuto)
+	}
+
+	// PersistentProfileSessionName is deterministic for the same profile path.
+	p1 := PersistentProfileSessionName("/tmp/mote/browser-profile")
+	p2 := PersistentProfileSessionName("/tmp/mote/../mote/browser-profile")
+	if p1 == "" || p1 != p2 || !strings.HasPrefix(p1, "mote-prof-") {
+		t.Fatalf("PersistentProfileSessionName mismatch: %q vs %q", p1, p2)
 	}
 }
 
@@ -166,8 +200,8 @@ func TestClosePreservesPersistentProfileAndHooks(t *testing.T) {
 	if len(lines) < 2 {
 		t.Fatalf("expected open and close invocations, got %q", logged)
 	}
-	if !strings.Contains(lines[0], "--profile "+profDir) || !strings.Contains(lines[0], "--headed") {
-		t.Fatalf("open args missing --profile or --headed: %q", lines[0])
+	if !strings.Contains(lines[0], "--profile "+profDir+" --restore") || !strings.Contains(lines[0], "--headed") {
+		t.Fatalf("open args missing --profile/--restore or --headed: %q", lines[0])
 	}
 	if strings.Contains(lines[1], "--profile") || strings.Contains(lines[1], "--headed") || !strings.HasSuffix(lines[1], " close") {
 		t.Fatalf("close args should not include launch-only flags: %q", lines[1])
