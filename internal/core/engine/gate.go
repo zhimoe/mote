@@ -91,7 +91,7 @@ func (e *Engine) ExecuteToolGate(
 		mode = state.Mode
 	}
 	decision, reason, provenance := e.policy.EvaluateModeDetailed(mode, sessionID, tc.Name, tool.RiskLevel(), tc.Arguments, skipConfirm)
-	if decision == security.DecisionAllow && state.Tainted() && !skipConfirm && !e.policy.HasSessionGrant(sessionID, tc.Name, tc.Arguments) {
+	if decision == security.DecisionAllow && state.Tainted() && !skipConfirm && !e.policy.HasSessionGrant(sessionID, tc.Name, tc.Arguments) && !isReadOnlyBrowserAction(tc.Name, tc.Arguments) {
 		egress := false
 		if et, ok := tool.(tools.EgressTool); ok {
 			egress = et.Egress()
@@ -282,6 +282,23 @@ func (e *Engine) ExecuteToolGate(
 	}
 
 	return res, tTrace
+}
+
+// isReadOnlyBrowserAction identifies non-mutating browser inspection and
+// lifecycle actions that do not navigate to new origins, submit forms, execute
+// arbitrary JS, or download files, so they do not trigger redundant
+// taint_reapproval popups on every step after open.
+func isReadOnlyBrowserAction(toolName string, args map[string]any) bool {
+	if toolName != "browser" {
+		return false
+	}
+	action, _ := args["action"].(string)
+	switch action {
+	case "snapshot", "get_text", "wait", "screenshot", "back", "reload", "handoff", "close":
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *Engine) executeToolBatch(

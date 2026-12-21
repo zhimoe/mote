@@ -238,4 +238,12 @@ func TestBrowserConfirmationAndGrants(t *testing.T) {
 	if d, _ := pol.Evaluate("s1", "browser", protocol.RiskExec, args); d != DecisionAllow {
 		t.Fatalf("session grant should allow exact browser eval, got %s", d)
 	}
+	// Session grant on browser(eval) should cover subsequent eval calls in the same session,
+	// without granting unrelated actions such as download.
+	if d, _ := pol.Evaluate("s1", "browser", protocol.RiskExec, map[string]any{"action": "eval", "value": "document.title"}); d != DecisionAllow {
+		t.Fatalf("session grant should allow subsequent browser eval in same session, got %s", d)
+	}
+	if d, _ := pol.Evaluate("s1", "browser", protocol.RiskExec, map[string]any{"action": "download", "ref": "@e1"}); d != DecisionAsk {
+		t.Fatalf("browser eval grant must not waive download confirmation, got %s", d)
+	}
 }

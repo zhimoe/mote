@@ -125,6 +125,14 @@ func (p *PolicyEngine) hasSessionGrant(sessionID, toolName string, args map[stri
 }
 
 func grantKey(name string, args map[string]any) string {
+	// Scope browser session grants per action (e.g. eval, click, open) so
+	// "always allow in this session" does not re-prompt for every distinct ref
+	// or JS expression.
+	if name == "browser" {
+		if action, ok := args["action"].(string); ok && strings.TrimSpace(action) != "" {
+			return "browser:action:" + strings.TrimSpace(action)
+		}
+	}
 	b, err := json.Marshal(args, json.Deterministic(true))
 	if err != nil {
 		return ""
