@@ -43,7 +43,7 @@ func TestBrowserScreenshotPublishesArtifactInWebSession(t *testing.T) {
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := map[string]any{"web": map[string]any{"browser_enabled": true, "browser_egress_isolated": true, "browser_binary": bin}}
+	cfg := map[string]any{"web": map[string]any{"browser_persist_profile": false, "browser_enabled": true, "browser_egress_isolated": true, "browser_binary": bin}}
 	raw, _ := json.Marshal(cfg)
 	if err := os.WriteFile(filepath.Join(home, "config.json"), raw, 0600); err != nil {
 		t.Fatal(err)

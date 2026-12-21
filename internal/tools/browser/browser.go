@@ -5,10 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/zhimoe/mote/internal/sandbox"
-	"github.com/zhimoe/mote/internal/workspace"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,9 +21,11 @@ import (
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/proc"
 	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/sandbox"
 	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/tools"
 	"github.com/zhimoe/mote/internal/tools/web"
+	"github.com/zhimoe/mote/internal/workspace"
 )
 
 // Available checks whether the configured agent-browser binary is on PATH.
@@ -36,6 +37,7 @@ func Available(binary string) (string, bool) {
 
 // Hooks delivers browser-produced files and human-in-the-loop prompts into hosted sessions.
 type Hooks struct {
+	Policy func(context.Context, map[string]any) (security.Decision, string)
 	// DataDir is Mote's data directory used to place the default persistent Chrome profile.
 	DataDir string
 	// Publish snapshots a freshly delivered workspace file as a session artifact
@@ -202,7 +204,7 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 		return nil
 	}
 	sweepStaleBrowserTemp(ws, time.Hour)
-	mgr := &Manager{sessions: make(map[string]session)}
+	mgr := &Manager{sessions: make(map[string]*session)}
 	bin := cmp.Or(strings.TrimSpace(cfg.BrowserBinary), "agent-browser")
 	namespace := uuid.New().String()
 	egress, err := security.NewEgressPolicy(cfg.AllowedDomains, cfg.DeniedDomains)
@@ -218,17 +220,21 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			"Prefer snapshot and get_text over eval or screenshot for reading page content and inspecting elements; avoid eval unless structured extraction truly requires JavaScript (eval prompts the user for confirmation), and use screenshot only for visual/UI verification, high-risk audit proof, or when the user explicitly asks for an image.",
 			"When taking a screenshot after open or navigation, wait or snapshot first to confirm dynamic/SPA pages have finished loading so you do not capture a blank transition screen.",
 			"When a page requires QR scan, SSO login, MFA, or CAPTCHA, call browser with action=handoff and a clear instruction so the user can complete it in the visible Chrome window before continuing.",
-			"When using a persistent profile, do NOT call browser(action=close) after finishing a task; leave the Chrome window open so follow-up turns and new sessions reuse the live window and login state without relaunching Chrome.",
+			"Use session labels for separate tabs. Use observe=snapshot with open, click or act. Close finished task tabs with close; managed login state survives. Never reuse refs across labels.",
 			"For high-risk actions (approving requests, submitting irreversible forms, deleting data, sending messages/emails, payments), pass confirm=true and a concise reason so the user explicitly approves first.",
 		},
-		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, click, fill, type, press, download, screenshot, get_text, eval, wait, back, reload, handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Requires permissions.allow_private_net=true in Mote config (or externally enforced browser egress isolation); there is no per-call allow_private_net argument.",
+		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, diff, tabs (own session labels), act (1-8 fill/type steps with optional final click), click, fill, type, press, frame (ref selector or main), console, network (request summaries), upload (ref and workspace root filename in value, requires approval), download, screenshot, get_text, eval, wait, back, reload, handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Requires permissions.allow_private_net=true in Mote config (or externally enforced browser egress isolation); there is no per-call allow_private_net argument.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type": "string",
-					"enum": []string{"open", "snapshot", "click", "fill", "type", "press", "download", "screenshot", "get_text", "eval", "wait", "back", "reload", "handoff", "close"},
+					"enum": []string{"frame", "console", "network", "upload", "tabs", "diff", "act", "open", "snapshot", "click", "fill", "type", "press", "download", "screenshot", "get_text", "eval", "wait", "back", "reload", "handoff", "close"},
 				},
+				"observe":   map[string]any{"type": "string", "enum": []string{"snapshot", "diff"}, "description": "Return a fresh observation after a successful action"},
+				"condition": map[string]any{"type": "string", "enum": []string{"selector", "text", "load", "url", "ms"}, "description": "For wait, supply the condition target in value"},
+				"steps": map[string]any{"type": "array", "minItems": 1, "maxItems": 8, "items": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"action", "ref"}, "properties": map[string]any{
+					"action": map[string]any{"type": "string", "enum": []string{"fill", "type", "click"}}, "ref": map[string]any{"type": "string"}, "value": map[string]any{"type": "string"}, "confirm": map[string]any{"type": "boolean"}, "reason": map[string]any{"type": "string"}}}},
 				"url":     map[string]any{"type": "string", "description": "Target URL (for action=open)"},
 				"ref":     map[string]any{"type": "string", "description": "Element ref like @e1 or CSS selector (for click/fill/type/get_text)"},
 				"value":   map[string]any{"type": "string", "description": "Text, key, JS expression, file path, wait ms, or handoff instructions"},
@@ -281,41 +287,79 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				return "", fmt.Errorf("browser network access is disabled by Mote policy: enable permissions.allow_private_net in Mote config (MoteBench: 设置 → 权限与沙箱 → 允许访问私有网络和浏览器), or set web.browser_egress_isolated=true only when the host enforces browser egress isolation externally. Passing allow_private_net as a browser tool argument has no effect")
 			}
 
-			profileDir := ResolveProfileDir(cfg, hooks.DataDir)
-			home, _ := os.UserHomeDir()
-			if profileDir != "" && isRestrictedSecretPath(profileDir, home) {
-				return "", fmt.Errorf("browser_profile_dir %q cannot be inside a protected credential directory (.ssh, .aws, .gnupg, .config/mote); choose another path such as ~/.local/share/mote/browser-profile", profileDir)
-			}
-
-			attaching := strings.TrimSpace(cfg.BrowserCDP) != "" || cfg.BrowserAutoConnect
 			name := browserSessionName(namespace, sid, sess)
-			if !attaching && profileDir != "" {
-				name = PersistentProfileSessionName(profileDir)
+			if action == "tabs" || action == "close" {
+				mgr.gate.Lock()
+				defer mgr.gate.Unlock()
+				if action == "tabs" {
+					labels := []string{}
+					for _, s := range mgr.sessions {
+						if s.id == sid {
+							labels = append(labels, s.label)
+						}
+					}
+					slices.Sort(labels)
+					data, _ := json.Marshal(labels)
+					return string(data), nil
+				}
+				if s, ok := mgr.sessions[name]; ok {
+					c, cancel := context.WithTimeout(ctx, 15*time.Second)
+					defer cancel()
+					err := mgr.release(c, name, s)
+					if err != nil {
+						return "", err
+					}
+				}
+				return "Browser task closed.", nil
 			}
-
+			observe, _ := args["observe"].(string)
+			if observe != "" && observe != "snapshot" && observe != "diff" {
+				return "", errors.New("invalid observation")
+			}
+			if observe != "" && (action == "download" || action == "screenshot") {
+				return "", errors.New("observation unavailable for file actions")
+			}
+			attaching := strings.TrimSpace(cfg.BrowserCDP) != "" || cfg.BrowserAutoConnect
+			profileDir := ""
+			home, _ := os.UserHomeDir()
+			if !attaching {
+				profileDir = ResolveProfileDir(cfg, hooks.DataDir)
+				if profileDir != "" && !filepath.IsAbs(profileDir) {
+					return "", errors.New("browser_profile_dir must be an absolute path")
+				}
+				if isRestrictedSecretPath(profileDir, home) {
+					return "", errors.New("browser_profile_dir cannot be inside a protected credential directory")
+				}
+			}
 			seatbeltActive := false
 			if sb != nil {
 				st := sb.Detect()
 				seatbeltActive = st.Backend == "seatbelt" && st.Mode != "" && st.Mode != "off"
 			}
 
-			closeArgs := BuildCloseArgs(name, cfg.BrowserProvider)
 			var cmdArgs []string
-			if action == "close" {
-				cmdArgs = slices.Clone(closeArgs)
-			} else {
-				var buildErr error
-				cmdArgs, buildErr = BuildBaseArgs(name, cfg, egress.AllowedDomains(), profileDir, seatbeltActive)
-				if buildErr != nil {
-					return "", buildErr
+			var steps []step
+			if action == "upload" {
+				if !validDownloadTarget(val) || ref == "" {
+					return "", errors.New("upload requires ref and a workspace root filename")
 				}
+				if hooks.Policy == nil {
+					return "", errors.New("upload requires a policy evaluator")
+				}
+				decision, why := hooks.Policy(ctx, map[string]any{"action": "upload", "path": val})
+				if decision == security.DecisionDeny {
+					return "", fmt.Errorf("upload denied: %s", why)
+				}
+				confirm = true
 			}
-
-			if confirm && action != "close" && action != "snapshot" && action != "get_text" && action != "screenshot" && action != "wait" {
+			if confirm && action != "snapshot" && action != "get_text" && action != "screenshot" && action != "wait" {
 				if hooks.Confirm == nil {
 					return "", fmt.Errorf("high-risk browser action %q requires interactive confirmation", action)
 				}
 				summary := fmt.Sprintf("browser %s", action)
+				if action == "upload" {
+					summary += " " + val + " →"
+				}
 				if ref != "" {
 					summary += " " + ref
 				}
@@ -328,12 +372,6 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				}
 				if !approved {
 					return "Browser action denied by user.", nil
-				}
-			}
-
-			if profileDir != "" && !attaching && action != "close" {
-				if err := os.MkdirAll(profileDir, 0o700); err != nil {
-					return "", fmt.Errorf("create browser profile dir %q: %w", profileDir, err)
 				}
 			}
 
@@ -356,11 +394,30 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 						extraWrite = append(extraWrite, dtmp)
 					}
 				}
-				browserSB = sb.WithWritableDirs(extraWrite...).WithExtraEnv("AGENT_BROWSER_NO_VERSION_CHECK=1")
+				browserSB = sb.WithWritableDirs(extraWrite...)
 			}
 
 			var staged, deliverTarget string
 			switch action {
+			case "frame":
+				if ref == "" {
+					return "", errors.New("frame requires a selector or main")
+				}
+				cmdArgs = []string{"frame", ref}
+			case "console":
+				cmdArgs = []string{"console"}
+			case "network":
+				cmdArgs = []string{"network", "requests"}
+			case "upload":
+				cmdArgs = []string{"upload", ref}
+			case "act":
+				var err error
+				steps, err = parseSteps(args["steps"])
+				if err != nil {
+					return "", err
+				}
+			case "diff":
+				cmdArgs = []string{"diff", "snapshot"}
 			case "open":
 				if _, err := web.ValidateURLWithPolicy(urlStr, allowPrivate, egress); err != nil {
 					return "", err
@@ -432,13 +489,16 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				}
 				cmdArgs = append(cmdArgs, "eval", val)
 			case "wait":
-				cmdArgs = append(cmdArgs, "wait", cmp.Or(val, "1000"))
+				kind, _ := args["condition"].(string)
+				var err error
+				cmdArgs, err = waitArgs(kind, val)
+				if err != nil {
+					return "", err
+				}
 			case "back":
 				cmdArgs = append(cmdArgs, "back")
 			case "reload":
 				cmdArgs = append(cmdArgs, "reload")
-			case "close":
-				// closeArgs already ends with "close"; do not append it twice.
 			default:
 				return "", fmt.Errorf("unsupported browser action %q", action)
 			}
@@ -450,56 +510,58 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			if mgr.closed {
 				return "", errors.New("browser manager closed")
 			}
-			run := func(ctx context.Context, action string, cmdArgs []string) (string, error) {
-				cmd, err := browserSB.Command(ctx, binPath, cmdArgs...)
+			run := driver(browserSB, binPath, ws)
+			mgr.mu.Lock()
+			task := mgr.sessions[name]
+			if task == nil {
+				var err error
+				task, err = newSession(runCtx, sid, sess, name, profileDir, cfg, egress.AllowedDomains(), seatbeltActive, run)
+				if err != nil {
+					mgr.mu.Unlock()
+					return "", err
+				}
+				mgr.sessions[name] = task
+			}
+			mgr.mu.Unlock()
+			task.mu.Lock()
+			defer task.mu.Unlock()
+			if err := runCtx.Err(); err != nil {
+				return "", err
+			}
+			if action == "upload" {
+				path, err := stageUpload(ws, val)
 				if err != nil {
 					return "", err
 				}
-				cmd.Dir = ws
-				configureBrowserProcess(cmd)
-				buf := proc.NewBoundedBuffer(0)
-				cmd.Stdout = buf
-				cmd.Stderr = buf
-				if err = cmd.Start(); err == nil {
-					if attachErr := attachBrowserProcess(cmd); attachErr != nil {
-						return "", errors.Join(fmt.Errorf("attach browser process group: %w", attachErr), killBrowserProcess(cmd), cmd.Wait())
-					}
-					err = cmd.Wait()
-					releaseBrowserProcess(cmd)
-				}
-				out := buf.String()
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
-				if err != nil {
-					return "", fmt.Errorf("agent-browser %s failed: %w\n%s", action, err, string(out))
-				}
-				return out, nil
+				task.uploads = append(task.uploads, filepath.Dir(path))
+				cmdArgs = append(cmdArgs, path)
 			}
-			// A daemon may have started even if the client times out.
-			mgr.mu.Lock()
-			mgr.sessions[name] = session{sid, func(ctx context.Context) error { _, err := run(ctx, "close", closeArgs); return err }}
-			mgr.mu.Unlock()
-			out, err := run(runCtx, action, cmdArgs)
-			if err != nil && action == "open" && !attaching && profileDir != "" && isProfileLockError(err.Error()) {
-				// Release any wedged agent-browser daemon on this profile and retry once.
-				closeCtx, closeCancel := context.WithTimeout(ctx, 8*time.Second)
-				_, _ = run(closeCtx, "close", closeArgs)
-				closeCancel()
-				time.Sleep(400 * time.Millisecond)
-				if retryOut, retryErr := run(runCtx, action, cmdArgs); retryErr == nil {
-					out, err = retryOut, nil
-				} else {
-					return "", fmt.Errorf("%w\n[提示] 持久化 Chrome Profile 目录 (%s) 正被其他 Chrome 窗口占用，请先关闭该窗口后再重试，或在「设置 → 扩展 → 浏览器」中点击“打开工作台 Chrome”。", retryErr, profileDir)
-				}
+			var out string
+			var err error
+			if action == "act" {
+				out, err = hooks.batch(runCtx, steps, task.base, run)
+			} else {
+				out, err = run(runCtx, action, append(slices.Clone(task.base), cmdArgs...))
 			}
 			if err != nil {
 				return "", err
 			}
-			if action == "close" {
-				mgr.mu.Lock()
-				delete(mgr.sessions, name)
-				mgr.mu.Unlock()
+			if action == "network" {
+				return networkSummary(out)
+			}
+			if observe != "" {
+				obs := []string{"snapshot", "-i"}
+				if full {
+					obs = obs[:1]
+				}
+				if observe == "diff" {
+					obs = []string{"diff", "snapshot"}
+				}
+				result, obsErr := run(runCtx, observe, append(slices.Clone(task.base), obs...))
+				if obsErr != nil {
+					return "", fmt.Errorf("%s succeeded, observation failed; do not repeat the action: %w", action, obsErr)
+				}
+				return result, nil
 			}
 			if deliverTarget != "" {
 				if err := deliverStagedFile(ws, staged, deliverTarget); err != nil {
@@ -522,16 +584,47 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 	return mgr
 }
 
-type session struct {
-	id    string
-	close func(context.Context) error
+func driver(sb *sandbox.Sandbox, binPath, ws string) runner {
+	return func(ctx context.Context, action string, args []string) (string, error) {
+		cmd, err := sb.Command(ctx, binPath, append([]string{"--json"}, args...)...)
+		if err != nil {
+			return "", err
+		}
+		cmd.Dir = ws
+		cmd.Env = sandbox.MergeEnvironment(cmd.Env, []string{"AGENT_BROWSER_NO_VERSION_CHECK=1"})
+		configureBrowserProcess(cmd)
+		stdout, stderr := proc.NewBoundedBuffer(0), proc.NewBoundedBuffer(16384)
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		if err = cmd.Start(); err == nil {
+			if attachErr := attachBrowserProcess(cmd); attachErr != nil {
+				return "", errors.Join(attachErr, killBrowserProcess(cmd), cmd.Wait())
+			}
+			err = cmd.Wait()
+			releaseBrowserProcess(cmd)
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		out, parseErr := decodeResult(stdout.String())
+		if err != nil {
+			if parseErr != nil {
+				out = parseErr.Error()
+			}
+			return "", fmt.Errorf("agent-browser %s failed: %w %s %s", action, err, stderr.String(), out)
+		}
+		return out, parseErr
+	}
 }
 
 type Manager struct {
-	gate     sync.RWMutex
-	closed   bool
-	mu       sync.Mutex
-	sessions map[string]session
+	// gate excludes teardown while a task is executing. mu protects the map
+	// during concurrent execution. Each session serializes its own commands.
+	gate   sync.RWMutex
+	mu     sync.Mutex
+	closed bool
+
+	sessions map[string]*session
 }
 
 // CloseSession releases all labels for one session, or shuts down the runtime for an empty id.
@@ -551,13 +644,20 @@ func (m *Manager) CloseSession(id string) error {
 		if id != "" && s.id != id {
 			continue
 		}
-		if err := s.close(ctx); err != nil {
-			result = errors.Join(result, err)
-			continue
-		}
-		delete(m.sessions, name)
+		result = errors.Join(result, m.release(ctx, name, s))
 	}
 	return result
+}
+
+func (m *Manager) release(ctx context.Context, name string, s *session) error {
+	detached, err := s.close(ctx)
+	if detached {
+		delete(m.sessions, name)
+		for _, dir := range s.uploads {
+			err = errors.Join(err, os.RemoveAll(dir))
+		}
+	}
+	return err
 }
 
 func validDownloadTarget(target string) bool {
@@ -619,14 +719,6 @@ func sweepStaleBrowserTemp(ws string, maxAge time.Duration) {
 			continue
 		}
 	}
-}
-
-func isProfileLockError(msg string) bool {
-	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "exit code: 21") ||
-		strings.Contains(lower, "process_singleton") ||
-		strings.Contains(lower, "singletonlock") ||
-		strings.Contains(lower, "devtoolsactiveport")
 }
 
 func browserSessionName(runtimeID, sessionID, label string) string {

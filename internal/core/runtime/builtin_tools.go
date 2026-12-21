@@ -47,6 +47,9 @@ func (r *Runtime) registerBuiltinTools() {
 	coding.RegisterGitAndPlan(r.Registry, codingOpts)
 	web.Register(r.Registry, r.Config.Web, r.Config.Permissions.AllowPrivateNet)
 	browserHooks := browser.Hooks{
+		Policy: func(ctx context.Context, args map[string]any) (security.Decision, string) {
+			return r.Policy.Evaluate(sessionIDFromCtx(ctx), "browser", protocol.RiskExec, args)
+		},
 		DataDir: r.Config.DataDir,
 		Handoff: func(ctx context.Context, message string) (string, error) {
 			tc := turnContextFrom(ctx)
@@ -517,4 +520,13 @@ func (r *Runtime) registerSearchSessionsTool() {
 			return strings.TrimSpace(b.String()), nil
 		},
 	})
+}
+
+// BrowserControl deliberately ignores project overrides for global profile operations.
+func BrowserControl(ctx context.Context, op, arg string) (browser.Status, error) {
+	cfg, err := config.GlobalBrowserSettings()
+	if err != nil {
+		return browser.Status{}, err
+	}
+	return browser.Control(ctx, cfg, op, arg)
 }

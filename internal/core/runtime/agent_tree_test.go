@@ -44,10 +44,10 @@ func TestDeleteSessionDrainsAgentTree(t *testing.T) {
 	workspace := t.TempDir()
 	if runtime.GOOS != "windows" {
 		bin := filepath.Join(workspace, "browser-stub")
-		if err := os.WriteFile(bin, []byte("#!/bin/sh\nif [ \"$3\" = close ]; then echo closed >> closed; fi\n"), 0700); err != nil {
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nif [ \"$4\" = close ]; then echo closed >> closed; fi\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
-		cfg := fmt.Sprintf(`{"web":{"browser_enabled":true,"browser_egress_isolated":true,"browser_binary":%q}}`, bin)
+		cfg := fmt.Sprintf(`{"web":{"browser_persist_profile":false,"browser_enabled":true,"browser_egress_isolated":true,"browser_binary":%q}}`, bin)
 		if err := os.WriteFile(filepath.Join(os.Getenv("MOTE_CONFIG_DIR"), "config.json"), []byte(cfg), 0600); err != nil {
 			t.Fatal(err)
 		}

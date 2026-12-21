@@ -163,7 +163,7 @@ func TestProcessErrors(t *testing.T) {
 	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "helper")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\ncase $3 in close) echo closed >> log;; snapshot) exec sleep 10;; *) exit 3;; esac\n"), 0700); err != nil {
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\ncase $4 in close) echo closed >> log;; snapshot) exec sleep 10;; *) exit 3;; esac\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	reg := tools.NewRegistry()

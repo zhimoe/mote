@@ -133,6 +133,9 @@ func TestClosePreservesPersistentProfileAndHooks(t *testing.T) {
 	if err := os.MkdirAll(profDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(profDir, "DevToolsActivePort"), []byte("9222\n/devtools/browser/fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	marker := filepath.Join(profDir, "Cookies")
 	if err := os.WriteFile(marker, []byte("sso=ok"), 0o600); err != nil {
 		t.Fatal(err)
@@ -197,13 +200,13 @@ func TestClosePreservesPersistentProfileAndHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
-	if len(lines) < 2 {
+	if len(lines) != 4 {
 		t.Fatalf("expected open and close invocations, got %q", logged)
 	}
-	if !strings.Contains(lines[0], "--profile "+profDir+" --restore") || !strings.Contains(lines[0], "--headed") {
+	if !strings.Contains(lines[0], "--profile "+canonicalizePath(profDir)+" --restore") || !strings.Contains(lines[0], "--headed") {
 		t.Fatalf("open args missing --profile/--restore or --headed: %q", lines[0])
 	}
-	if strings.Contains(lines[1], "--profile") || strings.Contains(lines[1], "--headed") || !strings.HasSuffix(lines[1], " close") {
+	if strings.Contains(lines[1], "--profile") || strings.Contains(lines[1], "--headed") || !strings.Contains(lines[1], "--pin-tab open") || !strings.HasSuffix(lines[2], "tab close") || !strings.HasSuffix(lines[3], " close") {
 		t.Fatalf("close args should not include launch-only flags: %q", lines[1])
 	}
 }

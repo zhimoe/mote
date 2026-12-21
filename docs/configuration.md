@@ -112,6 +112,15 @@ MOTE_REQUIRE_NATIVE=1 go test -count=1 -v ./internal/sandbox
 
 **Worker**　同一工作区的审批、取消和连接由当前服务持有，继续使用进程内 Worker。SQLite 模式下，serve 在数据库旁按工作区路径取得排他文件锁，再启动队列恢复。重复进程退出，进程结束后系统释放锁，无须删除锁文件。仅支持本地文件系统，不提供分布式协调。不同信任域分别使用独立虚拟机或容器、系统身份、工作区、配置与数据目录、凭据、令牌及网络策略。禁止把同一实例的不同会话分给互不信任的用户。
 
-**浏览器**　在 macOS 安装 Chrome 并将 agent-browser 0.45.0 加入 PATH 后，从仓库根目录运行 [scripts/test-chrome.sh](../scripts/test-chrome.sh)。脚本启动临时 Chrome 配置和随机本机调试端口，测试使用短路径 HOME，避免 Unix 套接字长度超限。Seatbelt 内的客户端通过 CDP 验证本地跳转、文本、截图和关闭。浏览器进程在沙箱外，测试显式允许回环访问。生产环境应将浏览器单独隔离并限制调试端口，另验收出口、下载和异常退出回收。
+**浏览器**　在 macOS 安装 Chrome 并将 agent-browser 0.45.x 加入 PATH 后，从仓库根目录运行 [scripts/test-chrome.sh](../scripts/test-chrome.sh)。脚本使用临时 Chrome 配置和随机本机调试端口，测试使用短路径 HOME，避免 Unix 套接字长度超限。Seatbelt 内的客户端通过 CDP 验证本地跳转、文本、截图和关闭。测试显式允许回环访问。生产环境应将浏览器单独隔离并限制调试端口，另验收出口、下载和异常退出回收。
 
-Mote 为每个 Mote 会话和标签组合生成独立的 `--session` 名，并只关闭该会话对应的浏览器。按 agent-browser 文档约定，每个 `--session` 使用独立 daemon 与浏览器，Cookie、存储、导航历史和登录态不跨会话共享；未启用持久化状态时关闭或空闲退出即丢弃瞬态数据。Mote 回归验证会话名隔离与关闭范围，Cookie 隔离依赖该 CLI 行为。设置 `web.allowed_domains` 时向 agent-browser 传入 `--allowed-domains`，由其拦截导航、子资源、WebSocket 和 `sendBeacon`；仅设置 deny 时 Mote 只校验 `open` 的直接 URL。`browser` 的 `screenshot` 只创建尚不存在的 `.png`；`download` 需要 `ref`，`value` 省略时使用 `download-<uuid>`，目标为根目录下不存在的新文件，写入使用 `O_EXCL`，不覆盖已有文件。启用 `--files` 的文件服务时，截图和下载完成后自动快照为当前会话产物（受 `files.max_upload_bytes` 和 `files.max_session_artifacts` 限制）；发布失败会在工具结果中提示但保留工作区文件。`browser` 的 `eval` 与 `download` 即使在 `yolo` 下也要求确认，缺少交互审批通道时拒绝；`click`/`fill`/`press` 等表单操作在 `auto` 中自动放行，并在消费不可信输出后受污点审批约束。任务取消或超时会终止整个进程组；启动时清理超过 1 小时的遗留 `.mote-screen-*`/`.mote-download-*` 临时目录。人工接管浏览器尚未提供独立开启动作，需要人工介入时由部署方提供外部可交互会话。
+持久模式下，同一 Profile 使用一个 agent-browser 守护进程启动 Chrome。每个 Runtime、对话、`session` 标签组合有独立的 CDP 客户端和固定的标签页。跨工作区共用 Cookie 和站点存储，需要隔离账号时请设置不同的绝对路径 `web.browser_profile_dir`。关闭任务会释放自己的标签页。有头浏览器保留供后续使用，无头浏览器在最后一个任务退出后关闭。禁用持久化时使用独立浏览器，显式 CDP 或自动连接模式不管理外部浏览器进程。
+
+`mote browser status` 查看路径，`login [URL]` 打开独立登录页，`preview [目标ID]` 列出页面或读取单帧，`stop` 关闭空闲实例。`clear PROFILE_PATH` 会删除指定的整个托管目录与恢复文件，仅可用于确认过的当前配置路径。使用中的 Profile 会拒绝停止和清理。
+
+工具调用示例
+- `{"action":"open","url":"https://example.org","session":"report","observe":"snapshot"}` 打开并观察。后续操作须沿用标签，`tabs` 列出当前对话的标签。
+- `{"action":"act","session":"report","steps":[{"action":"fill","ref":"@e1","value":"hello"},{"action":"click","ref":"@e2"}],"observe":"snapshot"}` 按序执行至多八步，逐步检查权限及网址，点击只能在最后。失败时已完成的操作不会回滚。高风险步骤设置 `confirm` 和 `reason`。
+- `wait` 的 `condition` 可为 text、url、selector、load、ms。`diff` 查看快照变化。`frame` 用 ref 选择 iframe 或 main。用 `console` 和 `network` 检查日志与请求摘要。`upload` 使用 ref 和工作区根目录文件名 value，需要交互确认，上限 8 MiB。
+
+设置 `web.allowed_domains` 时向 agent-browser 传入 `--allowed-domains`，由其拦截导航、子资源、WebSocket 和 `sendBeacon`；仅设置 deny 时 Mote 只校验 `open` 的直接 URL。`browser` 的 `screenshot` 只创建尚不存在的 `.png`；`download` 需要 `ref`，`value` 省略时使用 `download-<uuid>`，目标为根目录下不存在的新文件，写入使用 `O_EXCL`，不覆盖已有文件。启用 `--files` 的文件服务时，截图和下载完成后自动快照为当前会话产物（受 `files.max_upload_bytes` 和 `files.max_session_artifacts` 限制）；发布失败会在工具结果中提示但保留工作区文件。`browser` 的 `eval` 与 `download` 即使在 `yolo` 下也要求确认，缺少交互审批通道时拒绝；`click`/`fill`/`press` 等表单操作在 `auto` 中自动放行，并在消费不可信输出后受污点审批约束。任务取消或超时会终止整个进程组；启动时清理超过 1 小时的遗留 `.mote-screen-*`/`.mote-download-*` 临时目录。人工接管浏览器尚未提供独立开启动作，需要人工介入时由部署方提供外部可交互会话。

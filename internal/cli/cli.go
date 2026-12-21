@@ -6,13 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"path/filepath"
-
 	"encoding/hex"
 	"encoding/json/v2"
 	"flag"
 	"fmt"
-	"github.com/gofrs/flock"
 	"io"
 	"log/slog"
 	"net"
@@ -20,11 +17,13 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/mcp"
@@ -75,6 +74,25 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runRPC(ctx, args[1:], stdin, stdout, stderr)
 	case "acp":
 		return runACP(ctx, args[1:], stdin, stdout, stderr)
+	case "browser":
+		if len(args) < 2 || len(args) > 3 {
+			fmt.Fprintln(stderr, "usage: mote browser status|login [URL]|preview [PAGE_ID]|stop|clear PROFILE_PATH")
+			return 2
+		}
+		arg := ""
+		if len(args) == 3 {
+			arg = args[2]
+		}
+		c, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		status, err := runtime.BrowserControl(c, args[1], arg)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		data, _ := json.Marshal(status)
+		fmt.Fprintln(stdout, string(data))
+		return 0
 	case "doctor":
 		return runDoctor(ctx, args[1:], stdout, stderr)
 	case "trust":
@@ -895,6 +913,7 @@ Workspace & sessions:
   tui [--session ID]             Open the terminal or resume by ID
   sessions                       list | fork | rewind | delete
   trust [path]                   Trust project configuration and extensions
+  browser status|login|preview|stop|clear  Manage workbench Chrome
   doctor [--json]                Check providers, sandbox and tools
   audit                          Inspect the security log
 

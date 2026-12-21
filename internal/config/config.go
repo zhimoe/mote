@@ -688,6 +688,19 @@ func checkWorkspace(value, root, source string) error {
 	return nil
 }
 
+// GlobalBrowserSettings avoids loading provider credentials and project
+// overrides for desktop profile management and read-only previews.
+func GlobalBrowserSettings() (Config, error) {
+	cfg := Default()
+	err := mergeConfigFile(&cfg, filepath.Join(ConfigDir(), "config.json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Config{}, err
+	}
+	cfg.DataDir = ExpandHome(cfg.DataDir)
+	cfg.Web.BrowserProfileDir = ExpandHome(strings.TrimSpace(cfg.Web.BrowserProfileDir))
+	return cfg, nil
+}
+
 func mergeConfigFile(cfg *Config, path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
