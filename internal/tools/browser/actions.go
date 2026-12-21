@@ -17,6 +17,8 @@ import (
 
 func decodeResult(raw string) (string, error) {
 	var reply struct {
+		Type    string
+		Code    string
 		Success bool
 		Data    map[string]json.RawMessage
 		Error   any
@@ -28,10 +30,20 @@ func decodeResult(raw string) (string, error) {
 		return strings.TrimSpace(raw), nil
 	}
 	if !reply.Success {
-		return "", fmt.Errorf("agent-browser: %v", reply.Error)
+		if reply.Code == "" {
+			reply.Code = reply.Type
+		}
+		return "", failure(reply.Code, reply.Error)
 	}
 	for _, k := range []string{"lifecycle", "refs", "removedRefs"} {
 		delete(reply.Data, k)
+	}
+	if obs := reply.Data["observation"]; len(obs) > 0 {
+		clean, err := cleanObservation(obs)
+		if err != nil {
+			return "", fmt.Errorf("action succeeded, cannot parse observation; do not repeat: %w", err)
+		}
+		reply.Data["observation"] = clean
 	}
 	b, err := json.Marshal(reply.Data)
 	return string(b), err

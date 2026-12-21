@@ -56,7 +56,7 @@ func Control(ctx context.Context, cfg config.Config, op, arg string) (Status, er
 		return status, err
 	}
 	defer p.gate.Unlock()
-	run := driver(nil, bin, "")
+	run := driver(nil, bin, "", web.BrowserMaxSessions)
 	if op == "login" {
 		if !persist || web.BrowserAutoConnect || web.BrowserCDP != "" || len(web.AllowedDomains) > 0 || web.BrowserProvider != "" && web.BrowserProvider != "local" {
 			return status, errors.New("提前登录需要启用独立持久化 Profile，关闭外部连接和域名白名单")

@@ -167,6 +167,7 @@ type WebToolsConfig struct {
 	SearchURL             string   `json:"search_url,omitempty"`
 	SearchKeyEnv          string   `json:"search_key_env,omitempty"`
 	BrowserEgressIsolated bool     `json:"browser_egress_isolated,omitzero"`
+	BrowserMaxSessions    int      `json:"browser_max_sessions"`
 	BrowserEnabled        bool     `json:"browser_enabled"`
 	BrowserBinary         string   `json:"browser_binary,omitempty"` // defaults to "agent-browser"
 	BrowserProvider       string   `json:"browser_provider,omitempty"`
@@ -399,6 +400,7 @@ func Default() Config {
 			FetchMaxBytes:         1 << 20,
 			FetchTimeoutSec:       30,
 			SearchProvider:        "duckduckgo",
+			BrowserMaxSessions:    8,
 			BrowserEnabled:        true,
 			BrowserBinary:         "agent-browser",
 			BrowserHeaded:         runtime.GOOS == "darwin" || runtime.GOOS == "windows",
@@ -575,6 +577,9 @@ func ApprovalModeNames() []string {
 
 // Validate checks configuration bounds and normalizes enum fields.
 func (c *Config) Validate() error {
+	if c.Web.BrowserMaxSessions < 0 {
+		return errors.New("web.browser_max_sessions must be non-negative")
+	}
 	for name, server := range c.MCPServers {
 		if server.Required && !server.Enabled {
 			return fmt.Errorf("required MCP server %q must be enabled", name)

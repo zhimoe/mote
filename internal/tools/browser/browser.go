@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -207,6 +208,8 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 	mgr := &Manager{sessions: make(map[string]*session)}
 	bin := cmp.Or(strings.TrimSpace(cfg.BrowserBinary), "agent-browser")
 	namespace := uuid.New().String()
+	var probe sync.Once
+	var native bool
 	egress, err := security.NewEgressPolicy(cfg.AllowedDomains, cfg.DeniedDomains)
 	if err != nil {
 		egress = security.DenyAllEgress()
@@ -220,18 +223,19 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			"Prefer snapshot and get_text over eval or screenshot for reading page content and inspecting elements; avoid eval unless structured extraction truly requires JavaScript (eval prompts the user for confirmation), and use screenshot only for visual/UI verification, high-risk audit proof, or when the user explicitly asks for an image.",
 			"When taking a screenshot after open or navigation, wait or snapshot first to confirm dynamic/SPA pages have finished loading so you do not capture a blank transition screen.",
 			"When a page requires QR scan, SSO login, MFA, or CAPTCHA, call browser with action=handoff and a clear instruction so the user can complete it in the visible Chrome window before continuing.",
-			"Use session labels for separate tabs. Use observe=snapshot with open, click or act. Close finished task tabs with close; managed login state survives. Never reuse refs across labels.",
+			"Use session labels for separate tabs. Prefer observe=auto on open/click/act/wait for native page changes and request diagnostics. Inspect failures and verify the intended outcome. Reuse history refs only when refsValid=true. Close finished task tabs with close; managed login state survives. Never reuse refs across labels.",
 			"For high-risk actions (approving requests, submitting irreversible forms, deleting data, sending messages/emails, payments), pass confirm=true and a concise reason so the user explicitly approves first.",
 		},
-		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, diff, tabs (own session labels), act (1-8 fill/type steps with optional final click), click, fill, type, press, frame (ref selector or main), console, network (request summaries), upload (ref and workspace root filename in value, requires approval), download, screenshot, get_text, eval, wait, back, reload, handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Requires permissions.allow_private_net=true in Mote config (or externally enforced browser egress isolation); there is no per-call allow_private_net argument.",
+		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, diff, tabs (own session labels), act (1-8 fill/type steps with optional final click), click, fill, type, press, frame (ref selector or main), console, network (request summaries), upload (ref and workspace root filename in value, requires approval), download, screenshot, get_text, eval, wait, back, forward, reload, flow_steps (approved capture only), handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Requires permissions.allow_private_net=true in Mote config (or externally enforced browser egress isolation); there is no per-call allow_private_net argument.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type": "string",
-					"enum": []string{"frame", "console", "network", "upload", "tabs", "diff", "act", "open", "snapshot", "click", "fill", "type", "press", "download", "screenshot", "get_text", "eval", "wait", "back", "reload", "handoff", "close"},
+					"enum": []string{"forward", "flow_steps", "frame", "console", "network", "upload", "tabs", "diff", "act", "open", "snapshot", "click", "fill", "type", "press", "download", "screenshot", "get_text", "eval", "wait", "back", "reload", "handoff", "close"},
 				},
-				"observe":   map[string]any{"type": "string", "enum": []string{"snapshot", "diff"}, "description": "Return a fresh observation after a successful action"},
+				"capture":   map[string]any{"type": "boolean", "description": "Only on open in a fresh label. Ask approval to capture a flow for SOP creation until close. Use flow_steps before close."},
+				"observe":   map[string]any{"type": "string", "enum": []string{"auto", "snapshot", "diff"}, "description": "Return a fresh observation after a successful action"},
 				"condition": map[string]any{"type": "string", "enum": []string{"selector", "text", "load", "url", "ms"}, "description": "For wait, supply the condition target in value"},
 				"steps": map[string]any{"type": "array", "minItems": 1, "maxItems": 8, "items": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"action", "ref"}, "properties": map[string]any{
 					"action": map[string]any{"type": "string", "enum": []string{"fill", "type", "click"}}, "ref": map[string]any{"type": "string"}, "value": map[string]any{"type": "string"}, "confirm": map[string]any{"type": "boolean"}, "reason": map[string]any{"type": "string"}}}},
@@ -313,7 +317,7 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				return "Browser task closed.", nil
 			}
 			observe, _ := args["observe"].(string)
-			if observe != "" && observe != "snapshot" && observe != "diff" {
+			if observe != "" && observe != "auto" && observe != "snapshot" && observe != "diff" {
 				return "", errors.New("invalid observation")
 			}
 			if observe != "" && (action == "download" || action == "screenshot") {
@@ -339,6 +343,14 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 
 			var cmdArgs []string
 			var steps []step
+			capture, _ := args["capture"].(bool)
+			if capture {
+				if action != "open" || sess == "" {
+					return "", errors.New("capture requires open in a new non-empty session label")
+				}
+				confirm = true
+				reason = "录制此任务直至 close，可能包含页面内容及网络数据。请勿录制登录、凭据或敏感表单。 " + reason
+			}
 			if action == "upload" {
 				if !validDownloadTarget(val) || ref == "" {
 					return "", errors.New("upload requires ref and a workspace root filename")
@@ -495,8 +507,10 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				if err != nil {
 					return "", err
 				}
-			case "back":
-				cmdArgs = append(cmdArgs, "back")
+			case "back", "forward":
+				cmdArgs = []string{action}
+			case "flow_steps":
+				cmdArgs = []string{"flow", "steps"}
 			case "reload":
 				cmdArgs = append(cmdArgs, "reload")
 			default:
@@ -510,9 +524,30 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			if mgr.closed {
 				return "", errors.New("browser manager closed")
 			}
-			run := driver(browserSB, binPath, ws)
+			run := driver(browserSB, binPath, ws, cfg.BrowserMaxSessions)
+			useNative := (observe == "auto" || observe == "snapshot") && !full && canObserve(action)
+			if useNative || capture {
+				probe.Do(func() {
+					c, stop := context.WithTimeout(runCtx, 3*time.Second)
+					defer stop()
+					help, err := run(c, "help", []string{"--help"})
+					native = err == nil && strings.Contains(help, "--observe")
+				})
+				useNative = useNative && native
+				if capture && !native {
+					return "", errors.New("flow capture requires agent-browser 0.45.1 or newer")
+				}
+			}
 			mgr.mu.Lock()
 			task := mgr.sessions[name]
+			if capture && task != nil {
+				mgr.mu.Unlock()
+				return "", errors.New("use a fresh label for recording")
+			}
+			if action == "flow_steps" && task == nil {
+				mgr.mu.Unlock()
+				return "", errors.New("no recording in this label")
+			}
 			if task == nil {
 				var err error
 				task, err = newSession(runCtx, sid, sess, name, profileDir, cfg, egress.AllowedDomains(), seatbeltActive, run)
@@ -520,11 +555,18 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 					mgr.mu.Unlock()
 					return "", err
 				}
+				task.mu.Lock()
+				task.recording = capture
 				mgr.sessions[name] = task
+				mgr.mu.Unlock()
+			} else {
+				mgr.mu.Unlock()
+				task.mu.Lock()
 			}
-			mgr.mu.Unlock()
-			task.mu.Lock()
 			defer task.mu.Unlock()
+			if task.rejected {
+				return "", errors.New("session admission failed; try again after releasing an unused label")
+			}
 			if err := runCtx.Err(); err != nil {
 				return "", err
 			}
@@ -536,32 +578,51 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				task.uploads = append(task.uploads, filepath.Dir(path))
 				cmdArgs = append(cmdArgs, path)
 			}
+			if action == "flow_steps" && !task.recording {
+				return "", errors.New("this label has no approved recording")
+			}
 			var out string
 			var err error
+			base := slices.Clone(task.base)
+			if capture {
+				base = append(base, "--capture", "flow")
+			}
 			if action == "act" {
-				out, err = hooks.batch(runCtx, steps, task.base, run)
+				remaining := len(steps)
+				batchRun := func(c context.Context, op string, argv []string) (string, error) {
+					if op != "get url" {
+						remaining--
+						if remaining == 0 && useNative {
+							argv = append([]string{"--observe"}, argv...)
+						}
+					}
+					return run(c, op, argv)
+				}
+				out, err = hooks.batch(runCtx, steps, base, batchRun)
 			} else {
-				out, err = run(runCtx, action, append(slices.Clone(task.base), cmdArgs...))
+				if useNative {
+					base = append(base, "--observe")
+				}
+				out, err = run(runCtx, action, append(base, cmdArgs...))
 			}
 			if err != nil {
-				return "", err
+				var failure *browserError
+				if errors.As(err, &failure) && failure.code == "session_limit" {
+					task.rejected = true
+					mgr.mu.Lock()
+					defer mgr.mu.Unlock()
+					return "", errors.Join(err, mgr.release(runCtx, name, task))
+				}
+				return recoverRef(runCtx, run, task.base, err)
+			}
+			if action == "flow_steps" {
+				return flowOutline(out)
 			}
 			if action == "network" {
 				return networkSummary(out)
 			}
-			if observe != "" {
-				obs := []string{"snapshot", "-i"}
-				if full {
-					obs = obs[:1]
-				}
-				if observe == "diff" {
-					obs = []string{"diff", "snapshot"}
-				}
-				result, obsErr := run(runCtx, observe, append(slices.Clone(task.base), obs...))
-				if obsErr != nil {
-					return "", fmt.Errorf("%s succeeded, observation failed; do not repeat the action: %w", action, obsErr)
-				}
-				return result, nil
+			if observe != "" || action == "back" || action == "forward" {
+				return observeResult(runCtx, run, task.base, action, observe, out, full)
 			}
 			if deliverTarget != "" {
 				if err := deliverStagedFile(ws, staged, deliverTarget); err != nil {
@@ -584,14 +645,14 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 	return mgr
 }
 
-func driver(sb *sandbox.Sandbox, binPath, ws string) runner {
+func driver(sb *sandbox.Sandbox, binPath, ws string, limit int) runner {
 	return func(ctx context.Context, action string, args []string) (string, error) {
 		cmd, err := sb.Command(ctx, binPath, append([]string{"--json"}, args...)...)
 		if err != nil {
 			return "", err
 		}
 		cmd.Dir = ws
-		cmd.Env = sandbox.MergeEnvironment(cmd.Env, []string{"AGENT_BROWSER_NO_VERSION_CHECK=1"})
+		cmd.Env = sandbox.MergeEnvironment(cmd.Env, []string{"AGENT_BROWSER_NO_VERSION_CHECK=1", "AGENT_BROWSER_MAX_SESSIONS=" + strconv.Itoa(limit)})
 		configureBrowserProcess(cmd)
 		stdout, stderr := proc.NewBoundedBuffer(0), proc.NewBoundedBuffer(16384)
 		cmd.Stdout = stdout
@@ -609,7 +670,7 @@ func driver(sb *sandbox.Sandbox, binPath, ws string) runner {
 		out, parseErr := decodeResult(stdout.String())
 		if err != nil {
 			if parseErr != nil {
-				out = parseErr.Error()
+				return "", fmt.Errorf("agent-browser %s failed: %w", action, parseErr)
 			}
 			return "", fmt.Errorf("agent-browser %s failed: %w %s %s", action, err, stderr.String(), out)
 		}

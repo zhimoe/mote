@@ -118,9 +118,15 @@ MOTE_REQUIRE_NATIVE=1 go test -count=1 -v ./internal/sandbox
 
 `mote browser status` 查看路径，`login [URL]` 打开独立登录页，`preview [目标ID]` 列出页面或读取单帧，`stop` 关闭空闲实例。`clear PROFILE_PATH` 会删除指定的整个托管目录与恢复文件，仅可用于确认过的当前配置路径。使用中的 Profile 会拒绝停止和清理。
 
+`web.browser_max_sessions` 默认 8，0 表示不限。上限按 agent-browser 的 socket 目录计算，托管 Chrome 自身也占一个名额。达到上限时，先查看本对话的 tabs 并释放已完成的任务页。
+
+建议对交互和等待使用 `observe="auto"`。0.45.1 会返回快照或增量、请求稳定状态和失败摘要。旧版退回只读快照。历史导航的 refsValid 为真时可复用引用。过期引用只触发重新观察，不自动重复提交。
+
+仅在制作 SOP 并获批准时，在新 session 标签的 open 上设置 `capture=true`。录制期间不要输入凭据。调用 `flow_steps` 获取脱敏步骤草稿，close 后停止录制。定时执行使用经核对的 SOP 和重新定位的控件，遇到人工确认即停止。
+
 工具调用示例
-- `{"action":"open","url":"https://example.org","session":"report","observe":"snapshot"}` 打开并观察。后续操作须沿用标签，`tabs` 列出当前对话的标签。
-- `{"action":"act","session":"report","steps":[{"action":"fill","ref":"@e1","value":"hello"},{"action":"click","ref":"@e2"}],"observe":"snapshot"}` 按序执行至多八步，逐步检查权限及网址，点击只能在最后。失败时已完成的操作不会回滚。高风险步骤设置 `confirm` 和 `reason`。
+- `{"action":"open","url":"https://example.org","session":"report","observe":"auto"}` 打开并观察。后续操作须沿用标签，`tabs` 列出当前对话的标签。
+- `{"action":"act","session":"report","steps":[{"action":"fill","ref":"@e1","value":"hello"},{"action":"click","ref":"@e2"}],"observe":"auto"}` 按序执行至多八步，逐步检查权限及网址，点击只能在最后。失败时已完成的操作不会回滚。高风险步骤设置 `confirm` 和 `reason`。
 - `wait` 的 `condition` 可为 text、url、selector、load、ms。`diff` 查看快照变化。`frame` 用 ref 选择 iframe 或 main。用 `console` 和 `network` 检查日志与请求摘要。`upload` 使用 ref 和工作区根目录文件名 value，需要交互确认，上限 8 MiB。
 
 设置 `web.allowed_domains` 时向 agent-browser 传入 `--allowed-domains`，由其拦截导航、子资源、WebSocket 和 `sendBeacon`；仅设置 deny 时 Mote 只校验 `open` 的直接 URL。`browser` 的 `screenshot` 只创建尚不存在的 `.png`；`download` 需要 `ref`，`value` 省略时使用 `download-<uuid>`，目标为根目录下不存在的新文件，写入使用 `O_EXCL`，不覆盖已有文件。启用 `--files` 的文件服务时，截图和下载完成后自动快照为当前会话产物（受 `files.max_upload_bytes` 和 `files.max_session_artifacts` 限制）；发布失败会在工具结果中提示但保留工作区文件。`browser` 的 `eval` 与 `download` 即使在 `yolo` 下也要求确认，缺少交互审批通道时拒绝；`click`/`fill`/`press` 等表单操作在 `auto` 中自动放行，并在消费不可信输出后受污点审批约束。任务取消或超时会终止整个进程组；启动时清理超过 1 小时的遗留 `.mote-screen-*`/`.mote-download-*` 临时目录。人工接管浏览器尚未提供独立开启动作，需要人工介入时由部署方提供外部可交互会话。

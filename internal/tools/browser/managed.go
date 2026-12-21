@@ -136,6 +136,8 @@ type session struct {
 	mu        sync.Mutex
 	id, label string
 	base      []string
+	recording bool
+	rejected  bool
 	uploads   []string
 	close     func(context.Context) (bool, error)
 }
@@ -158,9 +160,10 @@ func newSession(ctx context.Context, sid, label, name, dir string, cfg config.We
 		return nil, err
 	}
 	pinned := slices.Contains(base, "--pin-tab")
-	closeSession := func(ctx context.Context) (bool, error) {
+	task := &session{id: sid, label: label, base: base}
+	task.close = func(ctx context.Context) (bool, error) {
 		var tabErr error
-		if pinned {
+		if pinned && !task.rejected {
 			_, tabErr = run(ctx, "release tab", append(slices.Clone(base), "tab", "close"))
 		}
 		_, err := run(ctx, "close", BuildCloseArgs(name, cfg.BrowserProvider))
@@ -172,5 +175,5 @@ func newSession(ctx context.Context, sid, label, name, dir string, cfg config.We
 		}
 		return true, errors.Join(tabErr, err)
 	}
-	return &session{id: sid, label: label, base: base, close: closeSession}, nil
+	return task, nil
 }

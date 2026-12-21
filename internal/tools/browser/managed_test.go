@@ -33,11 +33,11 @@ func TestChromeManagedWorkspaces(t *testing.T) {
 		fmt.Fprintf(w, `<input><button onclick="this.innerText='done'+document.querySelector('input').value">%s</button>`, r.URL.Path)
 	}))
 	defer srv.Close()
-	cfg := config.Config{DataDir: home, Web: config.WebToolsConfig{BrowserBinary: bin, BrowserEnabled: true, BrowserPersistProfile: true}}
+	cfg := config.Config{DataDir: home, Web: config.WebToolsConfig{BrowserMaxSessions: 4, BrowserBinary: bin, BrowserEnabled: true, BrowserPersistProfile: true}}
 	start := func() (tools.Tool, *Manager) {
 		reg := tools.NewRegistry()
 		mgr := RegisterWithHooks(reg, cfg.Web, t.TempDir(), true, func(context.Context) string { return "same-id" }, nil, Hooks{
-			DataDir: home, Policy: func(context.Context, map[string]any) (security.Decision, string) { return security.DecisionAllow, "" },
+			DataDir: home, Confirm: func(context.Context, string, string) (bool, error) { return true, nil }, Policy: func(context.Context, map[string]any) (security.Decision, string) { return security.DecisionAllow, "" },
 		})
 		tool, _ := reg.Get("browser")
 		return tool, mgr
@@ -59,7 +59,8 @@ func TestChromeManagedWorkspaces(t *testing.T) {
 	}{{a, "/A"}, {b, "/B"}} {
 		call(x.tool, map[string]any{"action": "open", "url": srv.URL + x.path, "observe": "snapshot"}, x.path)
 	}
-	call(a, map[string]any{"action": "open", "session": "extra", "url": srv.URL + "/C", "observe": "snapshot"}, "/C")
+	call(a, map[string]any{"action": "open", "session": "extra", "url": srv.URL + "/C", "observe": "auto", "capture": true}, "observation")
+	call(a, map[string]any{"action": "flow_steps", "session": "extra"}, "approved URL")
 	status, err := Control(t.Context(), cfg, "preview", "")
 	if err != nil || len(status.Pages) < 3 {
 		t.Fatalf("preview tabs: %v %v", status.Pages, err)
@@ -69,12 +70,15 @@ func TestChromeManagedWorkspaces(t *testing.T) {
 		t.Fatalf("preview screenshot: %v", err)
 	}
 	call(a, map[string]any{"action": "network"}, "/A")
+	if _, err := a.Execute(t.Context(), map[string]any{"action": "open", "session": "tooMany", "url": srv.URL + "/D"}); err == nil || !strings.Contains(err.Error(), "session_limit") {
+		t.Fatalf("session limit: %v", err)
+	}
 	call(a, map[string]any{"action": "tabs"}, `["","extra"]`)
 	call(b, map[string]any{"action": "tabs"}, `[""]`)
 	if _, err := Control(t.Context(), cfg, "clear", filepath.Join(home, "browser-profile")); err == nil || !strings.Contains(err.Error(), "任务") {
 		t.Fatalf("active profile clear: %v", err)
 	}
-	call(a, map[string]any{"action": "act", "steps": []step{{Action: "fill", Ref: "@e1", Value: "A"}, {Action: "click", Ref: "@e2"}}, "observe": "snapshot"}, "doneA")
+	call(a, map[string]any{"action": "act", "steps": []step{{Action: "fill", Ref: "@e1", Value: "A"}, {Action: "click", Ref: "@e2"}}, "observe": "auto"}, "doneA")
 	if err := ma.CloseSession(""); err != nil {
 		t.Fatal(err)
 	}
