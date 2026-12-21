@@ -58,11 +58,25 @@ func (e *Engine) DefaultChoice() ModelChoice {
 type stateKey struct{}
 type TurnState struct {
 	ModelChoice
-	ID, Mode string
-	Send     func(protocol.EventType, map[string]any)
-	usage    *protocol.Usage
-	budget   *TurnBudget
-	tainted  atomic.Bool
+	ID, Mode       string
+	Send           func(protocol.EventType, map[string]any)
+	usage          *protocol.Usage
+	budget         *TurnBudget
+	tainted        atomic.Bool
+	approvalWaitMS atomic.Int64
+}
+
+func (s *TurnState) AddApprovalWait(ms int64) {
+	if s != nil && ms > 0 {
+		s.approvalWaitMS.Add(ms)
+	}
+}
+
+func (s *TurnState) ApprovalWaitMS() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.approvalWaitMS.Load()
 }
 
 // MarkTainted records that untrusted tool output entered this turn. Subsequent

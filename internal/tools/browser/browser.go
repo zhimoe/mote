@@ -253,6 +253,12 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 		Parallel:  false,
 		IsTainted: true,
 		IsEgress:  true,
+		AvailableFn: func() (bool, string) {
+			if _, ok := Available(bin); !ok {
+				return false, fmt.Sprintf("agent-browser binary %q not found on PATH; use web_fetch/web_search instead", bin)
+			}
+			return true, ""
+		},
 		ExecuteFn: func(ctx context.Context, args map[string]any) (output string, retErr error) {
 			action, _ := args["action"].(string)
 			urlStr, _ := args["url"].(string)

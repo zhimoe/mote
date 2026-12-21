@@ -288,6 +288,12 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 					cmdErr.Status = "exit_error"
 					cmdErr.ExitCode = exitErr.ExitCode()
 				}
+				if hint := shellRecoveryHint(cmdErr.ExitCode, outStr); hint != "" {
+					if cmdErr.Output != "" && !strings.HasSuffix(cmdErr.Output, "\n") {
+						cmdErr.Output += "\n"
+					}
+					cmdErr.Output += hint
+				}
 				return "", cmdErr
 			}
 			if outStr == "" {
@@ -455,6 +461,20 @@ func (m *ShellManager) KillJob(owner, id string) error {
 	}
 	job.cancel()
 	return nil
+}
+
+func shellRecoveryHint(exitCode int, output string) string {
+	if exitCode == 127 || strings.Contains(output, "command not found") {
+		return "[hint: command not found (exit 127). The binary is missing from PATH; use an available alternative tool instead of retrying it.]"
+	}
+	if strings.Contains(output, "Operation not permitted") || strings.Contains(output, "Read-only file system") {
+		return "[hint: sandbox denied the operation. Keep temporary files inside the workspace (not /tmp), and use web_fetch/web_search for network access if shell networking is restricted.]"
+	}
+	if strings.Contains(output, "HTTP/1.1 401") || strings.Contains(output, "HTTP/1.1 403") ||
+		strings.Contains(output, "HTTP/2 401") || strings.Contains(output, "HTTP/2 403") {
+		return "[hint: endpoint returned HTTP 401/403 (unauthorized/forbidden). Try another legitimate public source instead of retrying the same URL.]"
+	}
+	return ""
 }
 
 func (m *ShellManager) CloseSession(id string) {

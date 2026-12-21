@@ -221,21 +221,30 @@ type TurnTransition struct {
 
 // TurnTrace captures end-to-end observability for a single agent turn.
 type TurnTrace struct {
-	TurnID       string           `json:"turn_id"`
-	SessionID    string           `json:"session_id"`
-	Provider     string           `json:"provider"`
-	Model        string           `json:"model"`
-	UserInput    string           `json:"user_input"`
-	Steps        int              `json:"steps"`
-	Usage        Usage            `json:"usage"`
-	Tools        []ToolTrace      `json:"tools,omitempty"`
-	Transitions  []TurnTransition `json:"transitions,omitempty"`
-	PrefixDigest string           `json:"prefix_digest,omitempty"`
-	StopReason   StopReason       `json:"stop_reason"`
-	Error        string           `json:"error,omitempty"`
-	StartedAt    time.Time        `json:"started_at"`
-	FinishedAt   time.Time        `json:"finished_at"`
-	DurationMS   int64            `json:"duration_ms"`
+	TurnID                    string           `json:"turn_id"`
+	SessionID                 string           `json:"session_id"`
+	Provider                  string           `json:"provider"`
+	Model                     string           `json:"model"`
+	UserInput                 string           `json:"user_input"`
+	Steps                     int              `json:"steps"`
+	Usage                     Usage            `json:"usage"`
+	Tools                     []ToolTrace      `json:"tools,omitempty"`
+	Transitions               []TurnTransition `json:"transitions,omitempty"`
+	PrefixDigest              string           `json:"prefix_digest,omitempty"`
+	StopReason                StopReason       `json:"stop_reason"`
+	Error                     string           `json:"error,omitempty"`
+	StartedAt                 time.Time        `json:"started_at"`
+	FinishedAt                time.Time        `json:"finished_at"`
+	DurationMS                int64            `json:"duration_ms"`
+	TimeToFirstTokenMS        int64            `json:"time_to_first_token_ms,omitzero"`
+	TimeToFirstToolMS         int64            `json:"time_to_first_tool_ms,omitzero"`
+	TimeToFirstUsefulResultMS int64            `json:"time_to_first_useful_result_ms,omitzero"`
+	ModelDurationMS           int64            `json:"model_duration_ms,omitzero"`
+	ToolDurationMS            int64            `json:"tool_duration_ms,omitzero"`
+	ApprovalWaitMS            int64            `json:"approval_wait_ms,omitzero"`
+	ModelRounds               int              `json:"model_rounds,omitzero"`
+	ToolCalls                 int              `json:"tool_calls,omitzero"`
+	CacheHitTokens            int              `json:"cache_hit_tokens,omitzero"`
 }
 
 // TurnRun identifies a turn accepted by the HTTP runtime across connections.

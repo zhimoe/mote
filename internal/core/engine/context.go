@@ -405,7 +405,7 @@ func (e *Engine) EstimateContext(ctx context.Context, sid string, allowed []stri
 	}
 	e.mu.RUnlock()
 	mode := e.policy.SessionMode(sid)
-	system += "\n\n" + runtimePromptBlock(mode, e.cfg.Sandbox.Mode, false)
+	system += "\n\n" + runtimePromptBlock(provider, model, mode, e.cfg.Sandbox.Mode, false)
 	scope := tools.WithScope(ctx, sid, allowed)
 	if mode == "plan" {
 		e.registry.ActivateTurn(scope, "update_plan")

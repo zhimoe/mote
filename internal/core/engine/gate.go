@@ -161,7 +161,9 @@ func (e *Engine) ExecuteToolGate(
 			tTrace.DurationMS = time.Since(start).Milliseconds()
 			return protocol.ToolResult{ToolCallID: tc.ID, Name: tc.Name, Content: "Permission denied: " + detail, IsError: true, DurationMS: tTrace.DurationMS}, tTrace
 		}
+		approvalStart := time.Now()
 		dec, err := approvalHook.RequestApproval(ctx, req)
+		CurrentTurn(ctx).AddApprovalWait(time.Since(approvalStart).Milliseconds())
 		if send != nil {
 			send(protocol.EventApprovalResolved, map[string]any{
 				"approval_id": req.ID,

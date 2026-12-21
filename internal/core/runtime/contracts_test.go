@@ -57,7 +57,7 @@ func TestSystemPromptIncludesRuntimeContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	sys := provider.requests[len(provider.requests)-1].System
-	for _, want := range []string{"# Working style", "Batch independent read-only calls", "workspace-local temp directory", "avoid redundant verification calls", "Permission mode: auto", "Sandbox: workspace-write", "Read-only turn: no"} {
+	for _, want := range []string{"# Task judgment", "# When working on a software project", "Batch independent read-only calls", "workspace-local temp directory", "avoid redundant verification calls", "Provider:", "Model:", "Permission mode: auto", "Sandbox: workspace-write", "Read-only turn: no"} {
 		if !strings.Contains(sys, want) {
 			t.Fatalf("system prompt missing %q:\n%s", want, sys)
 		}

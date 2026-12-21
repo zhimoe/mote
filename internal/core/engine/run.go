@@ -250,7 +250,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	if in.SystemExtra != "" {
 		dynamicParts = append(dynamicParts, in.SystemExtra)
 	}
-	if block := runtimePromptBlock(state.Mode, e.cfg.Sandbox.Mode, in.ReadOnly); block != "" {
+	if block := runtimePromptBlock(provName, model, state.Mode, e.cfg.Sandbox.Mode, in.ReadOnly); block != "" {
 		dynamicParts = append(dynamicParts, block)
 	}
 	if schema != nil {
@@ -411,6 +411,9 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		}
 		requestStart := time.Now()
 		resp, err := state.budget.stream(turnCtx, prov, req, func(d llm.Delta) {
+			if trace.TimeToFirstTokenMS == 0 && (d.Text != "" || d.Thinking != "") {
+				trace.TimeToFirstTokenMS = max(time.Since(started).Milliseconds(), 1)
+			}
 			tChunk := thinking.Push(d.Thinking)
 			if tChunk != "" {
 				partialThinking.WriteString(tChunk)
@@ -424,6 +427,8 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 				emitText(protocol.EventTextDelta, chunk)
 			}
 		})
+		trace.ModelRounds++
+		trace.ModelDurationMS += time.Since(requestStart).Milliseconds()
 		if in.ObserveRequest != nil && !errors.Is(err, errCostLimit) {
 			in.ObserveRequest(provName, model, time.Since(requestStart), resp.Usage)
 		}
@@ -605,7 +610,21 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			}
 			break
 		}
+		if trace.TimeToFirstToolMS == 0 && len(resp.ToolCalls) > 0 {
+			trace.TimeToFirstToolMS = max(time.Since(started).Milliseconds(), 1)
+		}
+		toolBatchStart := time.Now()
 		results, toolTraces := e.executeToolBatch(turnCtx, sess.ID, turnID, headID, resp.ToolCalls, in, send)
+		trace.ToolDurationMS += time.Since(toolBatchStart).Milliseconds()
+		trace.ToolCalls += len(toolTraces)
+		if trace.TimeToFirstUsefulResultMS == 0 {
+			for _, tr := range results {
+				if !tr.IsError {
+					trace.TimeToFirstUsefulResultMS = max(time.Since(started).Milliseconds(), 1)
+					break
+				}
+			}
+		}
 		trace.Tools = append(trace.Tools, toolTraces...)
 		loopStopped := false
 		for i, tr := range results {
@@ -678,6 +697,11 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 func (e *Engine) finishTurn(ctx context.Context, trace protocol.TurnTrace, send func(protocol.EventType, map[string]any), err error) (protocol.TurnTrace, error) {
 	trace.FinishedAt = time.Now().UTC()
 	trace.DurationMS = trace.FinishedAt.Sub(trace.StartedAt).Milliseconds()
+	trace.ApprovalWaitMS = CurrentTurn(ctx).ApprovalWaitMS()
+	trace.CacheHitTokens = trace.Usage.CacheReadTokens
+	if trace.ToolCalls == 0 && len(trace.Tools) > 0 {
+		trace.ToolCalls = len(trace.Tools)
+	}
 	if err != nil {
 		trace.Error = err.Error()
 		if ctx.Err() != nil {
@@ -748,9 +772,9 @@ func (e *Engine) finishTurn(ctx context.Context, trace protocol.TurnTrace, send 
 	return trace, err
 }
 
-// runtimePromptBlock tells the model which approval/sandbox rules are active.
-// It is descriptive only; enforcement remains in PolicyEngine and the tool gate.
-func runtimePromptBlock(mode, sandbox string, readOnly bool) string {
+// runtimePromptBlock tells the model which provider, model, and approval/sandbox
+// rules are active. It is descriptive only; enforcement remains in PolicyEngine.
+func runtimePromptBlock(provider, model, mode, sandbox string, readOnly bool) string {
 	mode = cmp.Or(mode, "auto")
 	desc := config.PermissionModeDescription(mode)
 	if desc == "" {
@@ -759,6 +783,12 @@ func runtimePromptBlock(mode, sandbox string, readOnly bool) string {
 	sandbox = cmp.Or(sandbox, "off")
 	var b strings.Builder
 	b.WriteString("# Runtime context\n")
+	if provider != "" {
+		fmt.Fprintf(&b, "Provider: %s\n", provider)
+	}
+	if model != "" {
+		fmt.Fprintf(&b, "Model: %s\n", model)
+	}
 	fmt.Fprintf(&b, "Permission mode: %s — %s\n", mode, desc)
 	fmt.Fprintf(&b, "Sandbox: %s.\n", sandbox)
 	if readOnly || config.IsReadOnlyMode(mode) {

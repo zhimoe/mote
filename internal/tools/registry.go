@@ -45,6 +45,13 @@ type EgressTool interface {
 	Egress() bool
 }
 
+// AvailabilityChecker may be implemented by tools backed by external runtime
+// dependencies (such as local binaries) so tool_search can skip unavailable
+// tools and report the missing dependency instead of activating a broken tool.
+type AvailabilityChecker interface {
+	Available() (ok bool, reason string)
+}
+
 // FuncTool is a convenient struct-based Tool implementation.
 type Output struct {
 	Text   string
@@ -64,6 +71,7 @@ type FuncTool struct {
 	IsEgress      bool
 	SkipConfirm   bool
 	PreviewFn     func(args map[string]any) string
+	AvailableFn   func() (bool, string)
 	ExecuteFn     func(ctx context.Context, args map[string]any) (string, error)
 	PromptSnippet string
 	// PromptGuidelines are short cross-tool usage rules listed in the system
@@ -115,6 +123,12 @@ func (f *FuncTool) PreviewDiff(args map[string]any) string {
 	return ""
 }
 func (f *FuncTool) SkipConfirmation() bool { return f.SkipConfirm }
+func (f *FuncTool) Available() (bool, string) {
+	if f.AvailableFn != nil {
+		return f.AvailableFn()
+	}
+	return true, ""
+}
 
 // Registry manages active and deferred tools with thread-safe lookup and dynamic activation.
 type Registry struct {
@@ -417,6 +431,20 @@ func (r *Registry) ListNames() (active []string, deferred []string) {
 // SearchAndActivate ranks deferred tools and activates matches for the
 // current session (persisting across turns, bounded by the turn's allowed set).
 func (r *Registry) SearchAndActivate(ctx context.Context, query string, limit int) []protocol.ToolSpec {
+	activated, _ := r.SearchAndActivateDetailed(ctx, query, limit)
+	return activated
+}
+
+// UnavailableTool records a deferred tool that matched a search query but
+// cannot run in the current environment because a runtime dependency is absent.
+type UnavailableTool struct {
+	Name   string
+	Reason string
+}
+
+// SearchAndActivateDetailed returns activated deferred tools plus any matched
+// tools skipped because their runtime dependencies are currently unavailable.
+func (r *Registry) SearchAndActivateDetailed(ctx context.Context, query string, limit int) ([]protocol.ToolSpec, []UnavailableTool) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -426,7 +454,21 @@ func (r *Registry) SearchAndActivate(ctx context.Context, query string, limit in
 	if len(matched) > limit {
 		matched = matched[:limit]
 	}
-	if v := current(ctx); v != nil && len(matched) > 0 {
+	var ready []Tool
+	var unavailable []UnavailableTool
+	for _, t := range matched {
+		if checker, ok := t.(AvailabilityChecker); ok {
+			if avail, reason := checker.Available(); !avail {
+				unavailable = append(unavailable, UnavailableTool{
+					Name:   t.Name(),
+					Reason: cmp.Or(strings.TrimSpace(reason), "runtime dependency unavailable"),
+				})
+				continue
+			}
+		}
+		ready = append(ready, t)
+	}
+	if v := current(ctx); v != nil && len(ready) > 0 {
 		var set map[string]bool
 		if v.id != "" {
 			set = r.sessionActivated[v.id]
@@ -437,21 +479,21 @@ func (r *Registry) SearchAndActivate(ctx context.Context, query string, limit in
 		} else {
 			set = v.turnActivated
 		}
-		for _, t := range matched {
+		for _, t := range ready {
 			if Allowed(ctx, t.Name()) {
 				set[t.Name()] = true
 			}
 		}
 	}
-	out := make([]protocol.ToolSpec, 0, len(matched))
-	for _, t := range matched {
+	out := make([]protocol.ToolSpec, 0, len(ready))
+	for _, t := range ready {
 		out = append(out, protocol.ToolSpec{
 			Name:        t.Name(),
 			Description: t.Description(),
 			Parameters:  t.Parameters(),
 		})
 	}
-	return out
+	return out, unavailable
 }
 
 // PromptTools returns prompt metadata for currently active built-in and
@@ -521,14 +563,22 @@ func NewToolSearchTool(reg *Registry) Tool {
 			if f, ok := args["limit"].(float64); ok && f > 0 {
 				limit = int(f)
 			}
-			activated := reg.SearchAndActivate(ctx, q, limit)
-			if len(activated) == 0 {
+			activated, unavailable := reg.SearchAndActivateDetailed(ctx, q, limit)
+			if len(activated) == 0 && len(unavailable) == 0 {
 				return "No matching deferred tools found.", nil
 			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "Activated %d tool(s) for this session (available from your next call):\n", len(activated))
-			for _, spec := range activated {
-				fmt.Fprintf(&b, "- %s: %s\n", spec.Name, spec.Description)
+			if len(activated) > 0 {
+				fmt.Fprintf(&b, "Activated %d tool(s) for this session (available from your next call):\n", len(activated))
+				for _, spec := range activated {
+					fmt.Fprintf(&b, "- %s: %s\n", spec.Name, spec.Description)
+				}
+			}
+			if len(unavailable) > 0 {
+				fmt.Fprintf(&b, "Unavailable matching tool(s) (not activated; use another approach instead):\n")
+				for _, u := range unavailable {
+					fmt.Fprintf(&b, "- %s: %s\n", u.Name, u.Reason)
+				}
 			}
 			return b.String(), nil
 		},
