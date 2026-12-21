@@ -13,7 +13,6 @@
 | 让子代理并行工作并审查合并 | [子代理与工作树](agents.md) |
 | 启动服务、排队、接收事件或处理审批 | [Web Terminal 与 HTTP API](web-api.md) |
 | 为多个租户部署独立网关、对象存储和容器 worker | [多租户网关](gateway.md) |
-| 部署网页版云端 Agent 平台（多实例随机路由、COS、Redis Cluster、MySQL、技能与 MCP） | [Mote Cloud 云端 Agent 平台](cloud.md) |
 | 排查服务不可用或请求延迟 | [探针](web-api.md#文件容量与服务探针) · [指标与请求关联](web-api.md#运行指标与请求关联) |
 | 分析 PDF 或表格、生成报告 | [只读分析示例](../examples/office/analysis.md) · [CSV 月结报告](web-api.md#文件与月结报告) |
 | 在应用中嵌入 Mote | [Go、Python 与 TypeScript SDK](sdk.md) |
