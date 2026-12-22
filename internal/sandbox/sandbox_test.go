@@ -177,7 +177,11 @@ func TestSandboxProtectsGitMetadata(t *testing.T) {
 }
 
 func TestLinuxIsolation(t *testing.T) {
-	args := New(t.TempDir(), config.SandboxConfig{}).buildBwrapArgs("read-only", "true", nil)
+	sb := New(t.TempDir(), config.SandboxConfig{})
+	spillDir := filepath.Join(t.TempDir(), "tool-output")
+	sb.AddReadOnlyDirs(spillDir)
+	sb.SetRuntimeEnv([]string{"FOO=1"}, []string{"/opt/mote-runtime"}, nil, nil)
+	args := sb.buildBwrapArgs("read-only", "true", nil)
 	for _, flag := range []string{"--unshare-pid", "--unshare-ipc", "prlimit"} {
 		found := false
 		for i, a := range args {
@@ -191,5 +195,9 @@ func TestLinuxIsolation(t *testing.T) {
 		if !found {
 			t.Error("missing", flag)
 		}
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--ro-bind-try "+spillDir+" "+spillDir) {
+		t.Fatalf("expected bwrap to mount tool-output spill dir read-only, got: %v", args)
 	}
 }

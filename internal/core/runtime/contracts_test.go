@@ -10,7 +10,9 @@ import (
 
 	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/llm"
+	"github.com/zhimoe/mote/internal/memory"
 	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/tools"
 )
 
 type contractProvider struct {
@@ -344,5 +346,84 @@ func TestSystemPromptIncludesSearchToolAvailability(t *testing.T) {
 		if !strings.Contains(sys, want) {
 			t.Fatalf("prompt missing search tool note %q:\n%s", want, sys)
 		}
+	}
+}
+
+func TestDeferredToolsBroadcastAskQuestionGatingAndSystemStableInvariance(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MOTE_CONFIG_DIR", dir)
+	t.Setenv("MOTE_DATA_DIR", filepath.Join(dir, "data"))
+	toolsDir := t.TempDir()
+	exe := "rg"
+	if goruntime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	if err := os.WriteFile(filepath.Join(toolsDir, exe), []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MOTE_TOOLS_DIR", toolsDir)
+
+	provider := &capturingProvider{}
+	rt, err := New(t.Context(), Options{
+		Workspace: dir, InMemoryStore: true, DisableMCP: true,
+		ApprovalMode: "auto", CustomProvider: provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	// 1. Non-interactive turn (AskHook == nil):
+	//    - <available_deferred_tools> broadcasts deferred tool names (apply_patch, codemode, spawn_agent, ...)
+	//    - ask_question is omitted from <available_deferred_tools> AND rejected as unavailable by tool_search!
+	//    - <runtime_environment> lives in dynamic <system-reminder>, NOT in SystemStable!
+	if _, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "s-nonint", Prompt: "hello"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	req1 := provider.requests[len(provider.requests)-1]
+	if strings.Contains(req1.SystemStable, "<runtime_environment>") || strings.Contains(req1.SystemStable, "</personal_memory>") || strings.Contains(req1.SystemStable, "<system-reminder>") {
+		t.Fatalf("SystemStable must not contain dynamic runtime_environment or personal_memory blocks:\n%s", req1.SystemStable)
+	}
+	for _, wantDeferred := range []string{"<available_deferred_tools>", "apply_patch", "codemode", "spawn_agent", "read_image"} {
+		if !strings.Contains(req1.System, wantDeferred) {
+			t.Fatalf("dynamic context missing %q:\n%s", wantDeferred, req1.System)
+		}
+	}
+	if _, after, ok := strings.Cut(req1.System, "<available_deferred_tools>"); !ok || strings.Contains(strings.Split(after, "</available_deferred_tools>")[0], "ask_question") {
+		t.Fatalf("ask_question must be omitted from <available_deferred_tools> when AskHook == nil:\n%s", req1.System)
+	}
+
+	// Verify tool_search in a turn without AskHook does not activate ask_question.
+	nonIntScope := tools.WithInteractiveAsk(tools.WithScope(t.Context(), "s-nonint", nil), false)
+	activated, unavail := rt.Registry.SearchAndActivateDetailed(nonIntScope, "ask_question", 5)
+	for _, s := range activated {
+		if s.Name == "ask_question" {
+			t.Fatal("tool_search activated ask_question when AskHook == nil")
+		}
+	}
+	if len(unavail) == 0 || unavail[0].Name != "ask_question" {
+		t.Fatalf("expected ask_question reported unavailable when AskHook == nil, got %+v", unavail)
+	}
+
+	// 2. Save a personal memory and switch mode/AskHook: dynamic block changes, while SystemStable remains 100% byte-identical!
+	if _, err := memory.Save(memory.Entry{Text: "Preferred dashboard: https://dash.corp.example", Importance: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RunTurn(t.Context(), engine.TurnInput{
+		SessionID:    "s-int",
+		Prompt:       "interactive",
+		ApprovalMode: "plan",
+		AskHook: protocol.AskHookFunc(func(context.Context, protocol.AskRequest) (protocol.AskResponse, error) {
+			return protocol.AskResponse{}, nil
+		}),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	req2 := provider.requests[len(provider.requests)-1]
+	if !strings.Contains(req2.System, "https://dash.corp.example") {
+		t.Fatalf("expected dynamic personal_memory in req2.System:\n%s", req2.System)
+	}
+	if req1.SystemStable == "" || req1.SystemStable != req2.SystemStable {
+		t.Fatalf("SystemStable mutated across turns!\nreq1: %q\nreq2: %q", req1.SystemStable, req2.SystemStable)
 	}
 }

@@ -13,7 +13,7 @@
 审批模式只有 `auto` 和 `yolo` 两种，默认 `auto`；规则优先级为 deny、ask、allow。`auto-edit`、`read-only`、`full-auto` 等旧名会被拒绝。
 
 - `auto`：自动放行读、工作区内写入、系统临时目录新建文件，以及普通 Shell 命令（包括 `&&`、管道、`cd`、`sed`、解释器脚本等）。写入工作区外已有路径、破坏性命令（如 `git reset --hard`、`git clean -fd`、`git push --force`、`git checkout -- .`）、敏感文件（凭据、`.env`、agent 配置等）、访问凭据的命令和显式 ask 规则仍要求审批；`.git` 元数据写入属于硬拒绝边界（见下）。
-- `yolo`：跳过常规文件和命令审批（包括复合命令和破坏性命令提示）。显式 deny/ask 规则、protected path、危险命令黑名单、`.git` 元数据硬拒绝、敏感文件与凭据访问命令、`browser eval/download` 仍要求审批或拒绝，消费不可信输出后的执行/外部调用也重新要求审批。
+- `yolo`：跳过常规文件和命令审批（包括复合命令、破坏性命令提示与消费不可信输出后的常规工具调用）。显式 deny/ask 规则、protected path、危险命令黑名单、`.git` 元数据硬拒绝、敏感文件与凭据访问命令、`browser eval/download` 仍要求审批或拒绝。
 - `plan`：只读边界，由 `/plan`、`/review` 进入，禁止写入和执行；退出时恢复到进入前的 `auto` 或 `yolo`。
 
 Git 元数据是硬边界：直接写工具（write/edit/patch/move 等）指向 `.git` 目录或工作树 `.git` 指针文件时在所有模式（含 `yolo`/`plan`）直接拒绝；Shell 写入（重定向、`tee`、`cp`/`mv`/`rm`/`mkdir`/`chmod`、`sed -i`、`perl -pi`、解释器写入、修改配置的 `git config`、以及 `sh -c` 等嵌套命令）同样直接拒绝且不进入审批。读取 `.git/config`、`git status`、`git config --list` 等只读操作仍允许。OS 沙箱在 `workspace-write` 下同时把 `.git/config`、`.git/config.worktree`、`.git/hooks` 与工作树 `.git` 指针文件设为只读、`~/.gitconfig` 与 `~/.config/git` 设为禁止写入，作为策略层之外的纵深防护。
@@ -22,7 +22,7 @@ Git 元数据是硬边界：直接写工具（write/edit/patch/move 等）指向
 
 `web.allowed_domains` 与 `web.denied_domains` 限制外部 HTTP 出口。规则为精确小写主机名或通配子域（如 `*.example.com`，同时匹配根域），deny 优先；配置非空 allow 时仅允许匹配主机。`web_fetch` 在发起请求、DNS 解析前的拨号和每次重定向时校验，并拒绝带 URL 凭据的地址；`web_search` 通过同一拨号策略限制搜索服务主机。`browser` 在 `open` 前校验初始 URL 并拒绝内嵌凭据；配置 allow 时还向 agent-browser 传入 `--allowed-domains` 拦截导航、子资源、WebSocket 和 `sendBeacon`。仅配置 deny 时 Mote 只校验直接 `open` 的 URL，页面内导航、重定向和子资源请求需依赖外部出口隔离或改用 allowlist。
 
-工具输出被标记为不可信（网页抓取/搜索、浏览器、MCP、插件、codemode 等）并进入当前轮次后，后续需要执行（`exec`）或访问外部能力（`web_fetch`、`web_search`、`browser`、MCP/插件工具）的调用即使在 `auto`/`yolo` 下也会重新要求审批；没有交互审批通道时拒绝。显式配置 `require_confirmation: false` 的 MCP 工具或其他声明跳过确认的工具按其配置不追加 taint 审批，但输出仍会包裹为不可信内容并标记本轮已消费不可信数据。用户/配置目录和受信任工作区的技能文件与项目指令同级信任，`read_skill_resource` 读取不标记污点，但读取后再执行脚本仍受 shell 策略与沙箱约束。本地只读工具仍可继续使用，已按原工具和参数授权过的调用不重复询问。
+工具输出被标记为不可信（网页抓取/搜索、浏览器、MCP、插件、codemode 等）并进入当前轮次后，在 `auto` 模式下后续访问外部能力（`web_fetch` 新 URL、`web_search`、`browser` 变更动作、变更型或未显式声明只读免确认的 MCP/插件工具）以及具备网络出口或访问敏感/环境变量的 Shell 命令（如 `curl`、`wget`、`ssh`、`git push`、`python -m http`、`printenv` 等）会重新要求审批；沙箱内的纯本地校验命令（如 `go test`、`pytest`、`npm test`）或已启用 `sandbox.no_network=true` 的非敏感本地命令不会额外阻塞；`yolo` 模式作为显式配置的自主执行模式不追加污点重审（保护路径、危险命令和敏感凭据守卫仍然生效）。显式标注 `ReadOnlyHint=true` 且配置 `require_confirmation: false` 的只读 MCP 工具按其配置不追加 taint 审批，但输出仍包裹为不可信内容并转义内部 `</untrusted-data` 闭合标签。用户/配置目录和受信任工作区的技能文件与项目指令同级信任，`read_skill_resource` 读取不标记污点，但读取后再执行脚本仍受 shell 策略与沙箱约束。本地只读工具仍可继续使用，已按原工具和参数授权过的调用不重复询问。
 
 ## 远程 MCP OAuth
 
@@ -64,7 +64,7 @@ TUI 输入历史保存在数据目录 `history/<workspace-sha256>.jsonl`（0600�
 
 - `sandbox.mode` 默认为 `workspace-write`，`require` 默认为 true。Shell、Git、浏览器和 stdio MCP 共用执行层。macOS 和 Linux 在 `require=true` 且后端不可用时拒绝受保护命令，`require=false` 才允许告警降级；`no_network=true` 时必须有后端。Windows 不提供原生 OS 沙箱，且明确不计划实现（非目标）：原生 Windows 上命令按应用层策略与审批运行，`doctor` 和 `capabilities` 上报 `backend=none`，`no_network=true` 因无法强制隔离而拒绝。需要 OS 级隔离时使用 WSL2 或容器。
 - Linux 需要 bwrap 和 prlimit。运行环境仅挂载系统运行目录、工作区和显式写目录，隔离 PID 与 IPC。单进程限制为 600 秒 CPU、512 MiB 文件、1024 个文件描述符。部署者另行设置容器内存和进程总量。
-- `web.browser_egress_isolated` 是部署者对外部网络隔离的声明。启用前应在浏览器所在网络阻断私网、回环和元数据访问，覆盖 DNS、重定向和页面脚本。`permissions.allow_private_net` 默认开启（允许浏览器工具与私网/回环访问），旧配置缺少该字段时按开启处理，需要更严格隔离时显式设为 `false`；该字段始终写入序列化配置，显式 `false` 不会丢失。未声明 `browser_egress_isolated` 且关闭该权限时仅允许关闭浏览器。截图与下载仅创建工作区内尚不存在的新文件。
+- `web.browser_egress_isolated` 是部署者对外部网络隔离的声明。启用前应在浏览器所在网络阻断私网、回环和元数据访问，覆盖 DNS、重定向和页面脚本。`permissions.allow_private_net` 默认为 `false`（在 `web_fetch`、`web_search` 与 `browser open` 中默认拦截回环、RFC1918 私网和 `169.254.169.254` 元数据地址），同时 `browser` 连接自身托管的本机 Chrome CDP 调试端口无需开启该项；需要访问私网或本机开发服务时再显式设为 `true`。截图与下载仅创建工作区内尚不存在的新文件。
 - profiles 中可用 `requires_api_key: false` 和显式 base_url 配置免密 OpenAI 兼容端点。Anthropic 的 `thinking_budget` 为零时不开启手动思考，启用时最少 1024 且小于 max_tokens。o 系列可设置 `reasoning_effort`。
 - `prices_per_million` 可覆盖 input、output、cache_read、cache_write 四项美元单价，配置时请完整填写。未配置的未知模型按 15、75、15、18.75 估算。内置估算沿用 c075e8b 价格表，不代表最新报价。
 - 子任务 front matter 可指定同一提供方的 `model`、`allowed_tools` 和 `max_turns`。省略白名单时继承父级，空数组禁用全部工具。默认 15 步，max_subagent_depth=0 禁用委派。

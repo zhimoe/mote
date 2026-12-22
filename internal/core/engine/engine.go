@@ -62,6 +62,7 @@ type Engine struct {
 	sessions         map[string]ModelChoice
 	mu               sync.RWMutex
 	cfg              config.Config
+	logicalWorkspace string
 	provider         llm.Provider
 	providerName     string
 	model            string
@@ -83,43 +84,119 @@ type Engine struct {
 	steerQueue map[string][]protocol.QueuedPrompt
 	fileMu     sync.Mutex
 
+	fileStatesMu sync.Mutex
+	fileStates   map[string]*tools.FileStateCache
+
+	lastReqMu sync.Mutex
+	lastReqAt map[string]time.Time
+
 	compactMu       sync.Mutex
 	compactFailures map[string]int
 }
 
 // Dependencies bundles the subsystems wired into Engine.
 type Dependencies struct {
-	Config       config.Config
-	Provider     llm.Provider
-	ProviderName string
-	Model        string
-	SystemPrompt string
-	Store        store.Store
-	Registry     *tools.Registry
-	Policy       *security.PolicyEngine
-	Redactor     *security.Redactor
-	Auditor      *security.Auditor
-	Plugins      Hooks
+	Config           config.Config
+	LogicalWorkspace string
+	Provider         llm.Provider
+	ProviderName     string
+	Model            string
+	SystemPrompt     string
+	Store            store.Store
+	Registry         *tools.Registry
+	Policy           *security.PolicyEngine
+	Redactor         *security.Redactor
+	Auditor          *security.Auditor
+	Plugins          Hooks
 }
 
 func New(deps Dependencies) *Engine {
 	return &Engine{
-		cfg:             deps.Config,
-		provider:        deps.Provider,
-		providerName:    deps.ProviderName,
-		model:           deps.Model,
-		systemPrompt:    deps.SystemPrompt,
-		store:           deps.Store,
-		registry:        deps.Registry,
-		policy:          deps.Policy,
-		redactor:        deps.Redactor,
-		auditor:         deps.Auditor,
-		plugins:         deps.Plugins,
-		cancels:         make(map[string]context.CancelFunc),
-		turnIDs:         make(map[string]string),
-		steerQueue:      make(map[string][]protocol.QueuedPrompt),
-		compactFailures: make(map[string]int),
+		cfg:              deps.Config,
+		logicalWorkspace: deps.LogicalWorkspace,
+		provider:         deps.Provider,
+		providerName:     deps.ProviderName,
+		model:            deps.Model,
+		systemPrompt:     deps.SystemPrompt,
+		store:            deps.Store,
+		registry:         deps.Registry,
+		policy:           deps.Policy,
+		redactor:         deps.Redactor,
+		auditor:          deps.Auditor,
+		plugins:          deps.Plugins,
+		cancels:          make(map[string]context.CancelFunc),
+		turnIDs:          make(map[string]string),
+		steerQueue:       make(map[string][]protocol.QueuedPrompt),
+		fileStates:       make(map[string]*tools.FileStateCache),
+		lastReqAt:        make(map[string]time.Time),
+		compactFailures:  make(map[string]int),
 	}
+}
+
+const promptCacheIdleTTL = 5 * time.Minute
+
+// FileState returns (or initializes) the session-scoped FileStateCache for sessionID.
+func (e *Engine) FileState(sessionID string) *tools.FileStateCache {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	e.fileStatesMu.Lock()
+	defer e.fileStatesMu.Unlock()
+	if e.fileStates == nil {
+		e.fileStates = make(map[string]*tools.FileStateCache)
+	}
+	cache := e.fileStates[sessionID]
+	if cache == nil {
+		cache = tools.NewFileStateCache()
+		e.fileStates[sessionID] = cache
+	}
+	return cache
+}
+
+func (e *Engine) copyFileState(srcID, dstID string) {
+	srcID = strings.TrimSpace(srcID)
+	dstID = strings.TrimSpace(dstID)
+	if srcID == "" || dstID == "" {
+		return
+	}
+	e.fileStatesMu.Lock()
+	src := e.fileStates[srcID]
+	e.fileStatesMu.Unlock()
+	if src == nil {
+		return
+	}
+	cloned := src.Clone()
+	e.fileStatesMu.Lock()
+	if e.fileStates == nil {
+		e.fileStates = make(map[string]*tools.FileStateCache)
+	}
+	e.fileStates[dstID] = cloned
+	e.fileStatesMu.Unlock()
+}
+
+func (e *Engine) touchSessionActivity(sessionID string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	e.lastReqMu.Lock()
+	if e.lastReqAt == nil {
+		e.lastReqAt = make(map[string]time.Time)
+	}
+	e.lastReqAt[sessionID] = time.Now().UTC()
+	e.lastReqMu.Unlock()
+}
+
+func (e *Engine) isSessionCacheCold(sessionID string) bool {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return false
+	}
+	e.lastReqMu.Lock()
+	last, ok := e.lastReqAt[sessionID]
+	e.lastReqMu.Unlock()
+	return ok && time.Since(last) > promptCacheIdleTTL
 }
 
 func (e *Engine) SetProvider(providerName, model string, p llm.Provider) {

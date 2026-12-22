@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -469,5 +470,127 @@ func TestMaxToolOutputConfigLimit(t *testing.T) {
 	}
 	if _, err := os.Stat(res.SpillPath); err != nil {
 		t.Fatalf("spill file missing: %v", err)
+	}
+}
+
+func TestToolResultPruningBatchHysteresisAndColdCache(t *testing.T) {
+	e, st := newTestEngineWithSQLite(t, t.TempDir())
+	// Budget = 200 tokens -> 70% target = 140 tokens.
+	e.cfg.Agent.ToolResultBudgetTokens = 200
+	e.ensureSessionForTest(t, "s-hyst")
+	now := time.Now().UTC()
+
+	// Each tool output of 320 ASCII chars is ~80 tokens.
+	// 3 old tool results (240 tokens) + 1 protected current result (20 tokens) = 260 tokens > 200 budget.
+	chunk := strings.Repeat("abcd", 80) // 320 chars = 80 tokens
+	msgs := []protocol.Message{
+		{ID: "u1", SessionID: "s-hyst", Role: protocol.RoleUser, Content: "task", CreatedAt: now},
+		{ID: "a1", ParentID: "u1", SessionID: "s-hyst", Role: protocol.RoleAssistant, ToolCalls: []protocol.ToolCall{{ID: "c1", Name: "grep"}}, CreatedAt: now},
+		{ID: "t1", ParentID: "a1", SessionID: "s-hyst", Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{ToolCallID: "c1", Name: "grep", Content: chunk}, CreatedAt: now},
+		{ID: "a2", ParentID: "t1", SessionID: "s-hyst", Role: protocol.RoleAssistant, ToolCalls: []protocol.ToolCall{{ID: "c2", Name: "grep"}}, CreatedAt: now},
+		{ID: "t2", ParentID: "a2", SessionID: "s-hyst", Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{ToolCallID: "c2", Name: "grep", Content: chunk}, CreatedAt: now},
+		{ID: "a3", ParentID: "t2", SessionID: "s-hyst", Role: protocol.RoleAssistant, ToolCalls: []protocol.ToolCall{{ID: "c3", Name: "grep"}}, CreatedAt: now},
+		{ID: "t3", ParentID: "a3", SessionID: "s-hyst", Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{ToolCallID: "c3", Name: "grep", Content: chunk}, CreatedAt: now},
+		{ID: "a4", ParentID: "t3", SessionID: "s-hyst", Role: protocol.RoleAssistant, ToolCalls: []protocol.ToolCall{{ID: "c4", Name: "grep"}}, CreatedAt: now},
+		{ID: "t4", ParentID: "a4", SessionID: "s-hyst", Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{ToolCallID: "c4", Name: "grep", Content: strings.Repeat("z", 80)}, CreatedAt: now},
+	}
+	for _, m := range msgs {
+		if err := st.AppendMessage(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.touchSessionActivity("s-hyst")
+	history, err := e.buildContextMessages(t.Context(), "s-hyst", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pruned := e.pruneToolResults(t.Context(), "s-hyst", history)
+	// Batch pruning down to <= 70% (140 tokens) must prune BOTH t1 and t2 in one batch
+	// (pruning only t1 would leave ~195 tokens > 140 target!), leaving t3 and t4 intact.
+	var t1Omitted, t2Omitted, t3Intact bool
+	for _, m := range pruned {
+		switch m.ID {
+		case "t1":
+			t1Omitted = strings.HasPrefix(m.ToolRes.Content, "[old tool output omitted:")
+		case "t2":
+			t2Omitted = strings.HasPrefix(m.ToolRes.Content, "[old tool output omitted:")
+		case "t3":
+			t3Intact = m.ToolRes.Content == chunk
+		}
+	}
+	if !t1Omitted || !t2Omitted || !t3Intact {
+		t.Fatalf("expected batch prune of t1 & t2 down to 70%% target with t3 intact: t1=%v t2=%v t3=%v", t1Omitted, t2Omitted, t3Intact)
+	}
+
+	// Next warm step adds 40 tokens (total ~170 <= 200 budget, > 140 target): must NOT prune t3 while cache is warm!
+	for _, m := range []protocol.Message{
+		{ID: "a5", ParentID: "t4", SessionID: "s-hyst", Role: protocol.RoleAssistant, ToolCalls: []protocol.ToolCall{{ID: "c5", Name: "grep"}}, CreatedAt: now},
+		{ID: "t5", ParentID: "a5", SessionID: "s-hyst", Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{ToolCallID: "c5", Name: "grep", Content: strings.Repeat("w", 160)}, CreatedAt: now},
+	} {
+		if err := st.AppendMessage(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	warmHist, _ := e.buildContextMessages(t.Context(), "s-hyst", "")
+	warmPruned := e.pruneToolResults(t.Context(), "s-hyst", warmHist)
+	for _, m := range warmPruned {
+		if m.ID == "t3" && m.ToolRes.Content != chunk {
+			t.Fatal("warm step within budget must NOT mutate t3 (would break KV cache prefix)")
+		}
+	}
+
+	// When prompt cache goes cold (>5 min idle), pruning down to 70% target IS allowed freely.
+	e.lastReqMu.Lock()
+	e.lastReqAt["s-hyst"] = time.Now().UTC().Add(-6 * time.Minute)
+	e.lastReqMu.Unlock()
+	coldHist, _ := e.buildContextMessages(t.Context(), "s-hyst", "")
+	coldPruned := e.pruneToolResults(t.Context(), "s-hyst", coldHist)
+	for _, m := range coldPruned {
+		if m.ID == "t3" && !strings.HasPrefix(m.ToolRes.Content, "[old tool output omitted:") {
+			t.Fatal("cold cache (>5 min idle) should prune t3 down to 70% headroom")
+		}
+	}
+}
+
+func TestCompactRestoresRecentActiveFiles(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "handler.go"), []byte("package app\n\nfunc Handle() string { return \"v2\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("TOP_SECRET=never-inline\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e, st := newTestEngineWithSQLite(t, ws)
+	prov := &summaryCaptureProvider{}
+	e.SetProvider("mock", "model", prov)
+	e.ensureSessionForTest(t, "s-hot")
+	e.FileState("s-hot").RecordWrite("handler.go", []byte("package app\n\nfunc Handle() string { return \"v2\" }\n"), time.Now().UTC())
+	e.FileState("s-hot").RecordRead(".env", []byte("TOP_SECRET=never-inline\n"), time.Now().UTC(), false)
+
+	now := time.Now().UTC()
+	for _, msg := range []protocol.Message{
+		{ID: "m1", SessionID: "s-hot", Role: protocol.RoleUser, Content: "update handler", CreatedAt: now},
+		{ID: "m2", ParentID: "m1", SessionID: "s-hot", Role: protocol.RoleAssistant, ToolCalls: []protocol.ToolCall{{ID: "c1", Name: "read_file", Arguments: map[string]any{"path": "handler.go"}}}, CreatedAt: now},
+		{ID: "m3", ParentID: "m2", SessionID: "s-hot", Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{ToolCallID: "c1", Name: "read_file", Content: "package app"}, CreatedAt: now},
+		{ID: "m4", ParentID: "m3", SessionID: "s-hot", Role: protocol.RoleAssistant, Content: "updated", CreatedAt: now},
+	} {
+		if err := st.AppendMessage(t.Context(), msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head, err := e.Compact(t.Context(), "s-hot", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ListBranch(t.Context(), "s-hot", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	comp := msgs[len(msgs)-1].Content
+	if !strings.Contains(comp, "[Recent Active Files]") || !strings.Contains(comp, "### handler.go") || !strings.Contains(comp, `func Handle() string { return "v2" }`) {
+		t.Fatalf("expected active workspace file restored in compaction node, got:\n%s", comp)
+	}
+	if strings.Contains(comp, "TOP_SECRET") || strings.Contains(comp, "### .env") {
+		t.Fatalf("sensitive .env file must never be inlined in compaction node:\n%s", comp)
 	}
 }

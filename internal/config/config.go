@@ -2,6 +2,7 @@ package config
 
 import (
 	"cmp"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -119,6 +120,60 @@ type MCPServerConfig struct {
 	Deferred            bool              `json:"deferred,omitzero"`
 	TimeoutSec          int               `json:"timeout_sec,omitzero"`
 	OAuth               *MCPOAuthConfig   `json:"oauth,omitempty"`
+
+	requireConfirmationSet bool
+	deferredSet            bool
+}
+
+// UnmarshalJSONFrom decodes MCPServerConfig while tracking whether
+// require_confirmation and deferred were explicitly set in JSON.
+func (c *MCPServerConfig) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	raw, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	type plain MCPServerConfig
+	var p plain
+	if err := json.Unmarshal(raw, &p, json.RejectUnknownMembers(true)); err != nil {
+		return err
+	}
+	var fields map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &fields); err == nil {
+		_, p.requireConfirmationSet = fields["require_confirmation"]
+		_, p.deferredSet = fields["deferred"]
+	}
+	*c = MCPServerConfig(p)
+	return nil
+}
+
+// SkipConfirmationOptIn reports whether the configuration explicitly set
+// "require_confirmation": false to opt out of confirmation for read-only tools.
+func (c MCPServerConfig) SkipConfirmationOptIn() bool {
+	return c.requireConfirmationSet && !c.RequireConfirmation
+}
+
+// WithExplicitRequireConfirmation sets RequireConfirmation and marks it as
+// explicitly configured (useful for programmatic configurations and tests).
+func (c MCPServerConfig) WithExplicitRequireConfirmation(v bool) MCPServerConfig {
+	c.RequireConfirmation = v
+	c.requireConfirmationSet = true
+	return c
+}
+
+// ExplicitDeferred returns the configured Deferred flag and whether it was
+// explicitly specified in JSON (or set to true in struct literals).
+func (c MCPServerConfig) ExplicitDeferred() (val bool, set bool) {
+	if c.Deferred {
+		return true, true
+	}
+	return c.Deferred, c.deferredSet
+}
+
+// WithExplicitDeferred sets Deferred and marks it as explicitly configured.
+func (c MCPServerConfig) WithExplicitDeferred(v bool) MCPServerConfig {
+	c.Deferred = v
+	c.deferredSet = true
+	return c
 }
 
 // PermissionsConfig controls tool approval policy.
@@ -383,7 +438,7 @@ func Default() Config {
 		},
 		Permissions: PermissionsConfig{
 			Mode:            "auto",
-			AllowPrivateNet: true,
+			AllowPrivateNet: false,
 			ProtectedPaths: []string{
 				"~/.ssh/**",
 				"~/.aws/**",

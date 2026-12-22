@@ -226,7 +226,7 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			"Use session labels for separate tabs. Prefer observe=auto on open/click/act/wait for native page changes and request diagnostics. Inspect failures and verify the intended outcome. Reuse history refs only when refsValid=true. Close finished task tabs with close; managed login state survives. Never reuse refs across labels.",
 			"For high-risk actions (approving requests, submitting irreversible forms, deleting data, sending messages/emails, payments), pass confirm=true and a concise reason so the user explicitly approves first.",
 		},
-		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, diff, tabs (own session labels), act (1-8 fill/type steps with optional final click), click, fill, type, press, frame (ref selector or main), console, network (request summaries), upload (ref and workspace root filename in value, requires approval), download, screenshot, get_text, eval, wait, back, forward, reload, flow_steps (approved capture only), handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Requires permissions.allow_private_net=true in Mote config (or externally enforced browser egress isolation); there is no per-call allow_private_net argument.",
+		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, diff, tabs (own session labels), act (1-8 fill/type steps with optional final click), click, fill, type, press, frame (ref selector or main), console, network (request summaries), upload (ref and workspace root filename in value, requires approval), download, screenshot, get_text, eval, wait, back, forward, reload, flow_steps (approved capture only), handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Private or loopback target URLs require permissions.allow_private_net=true in Mote config; there is no per-call allow_private_net argument.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -275,7 +275,7 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				}
 				msg := cmp.Or(strings.TrimSpace(val), strings.TrimSpace(reason), "请在可见的 Chrome 窗口中完成登录、扫码或验证码操作，完成后点击继续。")
 				if !cfg.BrowserHeaded && strings.TrimSpace(cfg.BrowserCDP) == "" && !cfg.BrowserAutoConnect {
-					msg += "\n（提示：当前未开启有头模式，如未看到 Chrome 窗口，请在「设置 → 扩展 → 浏览器」开启“有头模式”或点击“打开工作台 Chrome（提前登录）”。）"
+					msg += "\n（提示：当前未开启有头模式，如未看到 Chrome 窗口，请在配置中开启 web.browser_headed 或使用 mote browser login 提前登录。）"
 				}
 				return hooks.Handoff(ctx, msg)
 			}
@@ -291,10 +291,6 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			sid := sessionID(ctx)
 			if sid == "" {
 				return "", fmt.Errorf("browser requires an active Mote session")
-			}
-
-			if !allowPrivate && !cfg.BrowserEgressIsolated && action != "close" {
-				return "", fmt.Errorf("browser network access is disabled by Mote policy: enable permissions.allow_private_net in Mote config (MoteBench: 设置 → 权限与沙箱 → 允许访问私有网络和浏览器), or set web.browser_egress_isolated=true only when the host enforces browser egress isolation externally. Passing allow_private_net as a browser tool argument has no effect")
 			}
 
 			name := browserSessionName(namespace, sid, sess)
@@ -438,6 +434,9 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				cmdArgs = []string{"diff", "snapshot"}
 			case "open":
 				if _, err := web.ValidateURLWithPolicy(urlStr, allowPrivate, egress); err != nil {
+					if !allowPrivate && strings.Contains(err.Error(), "blocked private") {
+						return "", fmt.Errorf("%w (enable permissions.allow_private_net in Mote config to allow private or loopback browser targets)", err)
+					}
 					return "", err
 				}
 				cmdArgs = append(cmdArgs, "open", urlStr)

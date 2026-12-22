@@ -52,6 +52,42 @@ type AvailabilityChecker interface {
 	Available() (ok bool, reason string)
 }
 
+// ContextAvailabilityChecker may be implemented by tools whose availability
+// depends on turn capabilities (for example ask_question requiring AskHook).
+type ContextAvailabilityChecker interface {
+	AvailableInContext(ctx context.Context) (ok bool, reason string)
+}
+
+// DynamicRiskTool may be implemented by tools whose side-effect risk depends on
+// per-call arguments (for example memory action="list" vs action="save"/"delete").
+type DynamicRiskTool interface {
+	RiskLevelFor(args map[string]any) string
+}
+
+// EffectiveRisk returns t's argument-aware risk level if supported, or t.RiskLevel().
+func EffectiveRisk(t Tool, args map[string]any) string {
+	if dr, ok := t.(DynamicRiskTool); ok {
+		if r := strings.TrimSpace(dr.RiskLevelFor(args)); r != "" {
+			return r
+		}
+	}
+	return t.RiskLevel()
+}
+
+func toolAvailableInContext(ctx context.Context, t Tool) (bool, string) {
+	if ca, ok := t.(ContextAvailabilityChecker); ok {
+		if avail, reason := ca.AvailableInContext(ctx); !avail {
+			return false, reason
+		}
+	}
+	if checker, ok := t.(AvailabilityChecker); ok {
+		if avail, reason := checker.Available(); !avail {
+			return false, reason
+		}
+	}
+	return true, ""
+}
+
 // FuncTool is a convenient struct-based Tool implementation.
 type Output struct {
 	Text   string
@@ -61,19 +97,21 @@ type StructuredTool interface {
 	ExecuteOutput(context.Context, map[string]any) (Output, error)
 }
 type FuncTool struct {
-	OutputFn      func(context.Context, map[string]any) (Output, error)
-	ToolName      string
-	ToolDesc      string
-	ToolParams    map[string]any
-	Risk          string
-	Parallel      bool
-	IsTainted     bool
-	IsEgress      bool
-	SkipConfirm   bool
-	PreviewFn     func(args map[string]any) string
-	AvailableFn   func() (bool, string)
-	ExecuteFn     func(ctx context.Context, args map[string]any) (string, error)
-	PromptSnippet string
+	OutputFn       func(context.Context, map[string]any) (Output, error)
+	ToolName       string
+	ToolDesc       string
+	ToolParams     map[string]any
+	Risk           string
+	RiskFn         func(args map[string]any) string
+	Parallel       bool
+	IsTainted      bool
+	IsEgress       bool
+	SkipConfirm    bool
+	PreviewFn      func(args map[string]any) string
+	AvailableFn    func() (bool, string)
+	AvailableCtxFn func(ctx context.Context) (bool, string)
+	ExecuteFn      func(ctx context.Context, args map[string]any) (string, error)
+	PromptSnippet  string
 	// PromptGuidelines are short cross-tool usage rules listed in the system
 	// prompt only when this tool is active.
 	PromptGuidelines []string
@@ -99,9 +137,17 @@ func (f *FuncTool) PromptInfo() (string, []string) {
 }
 func (f *FuncTool) Parameters() map[string]any { return f.ToolParams }
 func (f *FuncTool) RiskLevel() string          { return cmp.Or(f.Risk, protocol.RiskExec) }
-func (f *FuncTool) ParallelSafe() bool         { return f.Parallel }
-func (f *FuncTool) Tainted() bool              { return f.IsTainted }
-func (f *FuncTool) Egress() bool               { return f.IsEgress }
+func (f *FuncTool) RiskLevelFor(args map[string]any) string {
+	if f.RiskFn != nil {
+		if r := strings.TrimSpace(f.RiskFn(args)); r != "" {
+			return r
+		}
+	}
+	return f.RiskLevel()
+}
+func (f *FuncTool) ParallelSafe() bool { return f.Parallel }
+func (f *FuncTool) Tainted() bool      { return f.IsTainted }
+func (f *FuncTool) Egress() bool       { return f.IsEgress }
 func (f *FuncTool) Execute(ctx context.Context, args map[string]any) (string, error) {
 	if f.OutputFn != nil {
 		out, err := f.OutputFn(ctx, args)
@@ -128,6 +174,14 @@ func (f *FuncTool) Available() (bool, string) {
 		return f.AvailableFn()
 	}
 	return true, ""
+}
+func (f *FuncTool) AvailableInContext(ctx context.Context) (bool, string) {
+	if f.AvailableCtxFn != nil {
+		if ok, reason := f.AvailableCtxFn(ctx); !ok {
+			return false, reason
+		}
+	}
+	return f.Available()
 }
 
 // Registry manages active and deferred tools with thread-safe lookup and dynamic activation.
@@ -205,7 +259,12 @@ func (r *Registry) Activate(ctx context.Context, names ...string) {
 		set = v.turnActivated
 	}
 	for _, name := range names {
-		if r.deferred[name] != nil && Allowed(ctx, name) {
+		if t := r.deferred[name]; t != nil && Allowed(ctx, name) {
+			if ca, ok := t.(ContextAvailabilityChecker); ok {
+				if avail, _ := ca.AvailableInContext(ctx); !avail {
+					continue
+				}
+			}
 			set[name] = true
 		}
 	}
@@ -221,7 +280,12 @@ func (r *Registry) ActivateTurn(ctx context.Context, names ...string) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, name := range names {
-		if r.deferred[name] != nil && Allowed(ctx, name) {
+		if t := r.deferred[name]; t != nil && Allowed(ctx, name) {
+			if ca, ok := t.(ContextAvailabilityChecker); ok {
+				if avail, _ := ca.AvailableInContext(ctx); !avail {
+					continue
+				}
+			}
 			v.turnActivated[name] = true
 		}
 	}
@@ -363,6 +427,11 @@ func (r *Registry) SpecsFor(ctx context.Context) []protocol.ToolSpec {
 		if !Allowed(ctx, t.Name()) {
 			continue
 		}
+		if ca, ok := t.(ContextAvailabilityChecker); ok {
+			if avail, _ := ca.AvailableInContext(ctx); !avail {
+				continue
+			}
+		}
 		out = append(out, protocol.ToolSpec{
 			Name:        t.Name(),
 			Description: t.Description(),
@@ -428,6 +497,33 @@ func (r *Registry) ListNames() (active []string, deferred []string) {
 	return active, deferred
 }
 
+// AvailableDeferredNames returns the sorted names of deferred tools that are
+// permitted in ctx, available in the current environment/turn, and not already
+// active in ctx, so the model knows which capabilities can be loaded via tool_search.
+func (r *Registry) AvailableDeferredNames(ctx context.Context) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, hasSearch := r.active["tool_search"]; !hasSearch || !Allowed(ctx, "tool_search") {
+		return nil
+	}
+	v := current(ctx)
+	var names []string
+	for name, t := range r.deferred {
+		if !Allowed(ctx, name) {
+			continue
+		}
+		if v != nil && (v.turnActivated[name] || r.sessionActivated[v.id][name]) {
+			continue
+		}
+		if avail, _ := toolAvailableInContext(ctx, t); !avail {
+			continue
+		}
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
 // SearchAndActivate ranks deferred tools and activates matches for the
 // current session (persisting across turns, bounded by the turn's allowed set).
 func (r *Registry) SearchAndActivate(ctx context.Context, query string, limit int) []protocol.ToolSpec {
@@ -457,14 +553,12 @@ func (r *Registry) SearchAndActivateDetailed(ctx context.Context, query string, 
 	var ready []Tool
 	var unavailable []UnavailableTool
 	for _, t := range matched {
-		if checker, ok := t.(AvailabilityChecker); ok {
-			if avail, reason := checker.Available(); !avail {
-				unavailable = append(unavailable, UnavailableTool{
-					Name:   t.Name(),
-					Reason: cmp.Or(strings.TrimSpace(reason), "runtime dependency unavailable"),
-				})
-				continue
-			}
+		if avail, reason := toolAvailableInContext(ctx, t); !avail {
+			unavailable = append(unavailable, UnavailableTool{
+				Name:   t.Name(),
+				Reason: cmp.Or(strings.TrimSpace(reason), "runtime dependency unavailable"),
+			})
+			continue
 		}
 		ready = append(ready, t)
 	}
@@ -586,6 +680,18 @@ func NewToolSearchTool(reg *Registry) Tool {
 }
 
 const maxInlineOutputBytes = 30 * 1024
+
+// ToolOutputDir returns the directory used to spill oversized tool outputs (<dataDir>/tool-output).
+func ToolOutputDir(dataDir string) string {
+	d := strings.TrimSpace(dataDir)
+	if d == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(d); err == nil {
+		d = abs
+	}
+	return filepath.Join(d, "tool-output")
+}
 
 // SpillOutput writes oversized tool output (>30KB) to disk and returns a head/tail preview.
 func SpillOutput(dataDir, sessionID, content string) (string, string) {

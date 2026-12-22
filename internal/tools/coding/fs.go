@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/zhimoe/mote/internal/diff"
@@ -25,8 +26,241 @@ import (
 type Options struct {
 	Sandbox      *sandbox.Sandbox
 	Workspace    string
+	SpillDir     string
 	Journal      workspace.Journal
 	OnPlanUpdate func(ctx context.Context, items []protocol.PlanItem)
+}
+
+const (
+	noVerifyAfterWriteNote = "Do NOT call read_file after edit_file or write_file to verify changes — failed edits return an error, and the kernel tracks file state automatically."
+	maxReadChunkBytes      = 28000
+)
+
+func fileModTime(root *os.Root, rel string) time.Time {
+	if info, err := root.Lstat(rel); err == nil {
+		return info.ModTime()
+	}
+	return time.Now().UTC()
+}
+
+// openReadTarget resolves rawPath inside ws first, falling back to a dedicated
+// read-only os.Root on spillDir (<DataDir>/tool-output) when rawPath points to
+// a spilled tool-output file.
+func openReadTarget(ws, spillDir, rawPath string) (root *os.Root, rel string, isSpill bool, err error) {
+	rel, err = workspace.Relative(ws, rawPath)
+	if err == nil {
+		root, err = os.OpenRoot(ws)
+		return root, rel, false, err
+	}
+	if spillDir != "" && filepath.IsAbs(rawPath) {
+		if spillRel, sErr := workspace.Relative(spillDir, rawPath); sErr == nil {
+			sRoot, openErr := os.OpenRoot(spillDir)
+			if openErr != nil {
+				return nil, "", false, openErr
+			}
+			return sRoot, spillRel, true, nil
+		}
+	}
+	return nil, "", false, err
+}
+
+func imageMIMEType(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".bmp":
+		return "image/bmp"
+	default:
+		return ""
+	}
+}
+
+func readImageFromRoot(root *os.Root, rel, displayPath string) (tools.Output, []byte, error) {
+	mime := imageMIMEType(rel)
+	if mime == "" {
+		return tools.Output{}, nil, fmt.Errorf("unsupported image type %q (use png, jpeg, gif, webp, or bmp)", filepath.Ext(rel))
+	}
+	const maxImageBytes = 8 << 20
+	img, err := workspace.ReadLimited(root, rel, maxImageBytes)
+	if err != nil {
+		return tools.Output{}, nil, err
+	}
+	if !img.Exists {
+		return tools.Output{}, nil, fmt.Errorf("%s: %w", displayPath, os.ErrNotExist)
+	}
+	return tools.Output{
+		Text: fmt.Sprintf("Attached image %s (%d bytes, %s).", displayPath, len(img.Data), mime),
+		Images: []protocol.ImageAttachment{{
+			MIMEType: mime,
+			Data:     base64.StdEncoding.EncodeToString(img.Data),
+			Path:     filepath.ToSlash(rel),
+		}},
+	}, img.Data, nil
+}
+
+func summarizeJSONBytes(data []byte) string {
+	if !json.Valid(data) || !utf8.Valid(data) {
+		return ""
+	}
+	var rootValue any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&rootValue); err != nil {
+		return ""
+	}
+	summary := tools.SummarizeJSONStructure(rootValue, 0)
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		return fmt.Sprintf("%v", summary)
+	}
+	return string(encoded)
+}
+
+type editHunk struct {
+	target      string
+	replacement string
+	replaceAll  bool
+}
+
+func parseEditHunks(args map[string]any) ([]editHunk, error) {
+	rawEdits, hasEdits := args["edits"]
+	_, hasTarget := args["target"]
+	if hasEdits && rawEdits != nil {
+		if hasTarget {
+			return nil, fmt.Errorf("specify either target/replacement or edits, not both")
+		}
+		var items []any
+		switch typed := rawEdits.(type) {
+		case []any:
+			items = typed
+		case []map[string]any:
+			items = make([]any, len(typed))
+			for i, m := range typed {
+				items[i] = m
+			}
+		default:
+			return nil, fmt.Errorf("edits must be a non-empty array of {target, replacement} objects")
+		}
+		if len(items) == 0 {
+			return nil, fmt.Errorf("edits must be a non-empty array")
+		}
+		hunks := make([]editHunk, 0, len(items))
+		for i, item := range items {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("edits[%d] must be an object", i)
+			}
+			t, _ := m["target"].(string)
+			if t == "" {
+				return nil, fmt.Errorf("edits[%d].target must not be empty", i)
+			}
+			r, ok := m["replacement"].(string)
+			if !ok {
+				return nil, fmt.Errorf("edits[%d].replacement must be a string", i)
+			}
+			all, _ := m["replace_all"].(bool)
+			hunks = append(hunks, editHunk{target: t, replacement: r, replaceAll: all})
+		}
+		return hunks, nil
+	}
+
+	target, _ := args["target"].(string)
+	if target == "" {
+		return nil, fmt.Errorf("target must not be empty (or provide edits array)")
+	}
+	repl, ok := args["replacement"].(string)
+	if !ok {
+		return nil, fmt.Errorf("replacement must be a string")
+	}
+	all, _ := args["replace_all"].(bool)
+	return []editHunk{{target: target, replacement: repl, replaceAll: all}}, nil
+}
+
+func collapseLineSpace(s string) string {
+	return strings.Join(strings.Fields(strings.TrimSuffix(s, "\r")), " ")
+}
+
+func diagnoseEditMismatch(fileText, target string) string {
+	fileLines := strings.Split(fileText, "\n")
+	var targetNorm []string
+	var firstTargetLine string
+	for raw := range strings.SplitSeq(target, "\n") {
+		norm := collapseLineSpace(raw)
+		if firstTargetLine == "" && norm != "" {
+			firstTargetLine = norm
+		}
+		targetNorm = append(targetNorm, norm)
+	}
+	// 1. Check exact match after whitespace/indentation normalization across contiguous lines.
+	if len(targetNorm) > 0 && len(fileLines) >= len(targetNorm) {
+		fileNorm := make([]string, len(fileLines))
+		for i, l := range fileLines {
+			fileNorm[i] = collapseLineSpace(l)
+		}
+		for i := 0; i+len(targetNorm) <= len(fileNorm); i++ {
+			matched := true
+			nonEmpty := 0
+			for j, tn := range targetNorm {
+				if tn != "" {
+					nonEmpty++
+				}
+				if fileNorm[i+j] != tn {
+					matched = false
+					break
+				}
+			}
+			if matched && nonEmpty > 0 {
+				endLine := min(len(fileLines), i+min(len(targetNorm), 5))
+				var snippet strings.Builder
+				for k := i; k < endLine; k++ {
+					fmt.Fprintf(&snippet, "\n  %4d | %s", k+1, strings.TrimSuffix(fileLines[k], "\r"))
+				}
+				return fmt.Sprintf(" [hint: whitespace/indentation mismatch near line %d:%s]", i+1, snippet.String())
+			}
+		}
+	}
+	// 2. Find closest matching line by shared tokens / substring similarity.
+	if firstTargetLine == "" {
+		return ""
+	}
+	lowerFirst := strings.ToLower(firstTargetLine)
+	targetTokens := strings.Fields(lowerFirst)
+	bestLine := -1
+	bestScore := 0
+	for i, raw := range fileLines {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if trimmed == "" {
+			continue
+		}
+		lowerLine := strings.ToLower(trimmed)
+		score := 0
+		if strings.Contains(lowerLine, lowerFirst) || strings.Contains(lowerFirst, lowerLine) {
+			score += 10
+		}
+		for _, tok := range targetTokens {
+			if len(tok) >= 3 && strings.Contains(lowerLine, tok) {
+				score += 2
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			bestLine = i
+		}
+	}
+	if bestLine >= 0 && bestScore >= 4 {
+		shown := strings.TrimSuffix(fileLines[bestLine], "\r")
+		if len(shown) > 160 {
+			shown = strings.ToValidUTF8(shown[:160], "") + "..."
+		}
+		return fmt.Sprintf(" [hint: closest line in file is line %d: %q]", bestLine+1, shown)
+	}
+	return ""
 }
 
 func closeRoot(root *os.Root) {
@@ -117,39 +351,45 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 		}
 		return checked()
 	}
-	mutate := func(ctx context.Context, p string, build func(workspace.Image) (workspace.Image, error)) error {
+	mutate := func(ctx context.Context, p string, build func(string, workspace.Image) (workspace.Image, error)) (string, workspace.Image, *os.Root, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		root, err := os.OpenRoot(ws)
 		if err != nil {
-			return err
+			return "", workspace.Image{}, nil, err
 		}
-		defer closeRoot(root)
 		rel, err := workspace.Relative(ws, p)
 		if err != nil {
-			return err
+			closeRoot(root)
+			return "", workspace.Image{}, nil, err
 		}
 		before, err := workspace.Read(root, rel)
 		if err != nil {
-			return err
+			closeRoot(root)
+			return "", workspace.Image{}, nil, err
 		}
-		after, err := build(before)
+		after, err := build(rel, before)
 		if err != nil {
-			return err
+			closeRoot(root)
+			return "", workspace.Image{}, nil, err
 		}
 		changes := []workspace.Change{{Path: filepath.Join(ws, rel), Before: before, After: after}}
-		return apply(ctx, changes, func() error { return workspace.Replace(root, rel, after) })
+		if err := apply(ctx, changes, func() error { return workspace.Replace(root, rel, after) }); err != nil {
+			closeRoot(root)
+			return "", workspace.Image{}, nil, err
+		}
+		return rel, after, root, nil
 	}
 
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "read_file",
-		PromptSnippet: "Read a file with line numbers or extract JSON via select", PromptGuidelines: []string{"Use read_file instead of cat/head/sed; for large files continue with start_line/end_line.", "For JSON fields pass select immediately. Only batch required independent reads."},
-		ToolDesc: "Read JSON fields with select, or text lines with optional start_line and end_line (1-based).",
+		PromptSnippet: "Read a file with line numbers, view images, or extract JSON via select", PromptGuidelines: []string{"Use read_file instead of cat/head/sed; for large files continue with start_line/end_line.", "For targeted JSON fields pass select. Only batch required independent reads."},
+		ToolDesc: "Read text lines with optional start_line and end_line (1-based), attach workspace image files (PNG, JPEG, GIF, WebP, BMP) directly for visual inspection, or extract JSON fields with select. Also reads spilled tool-output files. " + noVerifyAfterWriteNote,
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"path":       map[string]any{"type": "string", "description": "File path (relative to workspace or absolute)"},
-				"select":     map[string]any{"type": "string", "description": "Extract a JSON field, index or slice, e.g. [4].title or data[0:5].title. Use instead of line ranges."},
+				"path":       map[string]any{"type": "string", "description": "File path (relative to workspace, absolute workspace path, or spilled tool-output path)"},
+				"select":     map[string]any{"type": "string", "description": "Extract a JSON field, index, slice, or projection, e.g. [4].title or data[0:5].title. Use instead of line ranges."},
 				"start_line": map[string]any{"type": "integer", "description": "1-based start line"},
 				"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line"},
 			},
@@ -157,40 +397,55 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 		},
 		Risk:     protocol.RiskRead,
 		Parallel: true,
-		ExecuteFn: func(_ context.Context, args map[string]any) (string, error) {
+		OutputFn: func(ctx context.Context, args map[string]any) (tools.Output, error) {
 			p, _ := args["path"].(string)
-			root, err := os.OpenRoot(ws)
+			root, rel, isSpill, err := openReadTarget(ws, opts.SpillDir, p)
 			if err != nil {
-				return "", err
+				return tools.Output{}, err
 			}
 			defer closeRoot(root)
-			rel, err := workspace.Relative(ws, p)
-			if err != nil {
-				return "", err
+
+			sel, _ := args["select"].(string)
+			sel = strings.TrimSpace(sel)
+			if sel == "" && imageMIMEType(rel) != "" {
+				out, rawBytes, imgErr := readImageFromRoot(root, rel, p)
+				if imgErr != nil {
+					return tools.Output{}, imgErr
+				}
+				if !isSpill {
+					tools.FileStateCacheFrom(ctx).RecordRead(rel, rawBytes, fileModTime(root, rel), false)
+				}
+				return out, nil
 			}
+
 			img, err := workspace.Read(root, rel)
 			if err != nil {
-				return "", err
+				return tools.Output{}, err
 			}
 			if !img.Exists {
-				return "", fmt.Errorf("%s: %w", p, os.ErrNotExist)
+				return tools.Output{}, fmt.Errorf("%s: %w", p, os.ErrNotExist)
 			}
+			modTime := fileModTime(root, rel)
 			data := img.Data
-			if sel, _ := args["select"].(string); strings.TrimSpace(sel) != "" {
+			if sel != "" {
 				if args["start_line"] != nil || args["end_line"] != nil {
-					return "", fmt.Errorf("use select without line ranges")
+					return tools.Output{}, fmt.Errorf("use select without line ranges")
 				}
 				var rootValue any
 				decoder := json.NewDecoder(bytes.NewReader(data))
 				decoder.UseNumber()
 				if !json.Valid(data) || !utf8.Valid(data) {
-					return "", fmt.Errorf("invalid JSON in %s", p)
+					return tools.Output{}, fmt.Errorf("invalid JSON in %s", p)
 				}
 				if err := decoder.Decode(&rootValue); err != nil {
-					return "", fmt.Errorf("invalid JSON: %w", err)
+					return tools.Output{}, fmt.Errorf("invalid JSON: %w", err)
 				}
+				isFull := sel == "$"
 				value, ok := tools.SelectJSONPath(rootValue, sel)
 				if !ok {
+					if !isSpill {
+						tools.FileStateCacheFrom(ctx).RecordRead(rel, data, modTime, len(data) > 4096)
+					}
 					fallback := map[string]any{
 						"select_error": fmt.Sprintf("JSON selector %q did not match", sel),
 						"structure":    tools.SummarizeJSONStructure(rootValue, 0),
@@ -201,23 +456,23 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 						fallback["preview"] = strings.ToValidUTF8(string(data[:min(1000, len(data))]), "\uFFFD")
 					}
 					if encoded, mErr := json.Marshal(fallback); mErr == nil {
-						return string(encoded), nil
+						return tools.Output{Text: string(encoded)}, nil
 					}
-					return "", fmt.Errorf("JSON selector %q did not match; structure: %v", sel, tools.SummarizeJSONStructure(rootValue, 0))
+					return tools.Output{}, fmt.Errorf("JSON selector %q did not match; structure: %v", sel, tools.SummarizeJSONStructure(rootValue, 0))
 				}
 				out, err := json.Marshal(value)
 				if len(out) > 20000 {
-					return "", fmt.Errorf("JSON result too large. Select a narrower field or slice")
+					return tools.Output{}, fmt.Errorf("JSON result too large. Select a narrower field or slice")
 				}
-				return string(out), err
+				if !isSpill {
+					tools.FileStateCacheFrom(ctx).RecordRead(rel, data, modTime, !isFull)
+				}
+				return tools.Output{Text: string(out)}, err
 			}
 			validUTF8 := utf8.Valid(data)
 			text := string(data)
 			if !validUTF8 {
 				text = strings.ToValidUTF8(text, "\uFFFD")
-			}
-			if len(text) > 8192 && strings.EqualFold(filepath.Ext(p), ".json") && args["start_line"] == nil && args["end_line"] == nil {
-				return strings.ToValidUTF8(text[:8192], "") + "\n[JSON preview truncated. Use select for a field or slice, or explicit line ranges for text.]", nil
 			}
 			lines := strings.Split(text, "\n")
 			start := max(1, intArg(args, "start_line", 1))
@@ -226,26 +481,70 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 				end = len(lines)
 			}
 			if start > len(lines) {
-				return fmt.Sprintf("(file has %d lines; start_line=%d is past EOF)", len(lines), start), nil
+				if !isSpill {
+					tools.FileStateCacheFrom(ctx).RecordRead(rel, data, modTime, true)
+				}
+				return tools.Output{Text: fmt.Sprintf("(file has %d lines; start_line=%d is past EOF)", len(lines), start)}, nil
 			}
+
+			var body strings.Builder
+			actualEnd := start - 1
+			byteTruncated := false
+			for i := start - 1; i < end; i++ {
+				lineText := strings.TrimSuffix(lines[i], "\r")
+				formatted := fmt.Sprintf("%4d | %s\n", i+1, lineText)
+				if body.Len()+len(formatted) > maxReadChunkBytes {
+					if body.Len() == 0 {
+						// Single oversized line (e.g. minified JSON): emit a UTF-8 safe prefix.
+						avail := max(256, maxReadChunkBytes-32)
+						cut := min(len(lineText), avail)
+						for cut > 0 && cut < len(lineText) && !utf8.RuneStart(lineText[cut]) {
+							cut--
+						}
+						fmt.Fprintf(&body, "%4d | %s... [line truncated]\n", i+1, lineText[:cut])
+						actualEnd = i + 1
+					}
+					byteTruncated = true
+					break
+				}
+				body.WriteString(formatted)
+				actualEnd = i + 1
+			}
+
+			isPartial := start > 1 || actualEnd < len(lines) || byteTruncated
+			if !isSpill {
+				tools.FileStateCacheFrom(ctx).RecordRead(rel, data, modTime, isPartial)
+			}
+
 			var b strings.Builder
 			if validUTF8 {
-				fmt.Fprintf(&b, "File: %s (lines %d-%d of %d)\n", p, start, end, len(lines))
+				fmt.Fprintf(&b, "File: %s (lines %d-%d of %d)\n", p, start, actualEnd, len(lines))
 			} else {
-				fmt.Fprintf(&b, "File: %s (%d bytes, invalid UTF-8; invalid bytes replaced with U+FFFD, lines %d-%d of %d)\n", p, len(data), start, end, len(lines))
+				fmt.Fprintf(&b, "File: %s (%d bytes, invalid UTF-8; invalid bytes replaced with U+FFFD, lines %d-%d of %d)\n", p, len(data), start, actualEnd, len(lines))
 				previewBytes := data[:min(len(data), 128)]
 				fmt.Fprintf(&b, "Hex preview (first %d of %d bytes): % x\n", len(previewBytes), len(data), previewBytes)
 			}
-			for i := start - 1; i < end; i++ {
-				fmt.Fprintf(&b, "%4d | %s\n", i+1, strings.TrimSuffix(lines[i], "\r"))
+			b.WriteString(body.String())
+
+			if actualEnd < len(lines) || byteTruncated {
+				nextLine := min(len(lines), actualEnd+1)
+				if strings.EqualFold(filepath.Ext(rel), ".json") {
+					if structSummary := summarizeJSONBytes(data); structSummary != "" {
+						fmt.Fprintf(&b, "[truncated at line %d of %d; top-level JSON structure: %s — pass select to extract specific fields/slices or start_line=%d to read further]\n", actualEnd, len(lines), structSummary, nextLine)
+					} else {
+						fmt.Fprintf(&b, "[truncated at line %d of %d; call read_file with start_line=%d to continue]\n", actualEnd, len(lines), nextLine)
+					}
+				} else {
+					fmt.Fprintf(&b, "[truncated at line %d of %d; call read_file with start_line=%d to continue]\n", actualEnd, len(lines), nextLine)
+				}
 			}
-			return b.String(), nil
+			return tools.Output{Text: b.String()}, nil
 		},
 	})
 
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "read_image",
-		PromptSnippet: "Read a workspace image and attach it for viewing", PromptGuidelines: []string{"Use read_image to inspect screenshots or images instead of guessing from bytes."},
+		PromptSnippet: "Read a workspace image and attach it for viewing", PromptGuidelines: []string{"Use read_file or read_image to inspect screenshots or images instead of guessing from bytes."},
 		ToolDesc: "Read a workspace image file (PNG, JPEG, GIF, WebP, BMP) and attach it to the conversation so you can see it. Use this instead of guessing image contents from file bytes.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -256,55 +555,28 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 		},
 		Risk:     protocol.RiskRead,
 		Parallel: true,
-		OutputFn: func(_ context.Context, args map[string]any) (tools.Output, error) {
+		OutputFn: func(ctx context.Context, args map[string]any) (tools.Output, error) {
 			p, _ := args["path"].(string)
-			root, err := os.OpenRoot(ws)
+			root, rel, isSpill, err := openReadTarget(ws, opts.SpillDir, p)
 			if err != nil {
 				return tools.Output{}, err
 			}
 			defer closeRoot(root)
-			rel, err := workspace.Relative(ws, p)
+			out, rawBytes, err := readImageFromRoot(root, rel, p)
 			if err != nil {
 				return tools.Output{}, err
 			}
-			mime := ""
-			switch strings.ToLower(filepath.Ext(rel)) {
-			case ".png":
-				mime = "image/png"
-			case ".jpg", ".jpeg":
-				mime = "image/jpeg"
-			case ".gif":
-				mime = "image/gif"
-			case ".webp":
-				mime = "image/webp"
-			case ".bmp":
-				mime = "image/bmp"
-			default:
-				return tools.Output{}, fmt.Errorf("unsupported image type %q (use png, jpeg, gif, webp, or bmp)", filepath.Ext(rel))
+			if !isSpill {
+				tools.FileStateCacheFrom(ctx).RecordRead(rel, rawBytes, fileModTime(root, rel), false)
 			}
-			const maxImageBytes = 8 << 20
-			img, err := workspace.ReadLimited(root, rel, maxImageBytes)
-			if err != nil {
-				return tools.Output{}, err
-			}
-			if !img.Exists {
-				return tools.Output{}, fmt.Errorf("%s: %w", p, os.ErrNotExist)
-			}
-			return tools.Output{
-				Text: fmt.Sprintf("Attached image %s (%d bytes, %s).", p, len(img.Data), mime),
-				Images: []protocol.ImageAttachment{{
-					MIMEType: mime,
-					Data:     base64.StdEncoding.EncodeToString(img.Data),
-					Path:     filepath.ToSlash(rel),
-				}},
-			}, nil
+			return out, nil
 		},
 	})
 
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "write_file",
-		PromptSnippet: "Create or overwrite a file with full content", PromptGuidelines: []string{"Use write_file for new files or complete rewrites; prefer edit_file for small changes."},
-		ToolDesc: "Create or overwrite a file with the given content.",
+		PromptSnippet: "Create or overwrite a file with full content", PromptGuidelines: []string{"Use write_file for new files or complete rewrites; prefer edit_file for targeted changes, and read existing files before overwriting."},
+		ToolDesc: "Create a new file or overwrite an existing file with the given content (overwriting an existing file requires having read the full file via read_file in this session). " + noVerifyAfterWriteNote,
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -337,8 +609,12 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if !ok {
 				return "", fmt.Errorf("content must be a string")
 			}
-			err := mutate(ctx, p, func(img workspace.Image) (workspace.Image, error) {
-				if !img.Exists {
+			rel, after, root, err := mutate(ctx, p, func(rel string, img workspace.Image) (workspace.Image, error) {
+				if img.Exists {
+					if err := tools.FileStateCacheFrom(ctx).CheckBeforeOverwrite(rel, img.Data); err != nil {
+						return img, err
+					}
+				} else {
 					img.Mode = 0644
 				}
 				img.Exists = true
@@ -348,74 +624,113 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if err != nil {
 				return "", err
 			}
+			modTime := fileModTime(root, rel)
+			closeRoot(root)
+			tools.FileStateCacheFrom(ctx).RecordWrite(rel, after.Data, modTime)
 			return fmt.Sprintf("Wrote %d bytes to %s", len(content), p), nil
 		},
 	})
 
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "edit_file",
-		PromptSnippet: "Replace exact text in an existing file", PromptGuidelines: []string{"Use edit_file for targeted changes; keep target text unique and batch nearby edits in one call."},
-		ToolDesc: "Replace exact text target with replacement in an existing file.",
+		PromptSnippet: "Replace exact text in an existing file (single change or atomic multi-hunk edits)", PromptGuidelines: []string{"Use edit_file for targeted changes (read_file first); keep target text unique and pass edits=[...] to apply multiple changes to one file atomically."},
+		ToolDesc: "Replace exact text in an existing file (requires reading the file via read_file in this session first). Pass target and replacement for one edit, or edits=[{target, replacement, replace_all}] to apply multiple changes atomically in one transaction. " + noVerifyAfterWriteNote,
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"path":        map[string]any{"type": "string", "description": "Target file path"},
-				"target":      map[string]any{"type": "string", "description": "Exact text to replace"},
-				"replacement": map[string]any{"type": "string", "description": "Replacement text"},
+				"target":      map[string]any{"type": "string", "description": "Exact text to replace (for a single edit)"},
+				"replacement": map[string]any{"type": "string", "description": "Replacement text (for a single edit)"},
 				"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences (default false)"},
+				"edits": map[string]any{
+					"type":        "array",
+					"description": "Batch of atomic edits applied sequentially to the file in one transaction (use instead of single target/replacement for multiple changes in the same file)",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"target":      map[string]any{"type": "string", "description": "Exact text to replace"},
+							"replacement": map[string]any{"type": "string", "description": "Replacement text"},
+							"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences (default false)"},
+						},
+						"required": []string{"target", "replacement"},
+					},
+				},
 			},
-			"required": []string{"path", "target", "replacement"},
+			"required": []string{"path"},
 		},
 		Risk:     protocol.RiskWrite,
 		Parallel: false,
 		PreviewFn: func(args map[string]any) string {
 			p, _ := args["path"].(string)
-			target, _ := args["target"].(string)
-			repl, _ := args["replacement"].(string)
-			all, _ := args["replace_all"].(bool)
-			oldBytes, err := preview(ws, p)
+			hunks, err := parseEditHunks(args)
 			if err != nil {
 				return ""
 			}
-			oldStr := oldBytes
-			matchTarget, matchRepl := normalizeEditCRLF(oldStr, target, repl)
-			var next string
-			if all {
-				next = strings.ReplaceAll(oldStr, matchTarget, matchRepl)
-			} else {
-				next = strings.Replace(oldStr, matchTarget, matchRepl, 1)
+			oldStr, err := preview(ws, p)
+			if err != nil {
+				return ""
+			}
+			next := oldStr
+			for _, h := range hunks {
+				matchTarget, matchRepl := normalizeEditCRLF(next, h.target, h.replacement)
+				if h.replaceAll {
+					next = strings.ReplaceAll(next, matchTarget, matchRepl)
+				} else {
+					next = strings.Replace(next, matchTarget, matchRepl, 1)
+				}
 			}
 			return diff.Unified(p, oldStr, next)
 		},
 		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
 			p, _ := args["path"].(string)
-			target, _ := args["target"].(string)
-			repl, _ := args["replacement"].(string)
-			all, _ := args["replace_all"].(bool)
-			if target == "" {
-				return "", fmt.Errorf("target must not be empty")
+			if strings.TrimSpace(p) == "" {
+				return "", fmt.Errorf("path must be a non-empty string")
 			}
-			if _, ok := args["replacement"].(string); !ok {
-				return "", fmt.Errorf("replacement must be a string")
+			hunks, err := parseEditHunks(args)
+			if err != nil {
+				return "", err
 			}
-			err := mutate(ctx, p, func(img workspace.Image) (workspace.Image, error) {
+			rel, after, root, err := mutate(ctx, p, func(rel string, img workspace.Image) (workspace.Image, error) {
 				if !img.Exists {
 					return img, os.ErrNotExist
 				}
+				if err := tools.FileStateCacheFrom(ctx).CheckBeforeEdit(rel, img.Data); err != nil {
+					return img, err
+				}
 				text := string(img.Data)
-				matchTarget, matchRepl := normalizeEditCRLF(text, target, repl)
-				count := strings.Count(text, matchTarget)
-				if count == 0 {
-					return img, fmt.Errorf("target text not found in %s", p)
+				for idx, h := range hunks {
+					matchTarget, matchRepl := normalizeEditCRLF(text, h.target, h.replacement)
+					count := strings.Count(text, matchTarget)
+					if count == 0 {
+						hint := diagnoseEditMismatch(text, h.target)
+						if len(hunks) > 1 {
+							return img, fmt.Errorf("edits[%d]: target text not found in %s%s", idx, p, hint)
+						}
+						return img, fmt.Errorf("target text not found in %s%s", p, hint)
+					}
+					if count > 1 && !h.replaceAll {
+						if len(hunks) > 1 {
+							return img, fmt.Errorf("edits[%d]: target appears %d times in %s; provide more context or set replace_all=true", idx, count, p)
+						}
+						return img, fmt.Errorf("target appears %d times in %s; provide more context or set replace_all=true", count, p)
+					}
+					if h.replaceAll {
+						text = strings.ReplaceAll(text, matchTarget, matchRepl)
+					} else {
+						text = strings.Replace(text, matchTarget, matchRepl, 1)
+					}
 				}
-				if count > 1 && !all {
-					return img, fmt.Errorf("target appears %d times in %s; provide more context or set replace_all=true", count, p)
-				}
-				img.Data = []byte(strings.Replace(text, matchTarget, matchRepl, count))
+				img.Data = []byte(text)
 				return img, nil
 			})
 			if err != nil {
 				return "", err
+			}
+			modTime := fileModTime(root, rel)
+			closeRoot(root)
+			tools.FileStateCacheFrom(ctx).RecordWrite(rel, after.Data, modTime)
+			if len(hunks) > 1 {
+				return fmt.Sprintf("Applied %d edits to %s successfully", len(hunks), p), nil
 			}
 			return fmt.Sprintf("Edited %s successfully", p), nil
 		},
@@ -439,7 +754,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if !ok || strings.TrimSpace(p) == "" {
 				return "", fmt.Errorf("path must be a non-empty string")
 			}
-			err := mutate(ctx, p, func(img workspace.Image) (workspace.Image, error) {
+			rel, _, root, err := mutate(ctx, p, func(_ string, img workspace.Image) (workspace.Image, error) {
 				if !img.Exists {
 					return img, os.ErrNotExist
 				}
@@ -448,6 +763,8 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if err != nil {
 				return "", err
 			}
+			closeRoot(root)
+			tools.FileStateCacheFrom(ctx).RecordDelete(rel)
 			return fmt.Sprintf("Deleted %s", p), nil
 		},
 	})
@@ -501,6 +818,15 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if err != nil {
 				return "", err
 			}
+			cache := tools.FileStateCacheFrom(ctx)
+			if err := cache.CheckIfTracked(from, source.Data); err != nil {
+				return "", err
+			}
+			if dest.Exists {
+				if err := cache.CheckBeforeOverwrite(to, dest.Data); err != nil {
+					return "", err
+				}
+			}
 			changes := []workspace.Change{
 				{Path: filepath.Join(ws, from), Before: source},
 				{Path: filepath.Join(ws, to), Before: dest, After: source},
@@ -514,13 +840,14 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if err != nil {
 				return "", err
 			}
+			cache.RecordMove(from, to, source.Data, fileModTime(root, to))
 			return fmt.Sprintf("Moved %s -> %s", src, dst), nil
 		},
 	})
 
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "list_dir",
-		PromptSnippet: "List entries in a directory", PromptGuidelines: []string{"Use list_dir for directory overviews only. For a single setting, grep the bare key directly instead of listing files."},
+		PromptSnippet: "List entries in a directory", PromptGuidelines: []string{"Use list_dir for directory overviews; prefer glob or grep when searching for specific files or symbols."},
 		ToolDesc: "List entries in a directory.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -546,18 +873,12 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 				return "", err
 			}
 			var b strings.Builder
-			configs := 0
 			for _, e := range entries {
 				name := e.Name()
 				if e.IsDir() {
 					name += "/"
-				} else if isConfigPath(name) {
-					configs++
 				}
 				b.WriteString(name + "\n")
-			}
-			if configs > 1 {
-				b.WriteString("[hint] For one setting, grep the bare key once across this directory. Do not read every candidate file.\n")
 			}
 			return b.String(), nil
 		},

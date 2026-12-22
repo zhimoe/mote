@@ -73,5 +73,6 @@ func (e *Engine) Fork(ctx context.Context, sessionID, atMsgID, title string) (pr
 	if ok {
 		e.SetSessionModel(forked.ID, choice)
 	}
+	e.copyFileState(sessionID, forked.ID)
 	return forked, nil
 }

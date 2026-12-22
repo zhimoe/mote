@@ -147,7 +147,7 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 			"properties": map[string]any{
 				"command":     map[string]any{"type": "string", "description": "Shell command to execute"},
 				"cwd":         map[string]any{"type": "string", "description": "Working directory (default workspace)"},
-				"timeout_sec": map[string]any{"type": "integer", "description": "Timeout in seconds (default 60)"},
+				"timeout_sec": map[string]any{"type": "integer", "description": "Timeout in seconds (default 60 for foreground commands; background jobs run until finished or killed unless timeout_sec > 0 is explicitly specified)"},
 				"interactive": map[string]any{"type": "boolean", "description": "Keep stdin open for write_stdin (background only)"},
 				"tty":         map[string]any{"type": "boolean", "description": "Use an interactive PTY (Unix background only). Run sh -i for a persistent shell."},
 				"background":  map[string]any{"type": "boolean", "description": "Run in background and return job_id"},
@@ -177,38 +177,16 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 				return "", err
 			}
 			// Preserve the logical PWD (e.g., /tmp/... instead of /private/tmp/...)
-			// when it resolves to the exact verified physical cwd and the sandbox
-			// does not remap the workspace mount (bwrap). cmd.Dir always remains
-			// the verified physical cwd so path-isolation invariants stay intact.
-			logicalCwd := ""
-			if runtime.GOOS != "windows" && (sb == nil || sb.Detect().Backend != "bwrap") {
-				if absWS, absErr := filepath.Abs(workspace); absErr == nil {
-					cand := filepath.Clean(filepath.Join(absWS, rel))
-					if resolved, symErr := filepath.EvalSymlinks(cand); symErr == nil && resolved == cwd {
-						logicalCwd = cand
-					}
-				}
-				if logicalCwd == "" || logicalCwd == cwd {
-					if envPWD := strings.TrimSpace(os.Getenv("PWD")); filepath.IsAbs(envPWD) {
-						if resolvedEnv, symErr := filepath.EvalSymlinks(envPWD); symErr == nil && resolvedEnv == root {
-							cand := filepath.Clean(filepath.Join(envPWD, rel))
-							if resolvedCand, symErr := filepath.EvalSymlinks(cand); symErr == nil && resolvedCand == cwd {
-								logicalCwd = cand
-							}
-						}
-					}
-				}
-			}
+			// when it refers to the exact verified physical cwd (os.SameFile + EvalSymlinks)
+			// and the sandbox does not remap the workspace mount (bwrap). cmd.Dir always
+			// remains the verified physical cwd so path-isolation invariants stay intact.
+			logicalCwd := resolveLogicalShellCwd(workspace, root, rel, cwd, sb)
 			if sb != nil {
 				waitCtx, waitCancel := context.WithTimeout(ctx, 90*time.Second)
 				sb.WaitRuntimeEnv(waitCtx)
 				waitCancel()
 			}
-			timeoutSec := intArg(args, "timeout_sec", 60)
-			if timeoutSec <= 0 {
-				timeoutSec = 60
-			}
-			timeout := time.Duration(timeoutSec) * mgr.second
+			rawTimeoutSec := intArg(args, "timeout_sec", 0)
 			bg, _ := args["background"].(bool)
 
 			tty, _ := args["tty"].(bool)
@@ -217,7 +195,15 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 				return "", errors.New("tty and interactive require background=true")
 			}
 			if bg {
-				bgCtx, cancel := context.WithTimeout(context.Background(), timeout)
+				var (
+					bgCtx  context.Context
+					cancel context.CancelFunc
+				)
+				if rawTimeoutSec > 0 {
+					bgCtx, cancel = context.WithTimeout(context.Background(), time.Duration(rawTimeoutSec)*mgr.second)
+				} else {
+					bgCtx, cancel = context.WithCancel(context.Background())
+				}
 				cmd, err := buildShellCommand(bgCtx, sb, command)
 				if err != nil {
 					cancel()
@@ -285,6 +271,11 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 				return fmt.Sprintf("Started background job %s", job.id), nil
 			}
 
+			timeoutSec := rawTimeoutSec
+			if timeoutSec <= 0 {
+				timeoutSec = 60
+			}
+			timeout := time.Duration(timeoutSec) * mgr.second
 			runCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			cmd, err := buildShellCommand(runCtx, sb, command)
@@ -506,6 +497,55 @@ func shellRecoveryHint(exitCode int, output string) string {
 		return "[hint: endpoint returned HTTP 401/403 (unauthorized/forbidden). Try another legitimate public source instead of retrying the same URL.]"
 	}
 	return ""
+}
+
+func samePhysicalDir(candidate, physical string) bool {
+	if candidate == "" || physical == "" {
+		return false
+	}
+	infoCand, err1 := os.Stat(candidate)
+	infoPhys, err2 := os.Stat(physical)
+	if err1 != nil || err2 != nil || !os.SameFile(infoCand, infoPhys) {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	return err == nil && resolved == physical
+}
+
+func resolveLogicalShellCwd(workspace, root, rel, cwd string, sb *sandbox.Sandbox) string {
+	if runtime.GOOS == "windows" || (sb != nil && sb.Detect().Backend == "bwrap") {
+		return ""
+	}
+	logicalCwd := ""
+	if filepath.IsAbs(workspace) {
+		cand := filepath.Clean(filepath.Join(workspace, rel))
+		if samePhysicalDir(cand, cwd) {
+			logicalCwd = cand
+		}
+	} else if absWS, absErr := filepath.Abs(workspace); absErr == nil {
+		cand := filepath.Clean(filepath.Join(absWS, rel))
+		if samePhysicalDir(cand, cwd) {
+			logicalCwd = cand
+		}
+	}
+	if logicalCwd == "" || logicalCwd == cwd {
+		if envPWD := strings.TrimSpace(os.Getenv("PWD")); filepath.IsAbs(envPWD) {
+			if samePhysicalDir(envPWD, root) {
+				cand := filepath.Clean(filepath.Join(envPWD, rel))
+				if samePhysicalDir(cand, cwd) {
+					logicalCwd = cand
+				}
+			} else if resolvedEnv, symErr := filepath.EvalSymlinks(envPWD); symErr == nil {
+				if subRel, relErr := filepath.Rel(resolvedEnv, root); relErr == nil && filepath.IsLocal(filepath.Clean(subRel)) {
+					cand := filepath.Clean(filepath.Join(envPWD, subRel, rel))
+					if samePhysicalDir(cand, cwd) {
+						logicalCwd = cand
+					}
+				}
+			}
+		}
+	}
+	return logicalCwd
 }
 
 func (m *ShellManager) CloseSession(id string) {

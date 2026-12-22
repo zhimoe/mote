@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -74,43 +75,43 @@ type DoctorReport struct {
 
 // Runtime owns all wired Mote subsystems for a workspace/process.
 type Runtime struct {
-	skillTools     []*tools.FuncTool
-	mu             sync.RWMutex
-	Config         config.Config
-	Credentials    *config.Credentials
-	Store          store.Store
-	Registry       *tools.Registry
-	Policy         *security.PolicyEngine
-	Redactor       *security.Redactor
-	Auditor        *security.Auditor
-	Sandbox        *sandbox.Sandbox
-	Env            *runtimeenv.Manager
-	Browsers       *browser.Manager
-	Shells         *coding.ShellManager
-	MCP            *mcp.Manager
-	Plugins        *plugins.Manager
-	Skills         *skills.Manager
-	Commands       map[string]instructions.CustomCommand
-	Subagents      map[string]instructions.SubagentProfile
-	Engine         *engine.Engine
-	Trusted        bool
+	skillTools       []*tools.FuncTool
+	mu               sync.RWMutex
+	Config           config.Config
+	Credentials      *config.Credentials
+	Store            store.Store
+	Registry         *tools.Registry
+	Policy           *security.PolicyEngine
+	Redactor         *security.Redactor
+	Auditor          *security.Auditor
+	Sandbox          *sandbox.Sandbox
+	Env              *runtimeenv.Manager
+	Browsers         *browser.Manager
+	Shells           *coding.ShellManager
+	MCP              *mcp.Manager
+	Plugins          *plugins.Manager
+	Skills           *skills.Manager
+	Commands         map[string]instructions.CustomCommand
+	Subagents        map[string]instructions.SubagentProfile
+	Engine           *engine.Engine
+	Trusted          bool
 	httpClient       *http.Client
 	logicalWorkspace string
 	filesEnabled     bool
-	disableMCP     bool
-	disableTools   bool
-	customProvider bool
-	uploadMu       sync.RWMutex
-	reloadMu       sync.Mutex
-	modeMu         sync.RWMutex
-	settingsMu     sync.Mutex
-	baseCtx        context.Context
-	baseCancel     context.CancelFunc
-	agentMu        sync.Mutex
-	agentWG        sync.WaitGroup
-	background     map[string]*backgroundRun
-	agentScopes    map[string]agentScope
-	retiredTrees   map[string]*agentTree
+	disableMCP       bool
+	disableTools     bool
+	customProvider   bool
+	uploadMu         sync.RWMutex
+	reloadMu         sync.Mutex
+	modeMu           sync.RWMutex
+	settingsMu       sync.Mutex
+	baseCtx          context.Context
+	baseCancel       context.CancelFunc
+	agentMu          sync.Mutex
+	agentWG          sync.WaitGroup
+	background       map[string]*backgroundRun
+	agentScopes      map[string]agentScope
+	retiredTrees     map[string]*agentTree
 
 	turnMu    sync.Mutex
 	turnSlots map[string]*turnSlot
@@ -194,15 +195,67 @@ func (r *Runtime) DeleteSession(ctx context.Context, id string) error {
 	return nil
 }
 
+// resolveWorkspacePaths returns both the logical workspace path (preserving
+// symlinked working directories such as /tmp/... on macOS when $PWD matches
+// os.Getwd() via os.SameFile) and the canonical physical workspace path.
+func resolveWorkspacePaths(raw string) (logicalWS, physicalWS string, err error) {
+	logicalCwd := ""
+	if wd, wdErr := os.Getwd(); wdErr == nil {
+		logicalCwd = wd
+		if envPWD := strings.TrimSpace(os.Getenv("PWD")); filepath.IsAbs(envPWD) {
+			infoPWD, err1 := os.Stat(envPWD)
+			infoWD, err2 := os.Stat(wd)
+			if err1 == nil && err2 == nil && os.SameFile(infoPWD, infoWD) {
+				logicalCwd = filepath.Clean(envPWD)
+			}
+		}
+	}
+
+	trimmed := strings.TrimSpace(raw)
+	var absWS string
+	switch {
+	case trimmed == "" || trimmed == ".":
+		if logicalCwd != "" {
+			absWS = logicalCwd
+		} else {
+			absWS, err = filepath.Abs(raw)
+			if err != nil {
+				return "", "", err
+			}
+		}
+	case filepath.IsAbs(trimmed):
+		absWS = filepath.Clean(trimmed)
+	default:
+		if logicalCwd != "" {
+			absWS = filepath.Clean(filepath.Join(logicalCwd, trimmed))
+		} else {
+			absWS, err = filepath.Abs(trimmed)
+			if err != nil {
+				return "", "", err
+			}
+		}
+	}
+
+	logicalWS = absWS
+	physicalWS = absWS
+	if realWS, symErr := filepath.EvalSymlinks(absWS); symErr == nil {
+		physicalWS = realWS
+	}
+	if logicalWS != physicalWS {
+		infoLog, err1 := os.Stat(logicalWS)
+		infoPhys, err2 := os.Stat(physicalWS)
+		if err1 != nil || err2 != nil || !os.SameFile(infoLog, infoPhys) {
+			logicalWS = physicalWS
+		}
+	}
+	return logicalWS, physicalWS, nil
+}
+
 // New constructs and initializes a complete Mote Runtime.
 func New(ctx context.Context, opts Options) (*Runtime, error) {
-	absWS, err := filepath.Abs(opts.Workspace)
+	logicalWS, absWS, err := resolveWorkspacePaths(opts.Workspace)
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace: %w", err)
-	}
-	logicalWS := absWS
-	if realWS, err := filepath.EvalSymlinks(absWS); err == nil {
-		absWS = realWS
 	}
 	trusted := opts.TrustProject || security.IsWorkspaceTrusted(absWS)
 
@@ -239,6 +292,10 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	redactor := security.NewRedactor(creds.AllSecretValues()...)
 	pol := security.NewPolicyEngine(absWS, cfg.Permissions)
 	sb := sandbox.New(absWS, cfg.Sandbox)
+	if spillDir := tools.ToolOutputDir(cfg.DataDir); spillDir != "" {
+		_ = os.MkdirAll(spillDir, 0o700)
+		sb.AddReadOnlyDirs(spillDir)
+	}
 	envMgr := runtimeenv.New(cfg.DataDir)
 	sb.SetRuntimeEnv(envMgr.Env(), envMgr.ReadOnlyDirs(), envMgr.WritableDirs(), envMgr.Wait)
 	auditor := &security.Auditor{
@@ -284,21 +341,21 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	rt := &Runtime{
-		Config:       cfg,
-		Credentials:  creds,
-		Store:        st,
-		Registry:     reg,
-		Policy:       pol,
-		Redactor:     redactor,
-		Auditor:      auditor,
-		Sandbox:      sb,
-		Env:          envMgr,
-		Shells:       shells,
-		MCP:          mcpMgr,
-		Plugins:      plugMgr,
-		Skills:       skillsMgr,
-		Commands:     cmds,
-		Subagents:    subagents,
+		Config:           cfg,
+		Credentials:      creds,
+		Store:            st,
+		Registry:         reg,
+		Policy:           pol,
+		Redactor:         redactor,
+		Auditor:          auditor,
+		Sandbox:          sb,
+		Env:              envMgr,
+		Shells:           shells,
+		MCP:              mcpMgr,
+		Plugins:          plugMgr,
+		Skills:           skillsMgr,
+		Commands:         cmds,
+		Subagents:        subagents,
 		Trusted:          trusted,
 		httpClient:       opts.HTTPClient,
 		logicalWorkspace: logicalWS,
@@ -308,16 +365,17 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	rt.Engine = engine.New(engine.Dependencies{
-		Config:       cfg,
-		Provider:     prov,
-		ProviderName: provName,
-		Model:        prof.Model,
-		Store:        st,
-		Registry:     reg,
-		Policy:       pol,
-		Redactor:     redactor,
-		Auditor:      auditor,
-		Plugins:      plugMgr,
+		Config:           cfg,
+		LogicalWorkspace: logicalWS,
+		Provider:         prov,
+		ProviderName:     provName,
+		Model:            prof.Model,
+		Store:            st,
+		Registry:         reg,
+		Policy:           pol,
+		Redactor:         redactor,
+		Auditor:          auditor,
+		Plugins:          plugMgr,
 	})
 	rt.Engine.SetCheckpointSource(rt.contextCheckpoint)
 

@@ -31,6 +31,17 @@ type Journal func(context.Context, []Change, func() error) error
 func Relative(root, name string) (string, error) {
 	if filepath.IsAbs(name) {
 		rel, err := filepath.Rel(root, name)
+		if err == nil && filepath.IsLocal(filepath.Clean(rel)) {
+			return filepath.Clean(rel), nil
+		}
+		// Handle parent-directory symlink aliases (such as macOS /tmp vs /private/tmp)
+		// while still rejecting any path whose existing ancestor resolves outside root.
+		if evalRoot, rootErr := filepath.EvalSymlinks(root); rootErr == nil {
+			resolvedName := resolveExistingAncestor(name)
+			if rel2, relErr := filepath.Rel(evalRoot, resolvedName); relErr == nil && filepath.IsLocal(filepath.Clean(rel2)) {
+				return filepath.Clean(rel2), nil
+			}
+		}
 		if err != nil {
 			return "", err
 		}
@@ -41,6 +52,25 @@ func Relative(root, name string) (string, error) {
 		return "", fmt.Errorf("path outside workspace: %q", name)
 	}
 	return name, nil
+}
+
+func resolveExistingAncestor(abs string) string {
+	cur := filepath.Clean(abs)
+	var tail []string
+	for {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return filepath.Clean(real)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // Read uses the same open directory handle as the subsequent change.

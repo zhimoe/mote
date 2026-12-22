@@ -202,6 +202,20 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 	if err := workspace.ApplyBatch(ctx, root, batch, func() error { return e.store.UpdateSession(ctx, sess) }); err != nil {
 		return 0, err
 	}
+	if cache := e.FileState(sessionID); cache != nil {
+		now := time.Now().UTC()
+		for _, c := range batch {
+			if c.After.Exists {
+				modTime := now
+				if info, statErr := root.Lstat(c.Path); statErr == nil {
+					modTime = info.ModTime()
+				}
+				cache.RecordWrite(c.Path, c.After.Data, modTime)
+			} else {
+				cache.RecordDelete(c.Path)
+			}
+		}
+	}
 	return restored, nil
 }
 

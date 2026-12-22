@@ -36,8 +36,8 @@ func normalizeCommandForCheck(cmd string) string {
 
 func commandBase(tok string) string {
 	t := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(tok)), "\\", "/")
-	if idx := strings.LastIndexByte(t, '/'); idx >= 0 {
-		t = t[idx+1:]
+	if _, last, ok := strings.CutLast(t, "/"); ok {
+		t = last
 	}
 	return strings.TrimSuffix(t, ".exe")
 }
@@ -708,4 +708,234 @@ func isNewSystemTempFile(workspace, target string) bool {
 		}
 	}
 	return false
+}
+
+// IsSensitiveWorkspacePath reports whether a workspace-relative or absolute path
+// resolves to a sensitive file (such as .env, SSH keys, credentials, or .git metadata).
+func IsSensitiveWorkspacePath(workspace, target string) bool {
+	if strings.TrimSpace(target) == "" {
+		return false
+	}
+	canon := resolveCanonicalPath(workspace, target)
+	_, sensitive := sensitivePathReason(canon)
+	return sensitive
+}
+
+var taintEgressBinaries = []string{
+	"curl", "wget", "http", "https", "aria2c", "axel", "fetch",
+	"ssh", "scp", "sftp", "rsync", "ftp", "tftp", "telnet",
+	"nc", "ncat", "netcat", "socat", "openssl",
+	"dig", "nslookup", "host", "ping", "traceroute", "whois",
+	"gh", "glab", "aws", "gcloud", "az", "kubectl", "helm", "terraform",
+	"docker", "podman", "fly", "flyctl", "vercel", "netlify", "wrangler", "supabase",
+	"invoke-webrequest", "iwr", "invoke-restmethod", "irm", "certutil", "bitsadmin",
+	"sendmail", "mail", "mailx", "mutt",
+}
+
+var taintDotEnvPattern = regexp.MustCompile(`(?i)(?:^|[\s/="'` + "`" + `])\.env(?:\.[A-Za-z0-9_.-]+)?(?:$|[\s"'` + "`" + `])`)
+
+// ClassifyShellTaintRisk checks whether a shell command running in a tainted turn
+// accesses secret/environment stores or performs network egress. Local build/test/lint
+// commands (such as `go test`, `pytest`, `npm test`, `git status`) return false so
+// auto mode does not deadlock local verification after web_fetch or read-only MCP.
+func ClassifyShellTaintRisk(cmd string, sandboxNoNetwork bool) (string, bool) {
+	return classifyShellTaintRiskDepth(cmd, sandboxNoNetwork, 0)
+}
+
+func classifyShellTaintRiskDepth(cmd string, sandboxNoNetwork bool, depth int) (string, bool) {
+	if depth > 4 || strings.TrimSpace(cmd) == "" {
+		return "", false
+	}
+	if reason, ok := classifyCredentialCommand(cmd); ok {
+		return reason, true
+	}
+	norm := normalizeCommandForCheck(cmd)
+	for _, secretMarker := range []string{
+		"/.ssh", "/.aws", "/.gnupg", "/.kube", ".netrc", ".npmrc", ".pypirc",
+		"/etc/shadow", "find-generic-password", "find-internet-password",
+	} {
+		if strings.Contains(norm, secretMarker) {
+			return "command references secret or credential path (" + secretMarker + ")", true
+		}
+	}
+	for match := range strings.FieldsSeq(norm) {
+		base := filepath.Base(strings.Trim(match, "=:;'\"`()<>"))
+		if base == ".env" || (strings.HasPrefix(base, ".env.") &&
+			!strings.HasSuffix(base, ".example") &&
+			!strings.HasSuffix(base, ".sample") &&
+			!strings.HasSuffix(base, ".template")) {
+			return "command references secret environment file (" + base + ")", true
+		}
+	}
+	if taintDotEnvPattern.MatchString(cmd) {
+		lower := strings.ToLower(cmd)
+		if !strings.Contains(lower, ".env.example") && !strings.Contains(lower, ".env.sample") && !strings.Contains(lower, ".env.template") {
+			return "command references secret environment file (.env)", true
+		}
+	}
+
+	toks := lexShellCommand(cmd)
+	for _, stmt := range splitShellStatements(toks) {
+		if len(stmt) == 0 {
+			continue
+		}
+		firstBase := commandBase(stmt[0])
+		if firstBase == "printenv" || (firstBase == "env" && len(stmt) == 1) ||
+			(firstBase == "export" && slices.Contains(stmt[1:], "-p")) ||
+			(firstBase == "set" && len(stmt) == 1) {
+			return "command dumps environment variables", true
+		}
+		i := skipCommandWrappers(stmt)
+		if i >= len(stmt) {
+			// Bare `env` or `env -0` with no subcommand dumps all environment variables.
+			if slices.Contains([]string{"env", "printenv"}, firstBase) {
+				return "command dumps environment variables", true
+			}
+			continue
+		}
+		if code, ok := shellInlineCode(stmt[i:]); ok {
+			if why, risky := classifyShellTaintRiskDepth(code, sandboxNoNetwork, depth+1); risky {
+				return why, true
+			}
+			continue
+		}
+		if sandboxNoNetwork {
+			continue
+		}
+		if why, risky := classifyStatementNetworkEgress(stmt[i:]); risky {
+			return why, true
+		}
+	}
+	if !sandboxNoNetwork {
+		if strings.Contains(norm, "/dev/tcp/") || strings.Contains(norm, "/dev/udp/") {
+			return "shell /dev/tcp or /dev/udp network redirection", true
+		}
+	}
+	return "", false
+}
+
+func classifyStatementNetworkEgress(words []string) (string, bool) {
+	if len(words) == 0 {
+		return "", false
+	}
+	bin := commandBase(words[0])
+	args := words[1:]
+	if slices.Contains(taintEgressBinaries, bin) {
+		return "network-egress command `" + bin + "`", true
+	}
+	switch bin {
+	case "git":
+		j := 0
+		for j < len(args) && strings.HasPrefix(args[j], "-") {
+			if gitGlobalOptionTakesValue(args[j]) {
+				j += 2
+				continue
+			}
+			j++
+		}
+		if j < len(args) {
+			sub := strings.ToLower(args[j])
+			if slices.Contains([]string{"push", "fetch", "pull", "clone", "remote", "submodule", "ls-remote", "send-email", "request-pull"}, sub) {
+				return "network git subcommand `git " + sub + "`", true
+			}
+			if sub == "archive" {
+				for _, a := range args[j+1:] {
+					if strings.HasPrefix(strings.ToLower(a), "--remote") {
+						return "network git subcommand `git archive --remote`", true
+					}
+				}
+			}
+		}
+	case "npm", "pnpm", "yarn", "bun":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			sub := strings.ToLower(a)
+			if slices.Contains([]string{"publish", "login", "adduser", "install", "i", "add", "dlx", "create"}, sub) {
+				return "network package-manager command `" + bin + " " + sub + "`", true
+			}
+			break
+		}
+	case "npx":
+		for _, a := range args {
+			l := strings.ToLower(a)
+			if l == "-y" || l == "--yes" || strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://") || strings.HasPrefix(l, "git+") {
+				return "remote package execution via `npx`", true
+			}
+		}
+	case "pip", "pip3":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			sub := strings.ToLower(a)
+			if slices.Contains([]string{"install", "download", "wheel"}, sub) {
+				return "network pip command `" + bin + " " + sub + "`", true
+			}
+			break
+		}
+	case "uv":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			sub := strings.ToLower(a)
+			if slices.Contains([]string{"pip", "add", "sync", "publish", "tool"}, sub) {
+				return "network uv command `uv " + sub + "`", true
+			}
+			break
+		}
+	case "cargo":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			sub := strings.ToLower(a)
+			if slices.Contains([]string{"publish", "login", "install"}, sub) {
+				return "network cargo command `cargo " + sub + "`", true
+			}
+			break
+		}
+	case "go":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			sub := strings.ToLower(a)
+			if sub == "get" {
+				return "network Go command `go get`", true
+			}
+			if sub == "install" || sub == "run" {
+				for _, target := range args[1:] {
+					if strings.Contains(target, "@") {
+						return "remote module execution `go " + sub + "`", true
+					}
+				}
+			}
+			break
+		}
+	}
+
+	if bin == "python" || strings.HasPrefix(bin, "python") || strings.HasPrefix(bin, "pypy") ||
+		bin == "node" || bin == "nodejs" || bin == "deno" || bin == "bun" ||
+		bin == "ruby" || bin == "perl" || bin == "php" {
+		joined := strings.ToLower(strings.Join(words, " "))
+		compact := strings.NewReplacer("'", "", `"`, "", " ", "", "\t", "").Replace(joined)
+		if strings.Contains(joined, "-m http") || strings.Contains(compact, "-mhttp") {
+			return "HTTP server/module invocation via `" + bin + " -m http`", true
+		}
+		for _, marker := range []string{
+			"urllib", "requests.", "importrequests", "httpx", "aiohttp", "socket",
+			"http.client", "http.server", "ftplib", "smtplib", "xmlrpc", "websocket",
+			"fetch(", "axios", "http.get", "https.get", "http.request", "https.request",
+			"net.connect", "net.createconnection", "dgram", "lwp::", "net::http",
+			"fsockopen", "curl_init", "http://", "https://",
+		} {
+			if strings.Contains(compact, marker) {
+				return "inline network script via `" + bin + "`", true
+			}
+		}
+	}
+	return "", false
 }

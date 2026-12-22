@@ -26,8 +26,10 @@ import (
 )
 
 func (r *Runtime) registerBuiltinTools() {
-	codingOpts := coding.Options{Sandbox: r.Sandbox,
+	codingOpts := coding.Options{
+		Sandbox:   r.Sandbox,
 		Workspace: r.Config.Workspace,
+		SpillDir:  tools.ToolOutputDir(r.Config.DataDir),
 		Journal: func(ctx context.Context, changes []workspace.Change, apply func() error) error {
 			return r.Engine.Journal(ctx, sessionIDFromCtx(ctx), changes, apply)
 		},
@@ -42,7 +44,7 @@ func (r *Runtime) registerBuiltinTools() {
 	if r.filesEnabled {
 		r.registerArtifactTool()
 	}
-	coding.RegisterSearch(r.Registry, r.Config.Workspace)
+	coding.RegisterSearchWithOptions(r.Registry, codingOpts)
 	coding.RegisterShell(r.Registry, cmp.Or(r.logicalWorkspace, r.Config.Workspace), r.Sandbox, r.Shells)
 	coding.RegisterGitAndPlan(r.Registry, codingOpts)
 	web.Register(r.Registry, r.Config.Web, r.Config.Permissions.AllowPrivateNet)
@@ -179,6 +181,22 @@ func (r *Runtime) registerBuiltinTools() {
 		},
 		Risk:     protocol.RiskRead,
 		Parallel: false,
+		AvailableCtxFn: func(ctx context.Context) (bool, string) {
+			tc := turnContextFrom(ctx)
+			if tc.askHook != nil {
+				return true, ""
+			}
+			if avail, set := tools.HasInteractiveAsk(ctx); set {
+				if avail {
+					return true, ""
+				}
+				return false, "ask_question requires an interactive session"
+			}
+			if tc.sessionID != "" {
+				return false, "ask_question requires an interactive session"
+			}
+			return true, ""
+		},
 		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
 			req, structured, err := parseAskToolArgs(args)
 			if err != nil {

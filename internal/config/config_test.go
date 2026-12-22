@@ -136,6 +136,9 @@ func TestDocumentedDefaults(t *testing.T) {
 }
 
 func TestPrivateNetDefaultAndOptOut(t *testing.T) {
+	if Default().Permissions.AllowPrivateNet {
+		t.Fatal("allow_private_net must default to false for SSRF protection")
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte(`{"permissions":{"mode":"auto"}}`), 0600); err != nil {
@@ -145,8 +148,18 @@ func TestPrivateNetDefaultAndOptOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.Permissions.AllowPrivateNet {
+		t.Fatal("allow_private_net should default to false when omitted")
+	}
+	if err := os.WriteFile(path, []byte(`{"permissions":{"mode":"auto","allow_private_net":true}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err = Load(t.TempDir(), path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !cfg.Permissions.AllowPrivateNet {
-		t.Fatal("allow_private_net should default to true when omitted")
+		t.Fatal("explicit allow_private_net=true must be respected")
 	}
 	if err := os.WriteFile(path, []byte(`{"permissions":{"mode":"auto","allow_private_net":false}}`), 0600); err != nil {
 		t.Fatal(err)
@@ -163,8 +176,51 @@ func TestPrivateNetDefaultAndOptOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored := Default()
+	restored.Permissions.AllowPrivateNet = true
 	if err := json.Unmarshal(data, &restored); err != nil || restored.Permissions.AllowPrivateNet {
 		t.Fatalf("lost opt-out: %v", err)
+	}
+}
+
+func TestMCPServerConfigExplicitFieldTracking(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	raw := `{
+		"mcp_servers": {
+			"default_srv": {"enabled": false, "transport": "stdio", "command": "npx"},
+			"trusted_ro": {"enabled": false, "transport": "stdio", "command": "npx", "require_confirmation": false, "deferred": false},
+			"strict_srv": {"enabled": false, "transport": "stdio", "command": "npx", "require_confirmation": true, "deferred": true}
+		}
+	}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Load(t.TempDir(), path, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	defSrv := cfg.MCPServers["default_srv"]
+	if defSrv.SkipConfirmationOptIn() {
+		t.Fatal("omitted require_confirmation must not opt into skipping confirmation")
+	}
+	if _, set := defSrv.ExplicitDeferred(); set {
+		t.Fatal("omitted deferred must report set=false")
+	}
+
+	trusted := cfg.MCPServers["trusted_ro"]
+	if !trusted.SkipConfirmationOptIn() {
+		t.Fatal("explicit require_confirmation=false must report SkipConfirmationOptIn()=true")
+	}
+	if val, set := trusted.ExplicitDeferred(); !set || val {
+		t.Fatalf("explicit deferred=false: val=%v set=%v", val, set)
+	}
+
+	strict := cfg.MCPServers["strict_srv"]
+	if strict.SkipConfirmationOptIn() {
+		t.Fatal("explicit require_confirmation=true must not skip confirmation")
+	}
+	if val, set := strict.ExplicitDeferred(); !set || !val {
+		t.Fatalf("explicit deferred=true: val=%v set=%v", val, set)
 	}
 }
 

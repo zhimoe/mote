@@ -110,15 +110,15 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 			ToolName:      "web_fetch",
 			PromptSnippet: "Fetch one or more HTTP(S) URLs with structured JSON selection and caching",
 			PromptGuidelines: []string{
-				"Use web_fetch to read known URLs; pass urls (array) to race multiple candidate endpoints and return the first valid response, and use select (e.g. data[0:5], a,b, items[0:5].[a,b], or items[0:5].{alias:path}) to extract JSON fields without re-fetching.",
-				"If an API or endpoint returns empty, 404, or 403, verify against an alternative authoritative source (e.g., feed or web page) before asserting absence, or state the exact scope checked.",
+				"Use web_fetch to read known URLs; pass urls (array) ONLY for fallback mirrors of one query (returns the first matching response and cancels the rest). To fetch multiple independent URLs, issue parallel web_fetch tool calls in one turn.",
+				"Use select (e.g. data[0:5], a,b, items[0:5].[a,b], or items[0:5].{alias:path}) to extract JSON fields cleanly without re-fetching.",
 			},
-			ToolDesc: "Fetch an HTTP/HTTPS URL (or race multiple candidate URLs concurrently, returning the first valid 2xx response and cancelling the rest). Auto-detects Content-Type (JSON, HTML, XML, plain text) when response_type is omitted. Supports structured JSON extraction via select: dot paths ('data.title'), indices/slices ('items[0:5]'), comma-separated fields ('a,b'), bracket field lists ('items[0:5].[a,b]'), and aliased projections ('items[0:5].{name:title,link:url}'). Same-turn response caching enables follow-up extraction without re-fetching.",
+			ToolDesc: "Fetch an HTTP/HTTPS URL (or race fallback mirror URLs for a single query via `urls`, returning the first matching 2xx response and cancelling the rest; to read multiple independent URLs, issue parallel web_fetch calls in one turn). Auto-detects Content-Type (JSON, HTML, XML, plain text) when response_type is omitted. Supports structured JSON extraction via select: dot paths ('data.title'), indices/slices ('items[0:5]'), comma-separated fields ('a,b'), bracket field lists ('items[0:5].[a,b]'), and aliased projections ('items[0:5].{name:title,link:url}'). Same-turn response caching enables follow-up extraction without re-fetching.",
 			ToolParams: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"url":           map[string]any{"type": "string", "description": "HTTP or HTTPS URL to fetch"},
-					"urls":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of candidate URLs to fetch concurrently; returns the first successful (2xx) response and cancels the rest"},
+					"urls":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional fallback mirror URLs for ONE query raced concurrently (returns the first matching 2xx response and cancels the rest; use parallel web_fetch calls for multiple independent URLs)"},
 					"response_type": map[string]any{"type": "string", "enum": []string{"auto", "json", "text", "html"}, "description": "Expected response handling (default auto: detects JSON/HTML/XML/text from Content-Type)"},
 					"select":        map[string]any{"type": "string", "description": "Optional JSON selector: dot paths ('data.title'), indices/slices ('items[0:5]'), comma-separated fields ('a,b'), bracket lists ('items[0:5].[a,b]'), or aliased object projections ('items[0:5].{alias:path}')"},
 					"timeout_ms":    map[string]any{"type": "integer", "description": "Optional request timeout in milliseconds (1000-60000)"},
@@ -390,7 +390,11 @@ func responseBody(resp *http.Response, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("HTTP %d from %s [hint: source requires authentication or denied access; try another legitimate public source instead of retrying unchanged]", resp.StatusCode, resp.Request.URL.String())
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("HTTP 404 from %s [hint: endpoint not found; a missing API path does not prove absence—verify via an alternative official page, feed, or web_search before asserting non-existence]", resp.Request.URL.String())
+		reqURL := resp.Request.URL.String()
+		if isGitHubReleasesAPI(reqURL) {
+			return nil, fmt.Errorf("HTTP 404 from %s [hint: repository may tag releases without publishing GitHub Releases; check /tags or releases.atom]", reqURL)
+		}
+		return nil, fmt.Errorf("HTTP 404 from %s", reqURL)
 	}
 	if resp.StatusCode/100 != 2 {
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
@@ -603,6 +607,15 @@ func fetchFirstValid(ctx context.Context, client *http.Client, cache *fetchCache
 	return fetchedResource{}, fmt.Errorf("all %d candidate URLs failed: %s", len(candidates), strings.Join(errs, "; "))
 }
 
+func isGitHubReleasesAPI(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Hostname(), "api.github.com") {
+		return false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	return len(parts) >= 4 && strings.EqualFold(parts[0], "repos") && strings.EqualFold(parts[3], "releases")
+}
+
 func isJSONContentType(ct string) bool {
 	return strings.Contains(ct, "json")
 }
@@ -663,8 +676,8 @@ func formatFetchResult(res fetchedResource, responseType, selectExpr string, max
 						"data":       selected,
 						"cache_hit":  res.CacheHit,
 					}
-					if arr, isArr := selected.([]any); isArr && len(arr) == 0 {
-						envelope["hint"] = "Endpoint returned an empty list []. Do not treat an empty API response alone as proof of absence; verify against an alternative official page, feed, or web_search before asserting non-existence."
+					if arr, isArr := selected.([]any); isArr && len(arr) == 0 && isGitHubReleasesAPI(res.URL) {
+						envelope["hint"] = "No GitHub Releases entries returned; check /tags or releases.atom if the repository tags releases without publishing GitHub Releases."
 					}
 					if full, mErr := json.Marshal(envelope); mErr == nil {
 						return string(full), nil
@@ -724,5 +737,3 @@ func formatSelectorFallback(res fetchedResource, parsed any, selectExpr string, 
 	}
 	return string(encoded), nil
 }
-
-

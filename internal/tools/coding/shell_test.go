@@ -3,6 +3,7 @@ package coding
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -186,7 +187,8 @@ func TestRunCommandPreservesLogicalPWDAndBlocksSymlinkEscape(t *testing.T) {
 	RegisterShell(reg, linkWS, nil, mgr)
 	rc, _ := reg.Get("run_command")
 
-	// Logical PWD should match the symlinked workspace path passed to RegisterShell.
+	// Logical PWD should match the symlinked workspace path passed to RegisterShell,
+	// while `pwd -P` resolves to the physical directory.
 	out, err := rc.Execute(t.Context(), map[string]any{"command": "pwd"})
 	if err != nil {
 		t.Fatalf("pwd failed: %v", err)
@@ -195,9 +197,71 @@ func TestRunCommandPreservesLogicalPWDAndBlocksSymlinkEscape(t *testing.T) {
 	if gotPWD != linkWS {
 		t.Fatalf("expected logical PWD %q, got %q", linkWS, gotPWD)
 	}
+	physOut, err := rc.Execute(t.Context(), map[string]any{"command": "pwd -P"})
+	if err != nil {
+		t.Fatalf("pwd -P failed: %v", err)
+	}
+	wantPhys, _ := filepath.EvalSymlinks(realWS)
+	if strings.TrimSpace(physOut) != wantPhys {
+		t.Fatalf("expected physical pwd -P %q, got %q", wantPhys, strings.TrimSpace(physOut))
+	}
+
+	// Even when RegisterShell was given the physical path, $PWD pointing to the
+	// symlinked path (or its parent) recovers the logical path!
+	t.Setenv("PWD", linkWS)
+	regPhys := tools.NewRegistry()
+	mgrPhys := NewShellManager()
+	t.Cleanup(mgrPhys.CloseAll)
+	RegisterShell(regPhys, wantPhys, nil, mgrPhys)
+	rcPhys, _ := regPhys.Get("run_command")
+	envOut, err := rcPhys.Execute(t.Context(), map[string]any{"command": "pwd"})
+	if err != nil || strings.TrimSpace(envOut) != linkWS {
+		t.Fatalf("expected logical PWD %q recovered from $PWD, got %q (err=%v)", linkWS, strings.TrimSpace(envOut), err)
+	}
 
 	// Symlink escaping the workspace as cwd must still be blocked.
 	if _, err := rc.Execute(t.Context(), map[string]any{"cwd": "escape", "command": "pwd"}); err == nil {
 		t.Fatal("expected symlink escape cwd to be rejected")
+	}
+}
+
+func TestUnixBashSyntaxAndBackgroundDefaultNoTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix bash and background timeout test")
+	}
+	ws := t.TempDir()
+	reg := tools.NewRegistry()
+	mgr := NewShellManager()
+	// Make 1 "second" equal 5ms so default 60s foreground timeout = 300ms.
+	mgr.second = 5 * time.Millisecond
+	t.Cleanup(mgr.CloseAll)
+	RegisterShell(reg, ws, nil, mgr)
+	rc, _ := reg.Get("run_command")
+	bo, _ := reg.Get("bash_output")
+
+	// 1. Bash syntax (arrays, [[ ... ]]) works when bash is installed on PATH.
+	if _, err := exec.LookPath("bash"); err == nil {
+		out, err := rc.Execute(t.Context(), map[string]any{
+			"command": `arr=(alpha beta); if [[ "${arr[1]}" == "beta" ]]; then echo "bash-ok"; fi`,
+		})
+		if err != nil || !strings.Contains(out, "bash-ok") {
+			t.Fatalf("expected bash syntax to succeed, got out=%q err=%v", out, err)
+		}
+	}
+
+	// 2. Background job WITHOUT explicit timeout_sec must NOT be killed after 60*mgr.second (300ms).
+	ownerCtx := tools.WithScope(t.Context(), "bg-owner", nil)
+	res, err := rc.Execute(ownerCtx, map[string]any{
+		"command":    "sleep 0.45 && echo bg-survived",
+		"background": true,
+	})
+	if err != nil {
+		t.Fatalf("start bg job: %v", err)
+	}
+	jobID := strings.TrimPrefix(res, "Started background job ")
+	mgr.background.Wait()
+	statusOut, err := bo.Execute(ownerCtx, map[string]any{"job_id": jobID})
+	if err != nil || !strings.Contains(statusOut, "[exited (0)]") || !strings.Contains(statusOut, "bg-survived") {
+		t.Fatalf("background job without timeout_sec was killed prematurely: out=%q err=%v", statusOut, err)
 	}
 }

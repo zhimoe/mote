@@ -25,14 +25,6 @@ import (
 
 const maxGrepFileBytes = 16 << 20
 
-func isConfigPath(path string) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".json", ".toml", ".yaml", ".yml", ".ini":
-		return true
-	}
-	return false
-}
-
 func compileSearchMatcher(pat string, ignoreCase bool) (func([]byte) bool, error) {
 	goPat := pat
 	opts := regexp2.None
@@ -67,8 +59,15 @@ func matchGrepGlob(globPat, path string) bool {
 	return err == nil && matched
 }
 
-// RegisterSearch registers glob and grep tools.
+// RegisterSearch registers glob and grep tools rooted at ws.
 func RegisterSearch(reg *tools.Registry, ws string) {
+	RegisterSearchWithOptions(reg, Options{Workspace: ws})
+}
+
+// RegisterSearchWithOptions registers glob and grep tools with workspace and
+// optional read-only tool-output spill directory access.
+func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
+	ws := opts.Workspace
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "glob",
 		PromptSnippet: "Find files matching a glob pattern", PromptGuidelines: []string{"Prefer glob over shell find/ls for locating files by pattern."},
@@ -123,12 +122,12 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "grep",
 		PromptSnippet: "Search file contents with a regex (ripgrep-backed when available)", PromptGuidelines: []string{"Prefer grep over shell grep/rg for workspace content searches; it applies ignore rules, bounds output, and supports glob/context/limit filters."},
-		ToolDesc: "Search file contents. For a setting use the bare key alone with ignore_case=true. Hits include path, line and value. Supports optional path, glob filter, ignore_case, context lines, and match limit.",
+		ToolDesc: "Search file contents with a regular expression. Hits include file path, 1-based line number, and matching line. Supports optional path (workspace path or spilled tool-output file), glob filter, ignore_case, context lines, and match limit.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"pattern":     map[string]any{"type": "string", "description": "Regex pattern to search for"},
-				"path":        map[string]any{"type": "string", "description": "File or directory path (default workspace)"},
+				"path":        map[string]any{"type": "string", "description": "File or directory path (default workspace; also accepts spilled tool-output paths)"},
 				"glob":        map[string]any{"type": "string", "description": "Optional file glob filter, e.g. *.go or src/**/*.ts"},
 				"ignore_case": map[string]any{"type": "boolean", "description": "Case-insensitive matching (default false)"},
 				"context":     map[string]any{"type": "integer", "description": "Context lines before and after each match (default 0)"},
@@ -143,9 +142,15 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 			if pat == "" {
 				return "", fmt.Errorf("pattern is required")
 			}
-			target, err := workspace.Relative(ws, stringArg(args, "path"))
+			rawPath := stringArg(args, "path")
+			root, target, isSpill, err := openReadTarget(ws, opts.SpillDir, rawPath)
 			if err != nil {
 				return "", err
+			}
+			defer closeRoot(root)
+			baseDir := ws
+			if isSpill {
+				baseDir = opts.SpillDir
 			}
 			globPat := strings.TrimSpace(strings.ReplaceAll(stringArg(args, "glob"), "\\", "/"))
 			globPat = strings.TrimPrefix(globPat, "./")
@@ -158,11 +163,6 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 			ctxLines := min(20, max(0, intArg(args, "context", 0)))
 			limit := min(500, max(1, intArg(args, "limit", 200)))
 
-			root, err := os.OpenRoot(ws)
-			if err != nil {
-				return "", err
-			}
-			defer closeRoot(root)
 			matchLine, err := compileSearchMatcher(pat, ignoreCase)
 			if err != nil {
 				return "", err
@@ -171,7 +171,15 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 			hits := 0
 			truncated := false
 			explicitFile := false
-			configHit := false
+			formatPath := func(path string) string {
+				if isSpill {
+					if explicitFile && rawPath != "" {
+						return rawPath
+					}
+					return filepath.Join(opts.SpillDir, path)
+				}
+				return path
+			}
 			visit := func(path string) error {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -205,6 +213,7 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 				if bytes.IndexByte(probe[:n], 0) >= 0 {
 					return nil
 				}
+				disp := formatPath(path)
 				sc := bufio.NewScanner(io.MultiReader(bytes.NewReader(probe[:n]), f))
 				sc.Buffer(nil, (2<<20)+1)
 				if ctxLines == 0 {
@@ -214,8 +223,7 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 								truncated = true
 								return fs.SkipAll
 							}
-							fmt.Fprintf(&b, "%s:%d:%s\n", path, line, strings.ToValidUTF8(sc.Text(), "\uFFFD"))
-							configHit = configHit || isConfigPath(path)
+							fmt.Fprintf(&b, "%s:%d:%s\n", disp, line, strings.ToValidUTF8(sc.Text(), "\uFFFD"))
 							hits++
 						}
 					}
@@ -239,17 +247,17 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 						}
 						for _, prev := range before {
 							if prev.num > lastPrinted {
-								fmt.Fprintf(&b, "%s-%d-%s\n", path, prev.num, prev.text)
+								fmt.Fprintf(&b, "%s-%d-%s\n", disp, prev.num, prev.text)
 								lastPrinted = prev.num
 							}
 						}
-						fmt.Fprintf(&b, "%s:%d:%s\n", path, line, text)
+						fmt.Fprintf(&b, "%s:%d:%s\n", disp, line, text)
 						lastPrinted = line
 						hits++
 						afterRemain = ctxLines
 					} else if afterRemain > 0 {
 						if line > lastPrinted {
-							fmt.Fprintf(&b, "%s-%d-%s\n", path, line, text)
+							fmt.Fprintf(&b, "%s-%d-%s\n", disp, line, text)
 							lastPrinted = line
 						}
 						afterRemain--
@@ -269,16 +277,13 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 				explicitFile = true
 				err = visit(target)
 			} else {
-				err = walkSearch(ctx, ws, root, target, visit)
+				err = walkSearch(ctx, baseDir, root, target, visit)
 			}
 			if err != nil && !errors.Is(err, fs.SkipAll) {
 				return "", err
 			}
 			if b.Len() == 0 {
 				return "(no matches)", nil
-			}
-			if configHit && !truncated && hits <= 5 && !explicitFile {
-				b.WriteString("[hint] For a settings lookup, use the matched value if the source is clear. Only inspect another file for missing or conflicting evidence.\n")
 			}
 			if truncated {
 				fmt.Fprintf(&b, "... (truncated at %d matches; narrow with path, glob, or limit)\n", hits)

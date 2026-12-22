@@ -46,7 +46,7 @@
   },
   "permissions": {
     "mode": "auto",
-    "allow_private_net": true,
+    "allow_private_net": false,
     "allow": ["run_command(git status)", "run_command(git diff)"],
     "deny": ["write_file(.env*)"],
     "protected_paths": [

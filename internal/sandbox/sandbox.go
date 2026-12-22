@@ -26,14 +26,15 @@ type Status struct {
 
 // Sandbox wraps child processes in an OS-level sandbox (macOS Seatbelt or Linux bwrap).
 type Sandbox struct {
-	Cfg          config.SandboxConfig
-	Workspace    string
-	detectFn     func() Status // optional override for testing
-	warnOnce     sync.Once
-	extraEnv     []string
-	readOnlyDirs []string
-	writableDirs []string
-	waitEnv      func(context.Context)
+	Cfg               config.SandboxConfig
+	Workspace         string
+	detectFn          func() Status // optional override for testing
+	warnOnce          sync.Once
+	extraEnv          []string
+	readOnlyDirs      []string
+	extraReadOnlyDirs []string
+	writableDirs      []string
+	waitEnv           func(context.Context)
 }
 
 // SetRuntimeEnv configures environment overrides and extra visible
@@ -43,9 +44,28 @@ func (s *Sandbox) SetRuntimeEnv(extraEnv, readOnlyDirs, writableDirs []string, w
 		return
 	}
 	s.extraEnv = append([]string(nil), extraEnv...)
-	s.readOnlyDirs = append([]string(nil), readOnlyDirs...)
+	s.readOnlyDirs = append(append([]string(nil), readOnlyDirs...), s.extraReadOnlyDirs...)
 	s.writableDirs = append([]string(nil), writableDirs...)
 	s.waitEnv = wait
+}
+
+// AddReadOnlyDirs registers additional directories (such as <DataDir>/tool-output)
+// that must be mounted read-only inside Linux bwrap sandboxes.
+func (s *Sandbox) AddReadOnlyDirs(dirs ...string) {
+	if s == nil {
+		return
+	}
+	for _, dir := range dirs {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(d); err == nil {
+			d = abs
+		}
+		s.extraReadOnlyDirs = append(s.extraReadOnlyDirs, d)
+		s.readOnlyDirs = append(s.readOnlyDirs, d)
+	}
 }
 
 // WaitRuntimeEnv blocks until shared runtime provisioning settles (or ctx ends).
@@ -64,13 +84,14 @@ func (s *Sandbox) WithWritableDirs(dirs ...string) *Sandbox {
 		return nil
 	}
 	clone := &Sandbox{
-		Cfg:          s.Cfg,
-		Workspace:    s.Workspace,
-		detectFn:     s.detectFn,
-		extraEnv:     append([]string(nil), s.extraEnv...),
-		readOnlyDirs: append([]string(nil), s.readOnlyDirs...),
-		writableDirs: append([]string(nil), s.writableDirs...),
-		waitEnv:      s.waitEnv,
+		Cfg:               s.Cfg,
+		Workspace:         s.Workspace,
+		detectFn:          s.detectFn,
+		extraEnv:          append([]string(nil), s.extraEnv...),
+		readOnlyDirs:      append([]string(nil), s.readOnlyDirs...),
+		extraReadOnlyDirs: append([]string(nil), s.extraReadOnlyDirs...),
+		writableDirs:      append([]string(nil), s.writableDirs...),
+		waitEnv:           s.waitEnv,
 	}
 	for _, dir := range dirs {
 		d := strings.TrimSpace(dir)

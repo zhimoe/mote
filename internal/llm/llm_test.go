@@ -248,3 +248,83 @@ func TestInvalidToolArgsTypedError(t *testing.T) {
 		t.Fatalf("unexpected error/resp: err=%+v resp=%+v", toolErr, resp)
 	}
 }
+
+func TestAnthropicCleanCacheControlBreakpoints(t *testing.T) {
+	var rawBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintln(w, `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+	}))
+	defer srv.Close()
+
+	p, err := NewProvider(config.ProviderProfile{Provider: config.ProviderAnthropic, BaseURL: srv.URL}, "ant-key", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedBlocks := []map[string]any{
+		{"type": "text", "text": "prior assistant reply"},
+		{"type": "thinking", "thinking": "thought", "signature": "sig"},
+	}
+	_, err = p.Stream(t.Context(), Request{
+		Model:           "claude-sonnet-4-20250514",
+		System:          "STABLE_PREFIX\n\n<system-reminder>\nDYNAMIC_PART\n</system-reminder>",
+		SystemStable:    "STABLE_PREFIX",
+		StableToolCount: 2,
+		Tools: []protocol.ToolSpec{
+			{Name: "glob", Description: "g"},
+			{Name: "read_file", Description: "r"},
+			{Name: "update_plan", Description: "activated deferred tool"},
+		},
+		Messages: []protocol.Message{
+			{Role: protocol.RoleUser, Content: "first"},
+			{Role: protocol.RoleAssistant, Metadata: map[string]any{"anthropic_blocks": storedBlocks}},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(rawBody, &decoded); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	// 1. No top-level cache_control field on request root.
+	if _, hasTop := decoded["cache_control"]; hasTop {
+		t.Fatalf("unexpected non-standard top-level cache_control: %s", rawBody)
+	}
+	// 2. Tools breakpoint placed on last static base tool (index 1 = read_file), NOT on index 0 or activated deferred index 2.
+	toolsArr := decoded["tools"].([]any)
+	if _, has0 := toolsArr[0].(map[string]any)["cache_control"]; has0 {
+		t.Fatal("tool[0] should not have cache_control")
+	}
+	if _, has1 := toolsArr[1].(map[string]any)["cache_control"]; !has1 {
+		t.Fatal("expected cache_control on last static base tool (tool[1])")
+	}
+	if _, has2 := toolsArr[2].(map[string]any)["cache_control"]; has2 {
+		t.Fatal("activated deferred tool[2] should not have conflicting cache_control")
+	}
+	// 3. System breakpoint placed on SystemStable (system[0]), NOT on dynamic reminder (system[1]).
+	sysBlocks := decoded["system"].([]any)
+	if len(sysBlocks) != 2 {
+		t.Fatalf("expected 2 system blocks, got %d", len(sysBlocks))
+	}
+	if _, hasStable := sysBlocks[0].(map[string]any)["cache_control"]; !hasStable {
+		t.Fatal("expected cache_control on SystemStable block")
+	}
+	if _, hasDyn := sysBlocks[1].(map[string]any)["cache_control"]; hasDyn {
+		t.Fatal("dynamic system block must not have cache_control")
+	}
+	// 4. Final message breakpoint skips thinking block and attaches to last cacheable block without mutating storedBlocks.
+	msgsArr := decoded["messages"].([]any)
+	lastBlocks := msgsArr[len(msgsArr)-1].(map[string]any)["content"].([]any)
+	if _, hasTextCC := lastBlocks[0].(map[string]any)["cache_control"]; !hasTextCC {
+		t.Fatal("expected cache_control on last non-thinking block of final message")
+	}
+	if _, hasThinkCC := lastBlocks[1].(map[string]any)["cache_control"]; hasThinkCC {
+		t.Fatal("thinking block must not receive cache_control")
+	}
+	if _, mutated := storedBlocks[0]["cache_control"]; mutated {
+		t.Fatal("applyAnthropicMessageCacheBreakpoint mutated stored Metadata[\"anthropic_blocks\"] in place")
+	}
+}

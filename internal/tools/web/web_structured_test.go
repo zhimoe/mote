@@ -241,3 +241,66 @@ func TestWebFetchMultiFieldAutoContentTypeAndSelectorFallback(t *testing.T) {
 		t.Fatal("expected error when explicit response_type=json receives HTML")
 	}
 }
+
+func TestWebFetchPrefersSelectorMatchAndNoGlobalEmptyListHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/fast-miss":
+			_, _ = w.Write([]byte(`{"error":"mirror missing items"}`))
+		case "/slower-match":
+			time.Sleep(35 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"items":[{"title":"Matched Mirror"}]}`))
+		case "/empty-array":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	reg := tools.NewRegistry()
+	Register(reg, config.WebToolsConfig{FetchEnabled: true, FetchTimeoutSec: 5}, true)
+	fetch, _ := reg.Get("web_fetch")
+
+	// 1. urls fallback prefers 2xx with selector_matched==true over faster 2xx with selector_matched==false!
+	out, err := fetch.Execute(tools.WithTurnScope(t.Context()), map[string]any{
+		"urls":   []any{srv.URL + "/fast-miss", srv.URL + "/slower-match"},
+		"select": "items[0].title",
+	})
+	if err != nil {
+		t.Fatalf("urls race failed: %v", err)
+	}
+	if !strings.Contains(out, `"Matched Mirror"`) || strings.Contains(out, "select_error") {
+		t.Fatalf("expected selector-matched candidate to win over faster selector-miss 200, got: %s", out)
+	}
+
+	// 2. Ordinary empty JSON array [] does NOT inject noisy "does not prove absence" global hint.
+	emptyOut, err := fetch.Execute(tools.WithTurnScope(t.Context()), map[string]any{
+		"url": srv.URL + "/empty-array",
+	})
+	if err != nil {
+		t.Fatalf("empty array fetch failed: %v", err)
+	}
+	if strings.Contains(emptyOut, "proof of absence") || strings.Contains(emptyOut, `"hint"`) {
+		t.Fatalf("ordinary empty JSON array should not include global absence hint: %s", emptyOut)
+	}
+	if !isGitHubReleasesAPI("https://api.github.com/repos/zhimoe/mote/releases") || isGitHubReleasesAPI("https://api.example.com/items") {
+		t.Fatal("unexpected isGitHubReleasesAPI classification")
+	}
+
+	// 3. Default allowPrivate=false blocks loopback/RFC1918/metadata SSRF on web_fetch.
+	strictReg := tools.NewRegistry()
+	Register(strictReg, config.WebToolsConfig{FetchEnabled: true, FetchTimeoutSec: 5}, false)
+	strictFetch, _ := strictReg.Get("web_fetch")
+	for _, blockedURL := range []string{
+		srv.URL + "/empty-array",
+		"http://localhost:8080/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/",
+	} {
+		if _, err := strictFetch.Execute(t.Context(), map[string]any{"url": blockedURL}); err == nil {
+			t.Fatalf("expected SSRF protection to block %q when allowPrivate=false", blockedURL)
+		}
+	}
+}

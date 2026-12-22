@@ -28,7 +28,10 @@ func (isolatedProvider) Stream(ctx context.Context, req llm.Request, _ func(llm.
 		}
 		return llm.Response{ToolCalls: calls}, nil
 	}
-	return llm.Response{ToolCalls: []protocol.ToolCall{{ID: "change", Name: "write_file", Arguments: map[string]any{"path": "example", "content": first}}}}, nil
+	return llm.Response{ToolCalls: []protocol.ToolCall{
+		{ID: "read", Name: "read_file", Arguments: map[string]any{"path": "example"}},
+		{ID: "change", Name: "write_file", Arguments: map[string]any{"path": "example", "content": first}},
+	}}, nil
 }
 func TestIsolatedAgentReview(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {

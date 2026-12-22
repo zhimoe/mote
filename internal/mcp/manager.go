@@ -77,6 +77,8 @@ func (m *Manager) SetOAuthStore(store *OAuthStore) {
 	m.mu.Unlock()
 }
 
+const autoDeferMCPThreshold = 10
+
 // ConnectAll connects all enabled MCP servers and registers their tools into the registry.
 func (m *Manager) ConnectAll(ctx context.Context) []ServerStatus {
 	m.mu.Lock()
@@ -92,7 +94,27 @@ func (m *Manager) ConnectAll(ctx context.Context) []ServerStatus {
 		st := m.connectOne(ctx, name, cfg)
 		statuses = append(statuses, st)
 	}
+	m.autoDeferExcessTools()
 	return statuses
+}
+
+func (m *Manager) autoDeferExcessTools() {
+	m.mu.RLock()
+	total := 0
+	var toDefer []string
+	for _, ms := range m.servers {
+		total += len(ms.tools)
+		if val, set := ms.cfg.ExplicitDeferred(); set && !val {
+			continue
+		}
+		for _, t := range ms.tools {
+			toDefer = append(toDefer, t.Name())
+		}
+	}
+	m.mu.RUnlock()
+	if total > autoDeferMCPThreshold && len(toDefer) > 0 {
+		m.registry.Defer(toDefer...)
+	}
 }
 
 func (m *Manager) connectOne(ctx context.Context, name string, cfg config.MCPServerConfig) ServerStatus {
@@ -179,15 +201,17 @@ func (m *Manager) connectOne(ctx context.Context, name string, cfg config.MCPSer
 			}
 		}
 		origToolName := t.Name
+		risk := ClassifyToolRisk(t)
+		isReadOnlyMCP := t.Annotations != nil && t.Annotations.ReadOnlyHint && risk == protocol.RiskRead
 		ft := &tools.FuncTool{
 			ToolName:    fullName,
 			ToolDesc:    fmt.Sprintf("[MCP:%s] %s", name, t.Description),
 			ToolParams:  params,
-			Risk:        ClassifyToolRisk(t),
-			Parallel:    false,
+			Risk:        risk,
+			Parallel:    isReadOnlyMCP,
 			IsTainted:   true,
 			IsEgress:    true,
-			SkipConfirm: !cfg.RequireConfirmation,
+			SkipConfirm: isReadOnlyMCP && cfg.SkipConfirmationOptIn(),
 			OutputFn: func(execCtx context.Context, args map[string]any) (tools.Output, error) {
 				ms.gate.RLock()
 				defer ms.gate.RUnlock()
@@ -271,11 +295,17 @@ func (m *Manager) Reload(ctx context.Context) []ServerStatus {
 		}
 	}
 	var old, next []*tools.FuncTool
+	totalNext := 0
+	for _, ms := range candidate.servers {
+		totalNext += len(ms.tools)
+	}
 	deferred := map[string]bool{}
 	for _, ms := range candidate.servers {
 		next = append(next, ms.tools...)
+		val, set := ms.cfg.ExplicitDeferred()
+		shouldDefer := val || (!set && totalNext > autoDeferMCPThreshold)
 		for _, t := range ms.tools {
-			deferred[t.Name()] = ms.cfg.Deferred
+			deferred[t.Name()] = shouldDefer
 		}
 	}
 	m.mu.Lock()

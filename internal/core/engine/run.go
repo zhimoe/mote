@@ -72,8 +72,9 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		prof.ReasoningEffort = config.ClampThinkingLevel(kind, choice.Model, choice.ThinkingLevel)
 	}
 	prov, provName, model := choice.Provider, choice.Name, choice.Model
-	sysPrompt := e.systemPrompt
+	stablePrompt := e.systemPrompt
 	sysDynamic := e.systemDynamic
+	logicalWS := e.logicalWorkspace
 	e.mu.RUnlock()
 
 	if in.ExpectedProvider != "" && provName != in.ExpectedProvider {
@@ -99,11 +100,18 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		ctx = context.WithValue(ctx, registryKey{}, in.Registry)
 	}
 	if in.ToolWorkspace != "" {
-		sysPrompt = strings.ReplaceAll(sysPrompt, e.cfg.Workspace, in.ToolWorkspace)
+		if logicalWS != "" && logicalWS != e.cfg.Workspace {
+			stablePrompt = strings.ReplaceAll(stablePrompt, logicalWS, in.ToolWorkspace)
+			sysDynamic = strings.ReplaceAll(sysDynamic, logicalWS, in.ToolWorkspace)
+		}
+		stablePrompt = strings.ReplaceAll(stablePrompt, e.cfg.Workspace, in.ToolWorkspace)
 		sysDynamic = strings.ReplaceAll(sysDynamic, e.cfg.Workspace, in.ToolWorkspace)
 	}
 	timeoutSec := cmp.Or(e.cfg.Agent.TurnTimeoutSec, 600)
-	turnCtx, cancel := context.WithTimeout(tools.WithScope(ctx, sessID, in.AllowedTools), time.Duration(timeoutSec)*time.Second)
+	scopedCtx := tools.WithScope(ctx, sessID, in.AllowedTools)
+	scopedCtx = tools.WithInteractiveAsk(scopedCtx, in.AskHook != nil)
+	scopedCtx = tools.WithFileStateCache(scopedCtx, e.FileState(sessID))
+	turnCtx, cancel := context.WithTimeout(scopedCtx, time.Duration(timeoutSec)*time.Second)
 
 	e.activeMu.Lock()
 	if _, busy := e.cancels[sessID]; busy {
@@ -203,7 +211,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		state.budget = newTurnBudget(e.cfg.Agent.MaxCostUSD, cmp.Or(e.cfg.Agent.MaxParallelAgents, 4))
 	}
 	turnCtx = context.WithValue(turnCtx, stateKey{}, state)
-	if state.Mode == "plan" || in.AskHook != nil {
+	if state.Mode == "plan" || in.AskHook != nil || (emit != nil && !in.NoBackground) {
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "update_plan")
 	}
 	if in.AskHook != nil {
@@ -244,29 +252,33 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	}
 	headID := userMsg.ID
 
-	var dynamicParts []string
-	if sysDynamic != "" {
-		dynamicParts = append(dynamicParts, sysDynamic)
-	}
-	if in.SystemExtra != "" {
-		dynamicParts = append(dynamicParts, in.SystemExtra)
-	}
-	if block := runtimePromptBlock(provName, model, state.Mode, e.cfg.Sandbox.Mode, in.ReadOnly); block != "" {
-		dynamicParts = append(dynamicParts, block)
-	}
-	if schema != nil {
-		dynamicParts = append(dynamicParts, "Return only valid JSON matching this schema in the final answer:\n"+in.OutputSchema)
-	}
-	if len(dynamicParts) > 0 {
-		if sysPrompt != "" {
-			sysPrompt += "\n\n"
+	buildSystemForStep := func() string {
+		var dynamicParts []string
+		if sysDynamic != "" {
+			dynamicParts = append(dynamicParts, sysDynamic)
 		}
-		sysPrompt += strings.Join(dynamicParts, "\n\n")
+		if deferredNames := e.turnRegistry(turnCtx).AvailableDeferredNames(turnCtx); len(deferredNames) > 0 {
+			dynamicParts = append(dynamicParts, "<available_deferred_tools>\n"+strings.Join(deferredNames, ", ")+"\n</available_deferred_tools>")
+		}
+		if in.SystemExtra != "" {
+			dynamicParts = append(dynamicParts, in.SystemExtra)
+		}
+		if block := runtimePromptBlock(provName, model, state.Mode, e.cfg.Sandbox.Mode, in.ReadOnly); block != "" {
+			dynamicParts = append(dynamicParts, block)
+		}
+		if schema != nil {
+			dynamicParts = append(dynamicParts, "Return only valid JSON matching this schema in the final answer:\n"+in.OutputSchema)
+		}
+		if len(dynamicParts) == 0 {
+			return stablePrompt
+		}
+		reminder := "<system-reminder>\n" + strings.Join(dynamicParts, "\n\n") + "\n</system-reminder>"
+		if stablePrompt == "" {
+			return reminder
+		}
+		return stablePrompt + "\n\n" + reminder
 	}
-	stablePrompt := e.systemPrompt
-	if in.ToolWorkspace != "" {
-		stablePrompt = strings.ReplaceAll(stablePrompt, e.cfg.Workspace, in.ToolWorkspace)
-	}
+	stableSpecs := e.turnRegistry(turnCtx).StableSpecsFor(turnCtx)
 	validOutput := schema == nil
 	var correction []protocol.Message
 	var toolCorrection []protocol.Message
@@ -295,7 +307,6 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	// Prefix digest covers the stable system prompt and stable tool schema
 	// prefix (without per-turn activated deferred tools).
 	{
-		stableSpecs := e.turnRegistry(turnCtx).StableSpecsFor(turnCtx)
 		h := sha256.New()
 		h.Write([]byte(stablePrompt))
 		h.Write([]byte{0})
@@ -348,6 +359,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		history = e.pruneToolResults(turnCtx, sess.ID, history)
 
 		// Auto-compaction if estimated tokens exceed threshold.
+		sysPrompt := buildSystemForStep()
 		specs := e.turnRegistry(turnCtx).SpecsFor(turnCtx)
 		estimate := estimateTokens(history) + estimateTextTokens(sysPrompt) + estimateTextTokens(protocol.MarshalJSONString(specs))
 		calibrated := int(float64(estimate) * tokenScale)
@@ -386,12 +398,13 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			msgs = append(msgs, continuation...)
 		}
 		req := llm.Request{
-			OutputSchema: in.OutputSchema,
-			Model:        model,
-			System:       sysPrompt,
-			SystemStable: stablePrompt,
-			Messages:     msgs,
-			Tools:        specs,
+			OutputSchema:    in.OutputSchema,
+			Model:           model,
+			System:          sysPrompt,
+			SystemStable:    stablePrompt,
+			StableToolCount: len(stableSpecs),
+			Messages:        msgs,
+			Tools:           specs,
 		}
 		if correction != nil {
 			req.Tools = nil
@@ -430,6 +443,9 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		})
 		trace.ModelRounds++
 		trace.ModelDurationMS += time.Since(requestStart).Milliseconds()
+		if err == nil {
+			e.touchSessionActivity(sess.ID)
+		}
 		if in.ObserveRequest != nil && !errors.Is(err, errCostLimit) {
 			in.ObserveRequest(provName, model, time.Since(requestStart), resp.Usage)
 		}

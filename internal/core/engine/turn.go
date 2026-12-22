@@ -189,6 +189,12 @@ func (e *Engine) ForgetSession(id string) {
 	e.mu.Lock()
 	delete(e.sessions, id)
 	e.mu.Unlock()
+	e.fileStatesMu.Lock()
+	delete(e.fileStates, id)
+	e.fileStatesMu.Unlock()
+	e.lastReqMu.Lock()
+	delete(e.lastReqAt, id)
+	e.lastReqMu.Unlock()
 	e.policy.ForgetSession(id)
 	e.drainSteer(id)
 }

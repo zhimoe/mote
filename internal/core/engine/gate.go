@@ -11,6 +11,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/tools"
@@ -58,7 +59,8 @@ func (e *Engine) ExecuteToolGate(
 		tTrace.DurationMS = time.Since(start).Milliseconds()
 		return protocol.ToolResult{ToolCallID: tc.ID, Name: tc.Name, Content: errMsg, IsError: true, DurationMS: tTrace.DurationMS}, tTrace
 	}
-	tTrace.RiskLevel = protocol.RiskLevel(tool.RiskLevel())
+	effectiveRisk := tools.EffectiveRisk(tool, tc.Arguments)
+	tTrace.RiskLevel = protocol.RiskLevel(effectiveRisk)
 
 	if e.plugins != nil {
 		if blocked, reason := e.plugins.RunHooks(ctx, "before_tool", map[string]any{
@@ -66,7 +68,7 @@ func (e *Engine) ExecuteToolGate(
 			"tool":       tc.Name,
 			"args":       tc.Arguments,
 		}); blocked {
-			e.recordAudit(ctx, sessionID, turnID, "plugin", tc.Name, "deny", tool.RiskLevel(), reason, tc.Arguments)
+			e.recordAudit(ctx, sessionID, turnID, "plugin", tc.Name, "deny", effectiveRisk, reason, tc.Arguments)
 			tTrace.Status = "denied"
 			tTrace.Error = reason
 			tTrace.DurationMS = time.Since(start).Milliseconds()
@@ -74,9 +76,9 @@ func (e *Engine) ExecuteToolGate(
 		}
 	}
 
-	if readOnly && !security.IsReadOnlyAllowed(tool.RiskLevel()) {
+	if readOnly && !security.IsReadOnlyAllowed(effectiveRisk) {
 		reason := "read-only subagent cannot invoke mutating/exec tool"
-		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "deny", tool.RiskLevel(), reason, tc.Arguments)
+		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "deny", effectiveRisk, reason, tc.Arguments)
 		tTrace.Status = "denied"
 		tTrace.Error = reason
 		tTrace.DurationMS = time.Since(start).Milliseconds()
@@ -90,16 +92,41 @@ func (e *Engine) ExecuteToolGate(
 	if state != nil {
 		mode = state.Mode
 	}
-	decision, reason, provenance := e.policy.EvaluateModeDetailed(mode, sessionID, tc.Name, tool.RiskLevel(), tc.Arguments, skipConfirm)
-	if decision == security.DecisionAllow && state.Tainted() && !skipConfirm && !e.policy.HasSessionGrant(sessionID, tc.Name, tc.Arguments) && !isReadOnlyBrowserAction(tc.Name, tc.Arguments) && !isApprovedReadOnlyWebFetchRetry(tc.Name, tc.Arguments, state) {
+	effectiveMode := mode
+	if effectiveMode == "" {
+		effectiveMode = e.policy.SessionMode(sessionID)
+	}
+	if parsedMode, err := config.ParsePermissionMode(effectiveMode); err == nil {
+		effectiveMode = parsedMode
+	} else {
+		effectiveMode = "auto"
+	}
+	decision, reason, provenance := e.policy.EvaluateModeDetailed(effectiveMode, sessionID, tc.Name, effectiveRisk, tc.Arguments, skipConfirm)
+	if decision == security.DecisionAllow && effectiveMode != "yolo" && state.Tainted() && !skipConfirm && !e.policy.HasSessionGrant(sessionID, tc.Name, tc.Arguments) && !isReadOnlyBrowserAction(tc.Name, tc.Arguments) && !isApprovedReadOnlyWebFetchRetry(tc.Name, tc.Arguments, state) {
 		egress := false
 		if et, ok := tool.(tools.EgressTool); ok {
 			egress = et.Egress()
 		}
-		if tool.RiskLevel() == protocol.RiskExec || egress {
+		needsReapproval := false
+		detail := "consumed untrusted content"
+		if egress {
+			needsReapproval = true
+		} else if effectiveRisk == protocol.RiskExec {
+			if tc.Name == "run_command" || tc.Name == "shell" || tc.Name == "bash" {
+				cmdStr, _ := tc.Arguments["command"].(string)
+				noNet := e.cfg.Sandbox.NoNetwork && e.cfg.Sandbox.Mode != "" && e.cfg.Sandbox.Mode != "off"
+				if why, risky := security.ClassifyShellTaintRisk(cmdStr, noNet); risky {
+					needsReapproval = true
+					detail = cmp.Or(why, detail)
+				}
+			} else {
+				needsReapproval = true
+			}
+		}
+		if needsReapproval {
 			decision = security.DecisionAsk
 			reason = "session consumed untrusted content; approval required for execution or external actions"
-			provenance = protocol.PermissionProvenance{Stage: "taint_reapproval", Detail: "consumed untrusted content"}
+			provenance = protocol.PermissionProvenance{Stage: "taint_reapproval", Detail: detail}
 		}
 	}
 	provDetails := map[string]any{"provenance_stage": provenance.Stage}
@@ -111,7 +138,7 @@ func (e *Engine) ExecuteToolGate(
 	}
 	switch decision {
 	case security.DecisionDeny:
-		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "deny", tool.RiskLevel(), reason, tc.Arguments, provDetails)
+		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "deny", effectiveRisk, reason, tc.Arguments, provDetails)
 		tTrace.Status = "denied"
 		tTrace.Error = reason
 		tTrace.DurationMS = time.Since(start).Milliseconds()
@@ -127,8 +154,8 @@ func (e *Engine) ExecuteToolGate(
 			SessionID:  sessionID,
 			TurnID:     turnID,
 			ToolName:   tc.Name,
-			RiskLevel:  tool.RiskLevel(),
-			Summary:    fmt.Sprintf("Allow %s (%s)?", tc.Name, tool.RiskLevel()),
+			RiskLevel:  effectiveRisk,
+			Summary:    fmt.Sprintf("Allow %s (%s)?", tc.Name, effectiveRisk),
 			Reason:     reason,
 			Provenance: provenance,
 			Diff:       diffStr,
@@ -155,7 +182,7 @@ func (e *Engine) ExecuteToolGate(
 			if reason != "" {
 				detail = fmt.Sprintf("approval required (%s) but no interactive approval handler is attached; run interactively, switch to auto/yolo, or configure a permission rule", reason)
 			}
-			e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "deny", tool.RiskLevel(), detail, tc.Arguments, provDetails)
+			e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "deny", effectiveRisk, detail, tc.Arguments, provDetails)
 			tTrace.Status = "denied"
 			tTrace.Error = detail
 			tTrace.DurationMS = time.Since(start).Milliseconds()
@@ -176,7 +203,7 @@ func (e *Engine) ExecuteToolGate(
 			if err != nil {
 				r = err.Error()
 			}
-			e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "prompt_deny", tool.RiskLevel(), r, tc.Arguments, provDetails)
+			e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "prompt_deny", effectiveRisk, r, tc.Arguments, provDetails)
 			tTrace.Status = "denied"
 			tTrace.Error = r
 			tTrace.DurationMS = time.Since(start).Milliseconds()
@@ -188,17 +215,22 @@ func (e *Engine) ExecuteToolGate(
 		if tc.Name == "web_fetch" {
 			state.RecordApprovedFetchURLs(extractFetchURLs(tc.Arguments))
 		}
-		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "prompt_allow", tool.RiskLevel(), cmp.Or(dec.Reason, "approved by user"), tc.Arguments, provDetails)
+		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "prompt_allow", effectiveRisk, cmp.Or(dec.Reason, "approved by user"), tc.Arguments, provDetails)
 
 	case security.DecisionAllow:
 		if tc.Name == "web_fetch" {
 			state.RecordApprovedFetchURLs(extractFetchURLs(tc.Arguments))
 		}
-		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "allow", tool.RiskLevel(), reason, tc.Arguments, provDetails)
+		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "allow", effectiveRisk, reason, tc.Arguments, provDetails)
 	}
 
 	if send != nil {
-		send(protocol.EventToolCallStart, protocol.CallPayload(tc, tool.RiskLevel()))
+		send(protocol.EventToolCallStart, protocol.CallPayload(tc, effectiveRisk))
+	}
+
+	ctx = tools.WithReadOnly(ctx, readOnly || config.IsReadOnlyMode(effectiveMode))
+	if tools.FileStateCacheFrom(ctx) == nil && sessionID != "" {
+		ctx = tools.WithFileStateCache(ctx, e.FileState(sessionID))
 	}
 
 	if tc.Name == "run_command" && send != nil {
@@ -271,7 +303,7 @@ func (e *Engine) ExecuteToolGate(
 		var changed bool
 		res.Content, changed = e.redactor.RedactString(res.Content)
 		if changed {
-			e.recordAudit(ctx, sessionID, turnID, "redaction", tc.Name, "redacted", tool.RiskLevel(), "scrubbed secret from tool output", nil)
+			e.recordAudit(ctx, sessionID, turnID, "redaction", tc.Name, "redacted", effectiveRisk, "scrubbed secret from tool output", nil)
 		}
 	}
 	res.Content, res.SpillPath = tools.SpillOutputLimit(e.cfg.DataDir, sessionID, res.Content, cmp.Or(e.cfg.Agent.MaxToolOutputBytes, 30720))
@@ -379,10 +411,10 @@ func (e *Engine) executeToolBatch(
 			continue
 		}
 		// Group consecutive parallel-safe read-only tools.
-		if t, ok := e.turnRegistry(ctx).Get(calls[i].Name); ok && t.ParallelSafe() && t.RiskLevel() == protocol.RiskRead {
+		if t, ok := e.turnRegistry(ctx).Get(calls[i].Name); ok && t.ParallelSafe() && tools.EffectiveRisk(t, calls[i].Arguments) == protocol.RiskRead {
 			j := i
 			for j < len(calls) {
-				if tj, ok := e.turnRegistry(ctx).Get(calls[j].Name); ok && tj.ParallelSafe() && tj.RiskLevel() == protocol.RiskRead {
+				if tj, ok := e.turnRegistry(ctx).Get(calls[j].Name); ok && tj.ParallelSafe() && tools.EffectiveRisk(tj, calls[j].Arguments) == protocol.RiskRead {
 					j++
 				} else {
 					break

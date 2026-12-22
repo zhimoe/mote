@@ -8,7 +8,9 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/zhimoe/mote/internal/protocol"
@@ -25,15 +27,14 @@ type AnthropicProvider struct {
 func (p *AnthropicProvider) Name() string { return "anthropic" }
 
 type antRequest struct {
-	CacheControl map[string]string `json:"cache_control,omitempty"`
-	Thinking     map[string]any    `json:"thinking,omitempty"`
-	Model        string            `json:"model"`
-	System       any               `json:"system,omitempty"`
-	Messages     []antMessage      `json:"messages"`
-	Tools        []antTool         `json:"tools,omitempty"`
-	MaxTokens    int               `json:"max_tokens"`
-	Temperature  *float64          `json:"temperature,omitempty"`
-	Stream       bool              `json:"stream"`
+	Thinking    map[string]any `json:"thinking,omitempty"`
+	Model       string         `json:"model"`
+	System      any            `json:"system,omitempty"`
+	Messages    []antMessage   `json:"messages"`
+	Tools       []antTool      `json:"tools,omitempty"`
+	MaxTokens   int            `json:"max_tokens"`
+	Temperature *float64       `json:"temperature,omitempty"`
+	Stream      bool           `json:"stream"`
 }
 
 type antMessage struct {
@@ -42,9 +43,10 @@ type antMessage struct {
 }
 
 type antTool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	InputSchema map[string]any `json:"input_schema"`
+	Name         string            `json:"name"`
+	Description  string            `json:"description,omitempty"`
+	InputSchema  map[string]any    `json:"input_schema"`
+	CacheControl map[string]string `json:"cache_control,omitempty"`
 }
 
 type antSSEEvent struct {
@@ -173,31 +175,45 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 		})
 	}
 
+	ephemeralCache := func() map[string]string { return map[string]string{"type": "ephemeral"} }
+	if len(tools) > 0 {
+		toolCacheIdx := len(tools) - 1
+		if req.StableToolCount > 0 && req.StableToolCount <= len(tools) {
+			toolCacheIdx = req.StableToolCount - 1
+		}
+		tools[toolCacheIdx].CacheControl = ephemeralCache()
+	}
+	applyAnthropicMessageCacheBreakpoint(msgs)
+
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = 8192
 	}
 	payload := antRequest{
 		Model:       req.Model,
-		System:      req.System,
 		Messages:    msgs,
 		Tools:       tools,
 		MaxTokens:   maxTokens,
 		Temperature: req.Temperature,
 		Stream:      true,
 	}
-	if stable := req.SystemStable; stable != "" && stable != req.System && strings.HasPrefix(req.System, stable) {
+	if stable := req.SystemStable; stable != "" && strings.HasPrefix(req.System, stable) {
 		blocks := []map[string]any{{
 			"type":          "text",
 			"text":          stable,
-			"cache_control": map[string]string{"type": "ephemeral"},
+			"cache_control": ephemeralCache(),
 		}}
-		if dynamic := strings.TrimPrefix(req.System, stable); strings.TrimSpace(dynamic) != "" {
+		if dynamic := strings.TrimSpace(strings.TrimPrefix(req.System, stable)); dynamic != "" {
 			blocks = append(blocks, map[string]any{"type": "text", "text": dynamic})
 		}
 		payload.System = blocks
+	} else if strings.TrimSpace(req.System) != "" {
+		payload.System = []map[string]any{{
+			"type":          "text",
+			"text":          req.System,
+			"cache_control": ephemeralCache(),
+		}}
 	}
-	payload.CacheControl = map[string]string{"type": "ephemeral"}
 	if req.ThinkingBudget > 0 {
 		if req.ThinkingBudget < 1024 || req.ThinkingBudget >= maxTokens {
 			return Response{}, fmt.Errorf("thinking budget must be >=1024 and below max_tokens")
@@ -393,4 +409,37 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 		Usage:      usage,
 		StopReason: cmp.Or(stopReason, "end_turn"),
 	}, nil
+}
+
+// applyAnthropicMessageCacheBreakpoint places a single ephemeral cache_control
+// breakpoint on the final cacheable content block of the conversation tail,
+// cloning stored block maps so message history metadata is never mutated in place.
+func applyAnthropicMessageCacheBreakpoint(msgs []antMessage) {
+	if len(msgs) == 0 {
+		return
+	}
+	last := &msgs[len(msgs)-1]
+	switch c := last.Content.(type) {
+	case string:
+		if c != "" {
+			last.Content = []map[string]any{{
+				"type":          "text",
+				"text":          c,
+				"cache_control": map[string]string{"type": "ephemeral"},
+			}}
+		}
+	case []map[string]any:
+		cloned := slices.Clone(c)
+		for i := len(cloned) - 1; i >= 0; i-- {
+			kind, _ := cloned[i]["type"].(string)
+			if kind == "thinking" || kind == "redacted_thinking" {
+				continue
+			}
+			blk := maps.Clone(cloned[i])
+			blk["cache_control"] = map[string]string{"type": "ephemeral"}
+			cloned[i] = blk
+			last.Content = cloned
+			return
+		}
+	}
 }

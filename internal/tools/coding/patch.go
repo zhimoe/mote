@@ -178,6 +178,16 @@ func registerPatch(reg *tools.Registry, opts Options, mu *sync.Mutex) {
 			if err != nil {
 				return "", err
 			}
+			cache := tools.FileStateCacheFrom(ctx)
+			for _, c := range batch {
+				if c.Before.Exists {
+					if rel, relErr := workspace.Relative(opts.Workspace, c.Path); relErr == nil {
+						if err := cache.CheckIfTracked(rel, c.Before.Data); err != nil {
+							return "", err
+						}
+					}
+				}
+			}
 			commit := func() error { return workspace.ApplyBatch(ctx, root, batch, nil) }
 			if opts.Journal != nil {
 				err = opts.Journal(ctx, batch, commit)
@@ -186,6 +196,15 @@ func registerPatch(reg *tools.Registry, opts Options, mu *sync.Mutex) {
 			}
 			if err != nil {
 				return "", err
+			}
+			for _, c := range batch {
+				if rel, relErr := workspace.Relative(opts.Workspace, c.Path); relErr == nil {
+					if c.After.Exists {
+						cache.RecordWrite(rel, c.After.Data, fileModTime(root, rel))
+					} else {
+						cache.RecordDelete(rel)
+					}
+				}
 			}
 			return fmt.Sprintf("Applied patch to %d files", len(batch)), nil
 		}})

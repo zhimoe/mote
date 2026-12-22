@@ -28,11 +28,14 @@ type Request struct {
 	// SystemStable is the byte-stable prefix of System (when non-empty). Providers
 	// may place a cache breakpoint at its end; it must be a prefix of System.
 	SystemStable string
-	Messages     []protocol.Message
-	Tools        []protocol.ToolSpec
-	MaxTokens    int
-	Temperature  *float64
-	ExtraHeaders map[string]string
+	// StableToolCount is the number of leading static base tools in Tools before
+	// any per-turn/session activated deferred tools.
+	StableToolCount int
+	Messages        []protocol.Message
+	Tools           []protocol.ToolSpec
+	MaxTokens       int
+	Temperature     *float64
+	ExtraHeaders    map[string]string
 }
 
 // Response is the final assembled response from a streaming LLM call.

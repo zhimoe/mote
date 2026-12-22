@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -13,8 +16,10 @@ import (
 
 	"github.com/zhimoe/mote/internal/llm"
 	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/store"
 	"github.com/zhimoe/mote/internal/tools"
+	"github.com/zhimoe/mote/internal/workspace"
 )
 
 func (e *Engine) buildContextMessages(ctx context.Context, sessionID, headID string) ([]protocol.Message, error) {
@@ -53,9 +58,11 @@ func (e *Engine) buildContextMessages(ctx context.Context, sessionID, headID str
 	return paired(branch), nil
 }
 
-// pruneToolResults enforces an aggregate tool-result token budget by replacing
-// the oldest eligible tool results with persisted compact placeholders. Recent
-// complete exchanges, errors, tasks and steers are preserved.
+// pruneToolResults enforces an aggregate tool-result token budget in a KV-cache-friendly
+// manner: during warm intra-turn/session steps it avoids mutating historical messages
+// unless total tool-result tokens breach ToolResultBudgetTokens (or when the prompt
+// cache is already cold after >5 minutes idle), and prunes in a single batch down to
+// 70% of the budget so subsequent steps keep a byte-stable message prefix.
 func (e *Engine) pruneToolResults(ctx context.Context, sessionID string, history []protocol.Message) []protocol.Message {
 	budget := e.cfg.Agent.ToolResultBudgetTokens
 	if budget == 0 && e.cfg.Agent.CompactThreshold > 0 {
@@ -70,7 +77,9 @@ func (e *Engine) pruneToolResults(ctx context.Context, sessionID string, history
 			total += estimateTextTokens(history[i].ToolRes.Content) + len(history[i].ToolRes.Images)*imageTokenBudget
 		}
 	}
-	if total <= budget {
+	target := max((budget*7)/10, 0)
+	cacheCold := e.isSessionCacheCold(sessionID)
+	if total <= budget && !(cacheCold && total > target) {
 		return history
 	}
 	protectFrom := len(history)
@@ -81,7 +90,7 @@ func (e *Engine) pruneToolResults(ctx context.Context, sessionID string, history
 		}
 	}
 	rs, _ := e.store.(store.ContextReplacementStore)
-	for i := 0; i < protectFrom && total > budget; i++ {
+	for i := 0; i < protectFrom && total > target; i++ {
 		m := &history[i]
 		if m.Role != protocol.RoleTool || m.ToolRes == nil || m.ToolRes.IsError {
 			continue
@@ -283,6 +292,9 @@ func (e *Engine) compact(ctx context.Context, sessionID string, send func(protoc
 	if len(runtimeNotes) > 0 {
 		summary += "\n\n[Runtime Checkpoint]\n- " + strings.Join(runtimeNotes, "\n- ")
 	}
+	if hotFiles := e.restoreRecentActiveFiles(sessionID, msgs); hotFiles != "" {
+		summary += "\n\n[Recent Active Files]\n" + hotFiles
+	}
 
 	compMsg := protocol.Message{
 		ID:        uuid.New().String(),
@@ -308,6 +320,113 @@ func (e *Engine) compact(ctx context.Context, sessionID string, send func(protoc
 		})
 	}
 	return compMsg.ID, nil
+}
+
+const (
+	maxRestoredActiveFiles = 4
+	maxRestoredFileBytes   = 4000
+)
+
+// restoreRecentActiveFiles re-hydrates bounded excerpts (up to 4 files x 4,000 bytes)
+// of the most recently read or modified workspace files into the compaction checkpoint
+// so long coding tasks do not waste turns re-reading active files after compaction.
+func (e *Engine) restoreRecentActiveFiles(sessionID string, msgs []protocol.Message) string {
+	ws := strings.TrimSpace(e.cfg.Workspace)
+	if ws == "" {
+		return ""
+	}
+	cache := e.FileState(sessionID)
+	seen := make(map[string]bool)
+	var candidates []string
+	addCandidate := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		rel, err := workspace.Relative(ws, raw)
+		if err != nil || rel == "." {
+			return
+		}
+		slash := filepath.ToSlash(rel)
+		if seen[slash] || security.IsSensitiveWorkspacePath(ws, rel) {
+			return
+		}
+		seen[slash] = true
+		candidates = append(candidates, rel)
+	}
+	if cache != nil {
+		for _, entry := range cache.RecentFiles(maxRestoredActiveFiles * 2) {
+			addCandidate(entry.RelPath)
+		}
+	}
+	for i := len(msgs) - 1; i >= 0 && len(candidates) < maxRestoredActiveFiles*2; i-- {
+		for j := len(msgs[i].ToolCalls) - 1; j >= 0; j-- {
+			call := msgs[i].ToolCalls[j]
+			switch call.Name {
+			case "read_file", "write_file", "edit_file":
+				if p, ok := call.Arguments["path"].(string); ok {
+					addCandidate(p)
+				}
+			case "move_file":
+				if p, ok := call.Arguments["destination"].(string); ok {
+					addCandidate(p)
+				}
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+
+	root, err := os.OpenRoot(ws)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+
+	var sections []string
+	for _, rel := range candidates {
+		if len(sections) >= maxRestoredActiveFiles {
+			break
+		}
+		img, err := workspace.Read(root, rel)
+		if err != nil || !img.Exists || len(img.Data) == 0 {
+			continue
+		}
+		if bytes.IndexByte(img.Data, 0) >= 0 || !utf8.Valid(img.Data) {
+			continue
+		}
+		modTime := time.Now().UTC()
+		if info, statErr := root.Lstat(rel); statErr == nil {
+			modTime = info.ModTime()
+		}
+		isPartial := len(img.Data) > maxRestoredFileBytes
+		excerptBytes := img.Data
+		if isPartial {
+			cut := maxRestoredFileBytes
+			for cut > 0 && cut < len(excerptBytes) && !utf8.RuneStart(excerptBytes[cut]) {
+				cut--
+			}
+			excerptBytes = excerptBytes[:cut]
+		}
+		excerpt := string(excerptBytes)
+		if e.redactor != nil {
+			excerpt, _ = e.redactor.RedactString(excerpt)
+		}
+		if cache != nil {
+			cache.RecordRead(rel, img.Data, modTime, isPartial)
+		}
+		slash := filepath.ToSlash(rel)
+		var sec strings.Builder
+		if isPartial {
+			fmt.Fprintf(&sec, "### %s (first %d of %d bytes; call read_file for remaining lines)\n", slash, len(excerptBytes), len(img.Data))
+		} else {
+			fmt.Fprintf(&sec, "### %s (%d bytes, full file)\n", slash, len(img.Data))
+		}
+		sec.WriteString(strings.TrimRight(excerpt, "\n"))
+		sections = append(sections, sec.String())
+	}
+	return strings.Join(sections, "\n\n")
 }
 
 func (e *Engine) recordCompactFailure(sessionID string) {

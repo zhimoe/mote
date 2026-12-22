@@ -52,11 +52,22 @@ func Register(reg *tools.Registry) {
 			},
 			"required": []string{"action"},
 		},
-		Risk:     protocol.RiskRead,
-		Parallel: false,
-		ExecuteFn: func(_ context.Context, args map[string]any) (string, error) {
+		Risk: protocol.RiskWrite,
+		RiskFn: func(args map[string]any) string {
 			action, _ := args["action"].(string)
-			switch strings.ToLower(strings.TrimSpace(action)) {
+			if strings.EqualFold(strings.TrimSpace(action), "list") {
+				return protocol.RiskRead
+			}
+			return protocol.RiskWrite
+		},
+		Parallel: false,
+		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
+			action, _ := args["action"].(string)
+			normAction := strings.ToLower(strings.TrimSpace(action))
+			if tools.IsReadOnly(ctx) && normAction != "list" {
+				return "", fmt.Errorf("memory action %q is not allowed in read-only or plan mode", action)
+			}
+			switch normAction {
 			case "save":
 				text, _ := args["text"].(string)
 				category, _ := args["category"].(string)

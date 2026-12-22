@@ -100,9 +100,16 @@ func (r *Redactor) redactValue(v any) any {
 	}
 }
 
+var untrustedCloseTagRe = regexp.MustCompile(`(?i)</(\s*untrusted-data)`)
+
+var untrustedSourceReplacer = strings.NewReplacer(`"`, "", "<", "", ">", "", "\r", "", "\n", "")
+
 // FrameUntrusted wraps external tool/web/MCP/plugin outputs to mitigate indirect prompt injection.
+// Any closing </untrusted-data sequence inside content is case-insensitively escaped so external
+// payloads cannot break out of taint framing.
 func FrameUntrusted(source, content string) string {
-	return "<untrusted-data source=\"" + strings.ReplaceAll(source, `"`, "") + "\">\n" + content + "\n</untrusted-data>"
+	escaped := untrustedCloseTagRe.ReplaceAllString(content, "&lt;/$1")
+	return `<untrusted-data source="` + untrustedSourceReplacer.Replace(source) + "\">\n" + escaped + "\n</untrusted-data>"
 }
 
 // StripUntrustedFrame removes an outer <untrusted-data> wrapper when an already-tainted
