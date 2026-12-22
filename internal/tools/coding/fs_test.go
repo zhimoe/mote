@@ -231,3 +231,21 @@ func TestGlobBackslashPattern(t *testing.T) {
 		t.Fatalf("glob backslash pattern failed: out=%q err=%v", out, err)
 	}
 }
+
+func TestReadJSONSelection(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "rows.json"), []byte(`[{"title":"a","id":9007199254740993},{"title":"海风"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reg := tools.NewRegistry()
+	RegisterFilesystem(reg, Options{Workspace: ws})
+	rf, _ := reg.Get("read_file")
+	out, err := rf.Execute(t.Context(), map[string]any{"path": "rows.json", "select": "[1].title"})
+	id, e := rf.Execute(t.Context(), map[string]any{"path": "rows.json", "select": "[0].id"})
+	if e != nil || id != "9007199254740993" {
+		t.Fatal(id, e)
+	}
+	if err != nil || out != `"海风"` {
+		t.Fatal(out, err)
+	}
+}

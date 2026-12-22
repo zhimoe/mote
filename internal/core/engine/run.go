@@ -121,6 +121,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	}()
 
 	title := deriveSessionTitle(in.Prompt)
+	turnCtx = tools.WithTurnScope(turnCtx)
 	turnID := in.TurnID
 	if turnID == "" {
 		turnID = uuid.New().String()

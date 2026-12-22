@@ -346,7 +346,7 @@ func (r *Runtime) registerBuiltinTools() {
 	r.Registry.Defer(
 		"apply_patch", "read_image", "bash_output", "kill_shell", "write_stdin",
 		"git_log", "git_commit", "update_plan",
-		"web_fetch", "web_search", "browser", "codemode",
+		"browser", "codemode",
 		"ask_question", "memory", "search_sessions", "spawn_agent",
 		"agent_changes", "merge_agent", "list_agents", "wait_agent", "ask_parent", "answer_agent", "send_agent", "cancel_agent",
 	)

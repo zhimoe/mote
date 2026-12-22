@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -142,12 +143,13 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "read_file",
-		PromptSnippet: "Read a file with line numbers and optional line range", PromptGuidelines: []string{"Use read_file instead of cat/head/sed; for large files continue with start_line/end_line.", "Batch independent read_file calls with glob/grep in parallel."},
-		ToolDesc: "Read a file with line numbers. Supports optional start_line and end_line (1-based).",
+		PromptSnippet: "Read a file with line numbers or extract JSON via select", PromptGuidelines: []string{"Use read_file instead of cat/head/sed; for large files continue with start_line/end_line.", "For JSON fields pass select immediately. Only batch required independent reads."},
+		ToolDesc: "Read JSON fields with select, or text lines with optional start_line and end_line (1-based).",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"path":       map[string]any{"type": "string", "description": "File path (relative to workspace or absolute)"},
+				"select":     map[string]any{"type": "string", "description": "Extract a JSON field, index or slice, e.g. [4].title or data[0:5].title. Use instead of line ranges."},
 				"start_line": map[string]any{"type": "integer", "description": "1-based start line"},
 				"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line"},
 			},
@@ -174,10 +176,36 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 				return "", fmt.Errorf("%s: %w", p, os.ErrNotExist)
 			}
 			data := img.Data
+			if sel, _ := args["select"].(string); strings.TrimSpace(sel) != "" {
+				if args["start_line"] != nil || args["end_line"] != nil {
+					return "", fmt.Errorf("use select without line ranges")
+				}
+				var rootValue any
+				decoder := json.NewDecoder(bytes.NewReader(data))
+				decoder.UseNumber()
+				if !json.Valid(data) || !utf8.Valid(data) {
+					return "", fmt.Errorf("invalid JSON in %s", p)
+				}
+				if err := decoder.Decode(&rootValue); err != nil {
+					return "", fmt.Errorf("invalid JSON: %w", err)
+				}
+				value, ok := tools.SelectJSONPath(rootValue, sel)
+				if !ok {
+					return "", fmt.Errorf("JSON selector %q did not match; use [4].title or data[0:5]", sel)
+				}
+				out, err := json.Marshal(value)
+				if len(out) > 20000 {
+					return "", fmt.Errorf("JSON result too large. Select a narrower field or slice")
+				}
+				return string(out), err
+			}
 			validUTF8 := utf8.Valid(data)
 			text := string(data)
 			if !validUTF8 {
 				text = strings.ToValidUTF8(text, "\uFFFD")
+			}
+			if len(text) > 8192 && strings.EqualFold(filepath.Ext(p), ".json") && args["start_line"] == nil && args["end_line"] == nil {
+				return strings.ToValidUTF8(text[:8192], "") + "\n[JSON preview truncated. Use select for a field or slice, or explicit line ranges for text.]", nil
 			}
 			lines := strings.Split(text, "\n")
 			start := max(1, intArg(args, "start_line", 1))

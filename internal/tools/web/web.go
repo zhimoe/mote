@@ -12,7 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"strconv"
+
 	"strings"
 	"sync"
 	"time"
@@ -113,7 +113,7 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 			PromptGuidelines: []string{
 				"Use web_fetch to read known URLs; pass urls (array) to race multiple candidate endpoints and return the first valid response, and use select (e.g. data[0:5]) to extract JSON fields without re-fetching.",
 			},
-			ToolDesc: "Fetch an HTTP/HTTPS URL (or race multiple candidate URLs concurrently, returning the first valid 2xx response and cancelling the rest). Supports structured JSON extraction via response_type and select (e.g. 'data[0:5]' or 'data[0:5].title'), short-lived response caching for follow-up extraction, and SSRF protection.",
+			ToolDesc: "Fetch an HTTP/HTTPS URL (or race multiple candidate URLs concurrently, returning the first valid 2xx response and cancelling the rest). Supports structured JSON extraction via response_type and select (e.g. 'data[0:5]' or 'data[0:5].title'), same-turn response caching for follow-up extraction, and SSRF protection.",
 			ToolParams: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -149,7 +149,7 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 					reqCtx, cancel = context.WithTimeout(ctx, d)
 					defer cancel()
 				}
-				res, err := fetchFirstValid(reqCtx, client, cache, candidates, maxBytes, allowPrivate, policy, responseType == "json" || selectExpr != "")
+				res, err := fetchFirstValid(reqCtx, client, cache, candidates, maxBytes, allowPrivate, policy, responseType == "json" || selectExpr != "", selectExpr)
 				if err != nil {
 					return "", err
 				}
@@ -404,6 +404,7 @@ type fetchedResource struct {
 	ContentType string
 	Body        []byte
 	FetchedAt   time.Time
+	CacheHit    bool
 }
 
 type fetchCache struct {
@@ -490,7 +491,10 @@ func fetchSingle(ctx context.Context, client *http.Client, cache *fetchCache, ra
 	if _, err := ValidateURLWithPolicy(rawURL, allowPrivate, policy); err != nil {
 		return fetchedResource{}, err
 	}
-	if cached, ok := cache.get(rawURL); ok {
+	scope := tools.TurnScope(ctx)
+	key := fmt.Sprintf("%s:%t:%s", scope, preferJSON, rawURL)
+	if cached, ok := cache.get(key); scope != "" && ok {
+		cached.CacheHit = true
 		return cached, nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -516,14 +520,16 @@ func fetchSingle(ctx context.Context, client *http.Client, cache *fetchCache, ra
 		Body:        body,
 		FetchedAt:   time.Now().UTC(),
 	}
-	cache.put(rawURL, res)
-	if res.URL != rawURL {
-		cache.put(res.URL, res)
+	if scope != "" {
+		cache.put(key, res)
 	}
 	return res, nil
 }
 
-func fetchFirstValid(ctx context.Context, client *http.Client, cache *fetchCache, candidates []string, maxBytes int64, allowPrivate bool, policy *security.EgressPolicy, preferJSON bool) (fetchedResource, error) {
+func fetchFirstValid(ctx context.Context, client *http.Client, cache *fetchCache, candidates []string, maxBytes int64, allowPrivate bool, policy *security.EgressPolicy, preferJSON bool, selector string) (fetchedResource, error) {
+	if strings.ContainsAny(selector, "{}") {
+		return fetchedResource{}, fmt.Errorf("unsupported selector: use data[0:5].title or data[0:5]")
+	}
 	if len(candidates) == 1 {
 		return fetchSingle(ctx, client, cache, candidates[0], maxBytes, allowPrivate, policy, preferJSON)
 	}
@@ -550,6 +556,14 @@ func fetchFirstValid(ctx context.Context, client *http.Client, cache *fetchCache
 
 	var errs []string
 	for out := range ch {
+		if out.err == nil && preferJSON {
+			var parsed any
+			if err := json.Unmarshal(out.res.Body, &parsed); err != nil {
+				out.err = err
+			} else if _, ok := tools.SelectJSONPath(parsed, selector); !ok {
+				out.err = fmt.Errorf("selector %q did not match", selector)
+			}
+		}
 		if out.err == nil {
 			cancel()
 			return out.res, nil
@@ -567,7 +581,7 @@ func formatFetchResult(res fetchedResource, responseType, selectExpr string, max
 			selected := parsed
 			if selectExpr != "" {
 				var ok bool
-				selected, ok = selectJSONPath(parsed, selectExpr)
+				selected, ok = tools.SelectJSONPath(parsed, selectExpr)
 				if !ok {
 					return "", fmt.Errorf("JSON selector %q did not match response from %s (HTTP %d)", selectExpr, res.URL, res.Status)
 				}
@@ -581,7 +595,7 @@ func formatFetchResult(res fetchedResource, responseType, selectExpr string, max
 						"truncated":  false,
 						"source":     res.URL,
 						"fetched_at": res.FetchedAt.Format(time.RFC3339),
-						"data":       selected,
+						"data":       selected, "cache_hit": res.CacheHit,
 					}
 					if full, mErr := json.Marshal(envelope); mErr == nil {
 						return string(full), nil
@@ -605,94 +619,4 @@ func formatFetchResult(res fetchedResource, responseType, selectExpr string, max
 		text = strings.ToValidUTF8(text[:maxChars], "\uFFFD") + "\n[truncated; increase max_chars if more content is needed]"
 	}
 	return fmt.Sprintf("URL: %s (HTTP %d)\nFetched-At: %s\nTruncated: %t\n\n%s", res.URL, res.Status, res.FetchedAt.Format(time.RFC3339), truncated, text), nil
-}
-
-// selectJSONPath evaluates dot paths, numeric indices, and slices such as
-// `data[0:5]` or `data.items[0:5].title`.
-func selectJSONPath(root any, expr string) (any, bool) {
-	expr = strings.TrimSpace(expr)
-	if expr == "" {
-		return root, true
-	}
-	cur := root
-	for i := 0; i < len(expr); {
-		if expr[i] == '.' {
-			i++
-			continue
-		}
-		if expr[i] == '[' {
-			closeIdx := strings.IndexByte(expr[i+1:], ']')
-			if closeIdx < 0 {
-				return nil, false
-			}
-			inner := strings.TrimSpace(expr[i+1 : i+1+closeIdx])
-			arr, ok := cur.([]any)
-			if !ok {
-				return nil, false
-			}
-			if left, right, hasColon := strings.Cut(inner, ":"); hasColon {
-				startIdx := 0
-				if s := strings.TrimSpace(left); s != "" {
-					n, err := strconv.Atoi(s)
-					if err != nil || n < 0 {
-						return nil, false
-					}
-					startIdx = n
-				}
-				endIdx := len(arr)
-				if s := strings.TrimSpace(right); s != "" {
-					n, err := strconv.Atoi(s)
-					if err != nil || n < 0 {
-						return nil, false
-					}
-					endIdx = n
-				}
-				lo := min(startIdx, len(arr))
-				hi := min(endIdx, len(arr))
-				if lo >= hi {
-					cur = []any{}
-				} else {
-					cur = arr[lo:hi]
-				}
-			} else {
-				idx, err := strconv.Atoi(inner)
-				if err != nil || idx < 0 || idx >= len(arr) {
-					return nil, false
-				}
-				cur = arr[idx]
-			}
-			i += closeIdx + 2
-			continue
-		}
-		end := i
-		for end < len(expr) && expr[end] != '.' && expr[end] != '[' {
-			end++
-		}
-		key := expr[i:end]
-		if key == "" {
-			return nil, false
-		}
-		switch typed := cur.(type) {
-		case map[string]any:
-			val, exists := typed[key]
-			if !exists {
-				return nil, false
-			}
-			cur = val
-		case []any:
-			projected := make([]any, 0, len(typed))
-			for _, elem := range typed {
-				if obj, ok := elem.(map[string]any); ok {
-					if val, exists := obj[key]; exists {
-						projected = append(projected, val)
-					}
-				}
-			}
-			cur = projected
-		default:
-			return nil, false
-		}
-		i = end
-	}
-	return cur, true
 }

@@ -44,8 +44,9 @@ func TestWebFetchSelectCacheRaceAnd403Hint(t *testing.T) {
 	}
 
 	// 1. Race slow + fast + 403 -> returns fast 200 promptly and selects data[0:2].title
+	ctx := tools.WithTurnScope(t.Context())
 	start := time.Now()
-	out, err := fetch.Execute(t.Context(), map[string]any{
+	out, err := fetch.Execute(ctx, map[string]any{
 		"urls":          []any{srv.URL + "/slow", srv.URL + "/denied", srv.URL + "/hot"},
 		"response_type": "json",
 		"select":        "data[0:2].title",
@@ -71,7 +72,7 @@ func TestWebFetchSelectCacheRaceAnd403Hint(t *testing.T) {
 	}
 
 	// 2. Second extraction on the same URL hits cache without another HTTP request
-	out2, err := fetch.Execute(t.Context(), map[string]any{
+	out2, err := fetch.Execute(ctx, map[string]any{
 		"url":    srv.URL + "/hot",
 		"select": "data[0:2].heat",
 	})
@@ -85,6 +86,13 @@ func TestWebFetchSelectCacheRaceAnd403Hint(t *testing.T) {
 		t.Fatalf("expected 1 HTTP hit (cached second call), got %d", got)
 	}
 
+	if !strings.Contains(out2, `"cache_hit":true`) {
+		t.Fatal(out2)
+	}
+	_, err = fetch.Execute(tools.WithTurnScope(t.Context()), map[string]any{"url": srv.URL + "/hot", "select": "data[0:2].heat"})
+	if err != nil || fastHits.Load() != 2 {
+		t.Fatalf("next turn must refetch: %v, hits %d", err, fastHits.Load())
+	}
 	// 3. HTTP 403 returns actionable hint
 	_, err = fetch.Execute(t.Context(), map[string]any{"url": srv.URL + "/denied"})
 	if err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "[hint:") {

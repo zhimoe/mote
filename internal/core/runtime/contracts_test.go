@@ -146,8 +146,8 @@ func TestDefaultDeferredToolsAndActivation(t *testing.T) {
 	defer rt.Close()
 
 	active, deferred := rt.Registry.ListNames()
-	if len(active) > 14 {
-		t.Fatalf("expected lean default active tool set (<=14), got %d: %v", len(active), active)
+	if len(active) > 16 {
+		t.Fatalf("expected lean default active tool set (<=16), got %d: %v", len(active), active)
 	}
 	if len(deferred) == 0 {
 		t.Fatalf("expected low-frequency tools to be deferred by default")
@@ -166,7 +166,12 @@ func TestDefaultDeferredToolsAndActivation(t *testing.T) {
 		return false
 	}
 	autoSpecs := provider.requests[len(provider.requests)-1].Tools
-	for _, hidden := range []string{"browser", "codemode", "web_search", "bash_output", "ask_question", "update_plan"} {
+	for _, name := range []string{"web_fetch", "web_search"} {
+		if !hasTool(autoSpecs, name) {
+			t.Errorf("missing core tool %s", name)
+		}
+	}
+	for _, hidden := range []string{"browser", "codemode", "bash_output", "ask_question", "update_plan"} {
 		if hasTool(autoSpecs, hidden) {
 			t.Errorf("expected %q to be deferred in default auto turn", hidden)
 		}
