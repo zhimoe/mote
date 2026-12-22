@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/zhimoe/mote/internal/llm"
@@ -58,12 +60,14 @@ func (e *Engine) DefaultChoice() ModelChoice {
 type stateKey struct{}
 type TurnState struct {
 	ModelChoice
-	ID, Mode       string
-	Send           func(protocol.EventType, map[string]any)
-	usage          *protocol.Usage
-	budget         *TurnBudget
-	tainted        atomic.Bool
-	approvalWaitMS atomic.Int64
+	ID, Mode          string
+	Send              func(protocol.EventType, map[string]any)
+	usage             *protocol.Usage
+	budget            *TurnBudget
+	tainted           atomic.Bool
+	approvalWaitMS    atomic.Int64
+	mu                sync.Mutex
+	approvedFetchURLs map[string]bool
 }
 
 func (s *TurnState) AddApprovalWait(ms int64) {
@@ -89,6 +93,50 @@ func (s *TurnState) MarkTainted() {
 
 // Tainted reports whether untrusted tool output has entered this turn.
 func (s *TurnState) Tainted() bool { return s != nil && s.tainted.Load() }
+
+// RecordApprovedFetchURLs remembers exact URLs already approved for read-only
+// web_fetch in this turn so follow-up extraction retries on the same URL do not
+// trigger redundant taint re-approval.
+func (s *TurnState) RecordApprovedFetchURLs(urls []string) {
+	if s == nil || len(urls) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.approvedFetchURLs == nil {
+		s.approvedFetchURLs = make(map[string]bool, len(urls))
+	}
+	for _, u := range urls {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			s.approvedFetchURLs[trimmed] = true
+		}
+	}
+}
+
+// HasApprovedFetchURLs reports whether every non-empty URL in urls was already
+// approved for read-only web_fetch in this turn.
+func (s *TurnState) HasApprovedFetchURLs(urls []string) bool {
+	if s == nil || len(urls) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.approvedFetchURLs) == 0 {
+		return false
+	}
+	matched := 0
+	for _, u := range urls {
+		trimmed := strings.TrimSpace(u)
+		if trimmed == "" {
+			continue
+		}
+		if !s.approvedFetchURLs[trimmed] {
+			return false
+		}
+		matched++
+	}
+	return matched > 0
+}
 
 func CurrentTurn(ctx context.Context) *TurnState {
 	v, _ := ctx.Value(stateKey{}).(*TurnState)

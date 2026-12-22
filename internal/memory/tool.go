@@ -15,13 +15,13 @@ import (
 func Register(reg *tools.Registry) {
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "memory",
-		PromptSnippet: "Save, list, or delete durable personal memories (frequently used URLs, services, preferences) ranked by importance",
+		PromptSnippet: "Save, list, or delete durable cross-session personal memories (standing preferences, frequently used URLs/services)",
 		PromptGuidelines: []string{
 			"Before asking the user which service, URL, or preference to use (e.g. which webmail, OA, or internal portal URL), check <personal_memory> first and use the remembered entry directly.",
-			"Proactively call memory(action=save) when the user shares durable personal context likely to be reused in future sessions — especially frequently used URLs (webmail, OA, dashboards, internal sites), preferred tools/accounts, or standing preferences. Use importance=3 for key daily URLs/systems and core preferences, 2 for useful habits, 1 for minor notes.",
-			"Never save passwords, API keys, tokens, cookies, OTP/verification codes, or one-off ephemeral task details into personal memory.",
+			"Use memory(action=save) ONLY for durable cross-session user preferences, standing facts (frequently used URLs, services, preferred tools/accounts), or information the user explicitly asks to remember permanently across sessions. Use importance=3 for key daily URLs/systems and core preferences, 2 for useful habits, 1 for minor notes.",
+			"NEVER call memory(action=save) for ephemeral in-conversation instructions, temporary values/codes/identifiers, single-task parameters, or session-scoped context (conversation history already retains those for the current session), and never store passwords, API keys, tokens, cookies, or OTP/verification codes.",
 		},
-		ToolDesc: "Manage durable personal memories stored in ~/.config/mote/memories.json and automatically injected into future sessions ranked by importance. Actions: save (create or update a memory), list (inspect saved memories), delete (remove by id).",
+		ToolDesc: "Manage durable cross-session personal memories stored in ~/.config/mote/memories.json and automatically injected into future sessions ranked by importance. Use action=save ONLY for long-term user preferences, standing facts, or explicitly requested durable memory — NEVER for temporary values, ephemeral in-conversation instructions, or session-scoped context. Actions: save (create or update a memory), list (inspect saved memories), delete (remove by id).",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

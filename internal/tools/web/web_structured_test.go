@@ -99,3 +99,145 @@ func TestWebFetchSelectCacheRaceAnd403Hint(t *testing.T) {
 		t.Fatalf("expected 403 hint error, got: %v", err)
 	}
 }
+
+func TestWebFetchMultiFieldAutoContentTypeAndSelectorFallback(t *testing.T) {
+	var jsonHits atomic.Int32
+	largeItems := make([]map[string]any, 200)
+	for i := range largeItems {
+		largeItems[i] = map[string]any{
+			"id":    i + 1,
+			"title": strings.Repeat("item-title-", 6),
+			"meta":  map[string]any{"rank": i + 1},
+		}
+	}
+	largeBody, err := json.Marshal(map[string]any{"items": largeItems, "total": len(largeItems)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/small-json":
+			jsonHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"meta":{"version":2},"items":[{"title":"Alpha","score":10,"author":{"name":"Ada"}},{"title":"Beta","score":20,"author":{"name":"Lin"}}]}`))
+		case "/large-json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(largeBody)
+		case "/page":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><body><h1>Hello World</h1><p>Body text</p></body></html>`))
+		case "/feed":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write([]byte(`<rss><channel><item><title>Entry 1</title></item></channel></rss>`))
+		case "/plain":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("plain text line"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	reg := tools.NewRegistry()
+	Register(reg, config.WebToolsConfig{FetchEnabled: true, FetchTimeoutSec: 5}, true)
+	fetch, _ := reg.Get("web_fetch")
+
+	ctx := tools.WithTurnScope(t.Context())
+
+	// 1. Multi-field aliased projection via select
+	out, err := fetch.Execute(ctx, map[string]any{
+		"url":    srv.URL + "/small-json",
+		"select": "items[0:2].{name:title, by:author.name}",
+	})
+	if err != nil {
+		t.Fatalf("aliased projection failed: %v", err)
+	}
+	var projEnv struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &projEnv); err != nil {
+		t.Fatalf("unmarshal projection: %v\nraw: %s", err, out)
+	}
+	if len(projEnv.Data) != 2 || projEnv.Data[0]["name"] != "Alpha" || projEnv.Data[0]["by"] != "Ada" {
+		t.Fatalf("unexpected projection data: %+v", projEnv.Data)
+	}
+
+	// 2. Bracket list projection hits same-turn cache
+	outBracket, err := fetch.Execute(ctx, map[string]any{
+		"url":    srv.URL + "/small-json",
+		"select": "items[0:2].[title, score]",
+	})
+	if err != nil {
+		t.Fatalf("bracket projection failed: %v", err)
+	}
+	if !strings.Contains(outBracket, `"cache_hit":true`) || !strings.Contains(outBracket, `"Alpha"`) || !strings.Contains(outBracket, `20`) {
+		t.Fatalf("unexpected bracket projection output: %s", outBracket)
+	}
+	if got := jsonHits.Load(); got != 1 {
+		t.Fatalf("expected 1 HTTP hit, got %d", got)
+	}
+
+	// 3. Selector miss on small HTTP 200 JSON returns helpful fallback (not an error) with data + structure + hint
+	missSmall, err := fetch.Execute(ctx, map[string]any{
+		"url":    srv.URL + "/small-json",
+		"select": "nonexistent.path",
+	})
+	if err != nil {
+		t.Fatalf("expected helpful fallback on selector miss, got error: %v", err)
+	}
+	var smallFallback map[string]any
+	if err := json.Unmarshal([]byte(missSmall), &smallFallback); err != nil {
+		t.Fatalf("fallback should be valid JSON: %v\nraw: %s", err, missSmall)
+	}
+	if smallFallback["select_error"] == nil || smallFallback["selector_hint"] == nil || smallFallback["structure"] == nil || smallFallback["data"] == nil {
+		t.Fatalf("expected select_error, selector_hint, structure, and inline data in small fallback: %+v", smallFallback)
+	}
+
+	// 4. Selector miss on large HTTP 200 JSON returns structure + bounded preview without discarding response
+	missLarge, err := fetch.Execute(ctx, map[string]any{
+		"url":    srv.URL + "/large-json",
+		"select": "wrong_key[0:3]",
+	})
+	if err != nil {
+		t.Fatalf("expected helpful fallback on large selector miss, got error: %v", err)
+	}
+	var largeFallback map[string]any
+	if err := json.Unmarshal([]byte(missLarge), &largeFallback); err != nil {
+		t.Fatalf("large fallback should be valid JSON: %v\nraw: %s", err, missLarge)
+	}
+	if largeFallback["truncated"] != true || largeFallback["preview"] == nil || largeFallback["structure"] == nil {
+		t.Fatalf("expected truncated=true, preview, and structure in large fallback: %+v", largeFallback)
+	}
+
+	// 5. Auto-detect Content-Type: HTML, XML, and plain text are not forced through JSON parsing
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/page", "Hello World"},
+		{"/feed", "Entry 1"},
+		{"/plain", "plain text line"},
+	} {
+		got, err := fetch.Execute(ctx, map[string]any{"url": srv.URL + tc.path})
+		if err != nil {
+			t.Fatalf("auto fetch %s failed: %v", tc.path, err)
+		}
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("auto fetch %s missing %q in: %s", tc.path, tc.want, got)
+		}
+		// Even if select is passed with response_type omitted (auto), do not discard valid non-JSON HTTP 200
+		gotWithSel, err := fetch.Execute(ctx, map[string]any{"url": srv.URL + tc.path, "select": "items[0:2]"})
+		if err != nil {
+			t.Fatalf("auto fetch %s with select should not discard 200 response: %v", tc.path, err)
+		}
+		if !strings.Contains(gotWithSel, tc.want) || !strings.Contains(gotWithSel, "ignored select") {
+			t.Fatalf("expected content + ignored-select note for %s, got: %s", tc.path, gotWithSel)
+		}
+	}
+
+	// 6. Explicit response_type="json" on non-JSON still returns an error
+	if _, err := fetch.Execute(ctx, map[string]any{"url": srv.URL + "/page", "response_type": "json"}); err == nil {
+		t.Fatal("expected error when explicit response_type=json receives HTML")
+	}
+}

@@ -43,7 +43,7 @@ func (r *Runtime) registerBuiltinTools() {
 		r.registerArtifactTool()
 	}
 	coding.RegisterSearch(r.Registry, r.Config.Workspace)
-	coding.RegisterShell(r.Registry, r.Config.Workspace, r.Sandbox, r.Shells)
+	coding.RegisterShell(r.Registry, cmp.Or(r.logicalWorkspace, r.Config.Workspace), r.Sandbox, r.Shells)
 	coding.RegisterGitAndPlan(r.Registry, codingOpts)
 	web.Register(r.Registry, r.Config.Web, r.Config.Permissions.AllowPrivateNet)
 	browserHooks := browser.Hooks{

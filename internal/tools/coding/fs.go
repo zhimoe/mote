@@ -191,7 +191,19 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 				}
 				value, ok := tools.SelectJSONPath(rootValue, sel)
 				if !ok {
-					return "", fmt.Errorf("JSON selector %q did not match; use [4].title or data[0:5]", sel)
+					fallback := map[string]any{
+						"select_error": fmt.Sprintf("JSON selector %q did not match", sel),
+						"structure":    tools.SummarizeJSONStructure(rootValue, 0),
+					}
+					if len(data) <= 4096 {
+						fallback["data"] = rootValue
+					} else {
+						fallback["preview"] = strings.ToValidUTF8(string(data[:min(1000, len(data))]), "\uFFFD")
+					}
+					if encoded, mErr := json.Marshal(fallback); mErr == nil {
+						return string(encoded), nil
+					}
+					return "", fmt.Errorf("JSON selector %q did not match; structure: %v", sel, tools.SummarizeJSONStructure(rootValue, 0))
 				}
 				out, err := json.Marshal(value)
 				if len(out) > 20000 {

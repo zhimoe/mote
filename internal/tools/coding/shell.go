@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -174,6 +176,29 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 			if _, err = ws.Relative(root, cwd); err != nil {
 				return "", err
 			}
+			// Preserve the logical PWD (e.g., /tmp/... instead of /private/tmp/...)
+			// when it resolves to the exact verified physical cwd and the sandbox
+			// does not remap the workspace mount (bwrap). cmd.Dir always remains
+			// the verified physical cwd so path-isolation invariants stay intact.
+			logicalCwd := ""
+			if runtime.GOOS != "windows" && (sb == nil || sb.Detect().Backend != "bwrap") {
+				if absWS, absErr := filepath.Abs(workspace); absErr == nil {
+					cand := filepath.Clean(filepath.Join(absWS, rel))
+					if resolved, symErr := filepath.EvalSymlinks(cand); symErr == nil && resolved == cwd {
+						logicalCwd = cand
+					}
+				}
+				if logicalCwd == "" || logicalCwd == cwd {
+					if envPWD := strings.TrimSpace(os.Getenv("PWD")); filepath.IsAbs(envPWD) {
+						if resolvedEnv, symErr := filepath.EvalSymlinks(envPWD); symErr == nil && resolvedEnv == root {
+							cand := filepath.Clean(filepath.Join(envPWD, rel))
+							if resolvedCand, symErr := filepath.EvalSymlinks(cand); symErr == nil && resolvedCand == cwd {
+								logicalCwd = cand
+							}
+						}
+					}
+				}
+			}
 			if sb != nil {
 				waitCtx, waitCancel := context.WithTimeout(ctx, 90*time.Second)
 				sb.WaitRuntimeEnv(waitCtx)
@@ -199,6 +224,9 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 					return "", err
 				}
 				cmd.Dir = cwd
+				if logicalCwd != "" {
+					cmd.Env = sandbox.MergeEnvironment(cmd.Env, []string{"PWD=" + logicalCwd})
+				}
 				outBuf := proc.NewTailBuffer(mgr.outputLimit())
 				job := &bgJob{owner: tools.SessionID(ctx), id: uuid.New().String(), command: command, cmd: cmd, cancel: cancel, buf: outBuf, startedAt: time.Now().UTC()}
 				cmd.WaitDelay = time.Second
@@ -264,6 +292,9 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 				return "", err
 			}
 			cmd.Dir = cwd
+			if logicalCwd != "" {
+				cmd.Env = sandbox.MergeEnvironment(cmd.Env, []string{"PWD=" + logicalCwd})
+			}
 			outBuf := proc.NewBoundedBuffer(mgr.outputLimit())
 			cmd.WaitDelay = time.Second
 			finishOutput := streamCommand(ctx, cmd, outBuf)

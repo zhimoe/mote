@@ -133,11 +133,50 @@ func grantKey(name string, args map[string]any) string {
 			return "browser:action:" + strings.TrimSpace(action)
 		}
 	}
+	// Scope web_fetch session grants to the exact target URL(s) so changing
+	// extraction parameters (select, max_chars, response_type) on an already
+	// granted URL does not re-prompt, while any different URL still requires
+	// fresh approval.
+	if name == "web_fetch" {
+		if urls := extractWebFetchURLs(args); len(urls) > 0 {
+			b, err := json.Marshal(urls)
+			if err == nil {
+				return fmt.Sprintf("web_fetch:urls:%x", sha256.Sum256(b))
+			}
+		}
+	}
 	b, err := json.Marshal(args, json.Deterministic(true))
 	if err != nil {
 		return ""
 	}
 	return fmt.Sprintf("%s:%x", name, sha256.Sum256(b))
+}
+
+func extractWebFetchURLs(args map[string]any) []string {
+	var urls []string
+	if raw, ok := args["url"].(string); ok {
+		if u := strings.TrimSpace(raw); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	if rawList, ok := args["urls"].([]any); ok {
+		for _, item := range rawList {
+			if s, ok := item.(string); ok {
+				if u := strings.TrimSpace(s); u != "" {
+					urls = append(urls, u)
+				}
+			}
+		}
+	}
+	if rawList, ok := args["urls"].([]string); ok {
+		for _, s := range rawList {
+			if u := strings.TrimSpace(s); u != "" {
+				urls = append(urls, u)
+			}
+		}
+	}
+	slices.Sort(urls)
+	return slices.Compact(urls)
 }
 
 // IsReadOnlyAllowed reports whether a tool with the given risk level is permitted in read-only mode.

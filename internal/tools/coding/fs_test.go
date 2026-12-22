@@ -248,6 +248,10 @@ func TestReadJSONSelection(t *testing.T) {
 	if err != nil || out != `"海风"` {
 		t.Fatal(out, err)
 	}
+	miss, missErr := rf.Execute(t.Context(), map[string]any{"path": "rows.json", "select": "population"})
+	if missErr != nil || !strings.Contains(miss, `"select_error"`) || !strings.Contains(miss, `"structure"`) || !strings.Contains(miss, `"title"`) {
+		t.Fatalf("expected structured fallback on selector miss, got out=%q err=%v", miss, missErr)
+	}
 }
 
 func TestListSettingsHintWithoutReadingFiles(t *testing.T) {

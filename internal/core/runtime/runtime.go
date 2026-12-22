@@ -94,8 +94,9 @@ type Runtime struct {
 	Subagents      map[string]instructions.SubagentProfile
 	Engine         *engine.Engine
 	Trusted        bool
-	httpClient     *http.Client
-	filesEnabled   bool
+	httpClient       *http.Client
+	logicalWorkspace string
+	filesEnabled     bool
 	disableMCP     bool
 	disableTools   bool
 	customProvider bool
@@ -199,6 +200,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace: %w", err)
 	}
+	logicalWS := absWS
 	if realWS, err := filepath.EvalSymlinks(absWS); err == nil {
 		absWS = realWS
 	}
@@ -297,9 +299,10 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		Skills:       skillsMgr,
 		Commands:     cmds,
 		Subagents:    subagents,
-		Trusted:      trusted,
-		httpClient:   opts.HTTPClient,
-		filesEnabled: opts.EnableFiles && !opts.DisableTools, disableMCP: opts.DisableMCP, disableTools: opts.DisableTools,
+		Trusted:          trusted,
+		httpClient:       opts.HTTPClient,
+		logicalWorkspace: logicalWS,
+		filesEnabled:     opts.EnableFiles && !opts.DisableTools, disableMCP: opts.DisableMCP, disableTools: opts.DisableTools,
 		customProvider: opts.CustomProvider != nil,
 		baseCtx:        baseCtx, baseCancel: baseCancel,
 	}

@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-
 	"strings"
 	"sync"
 	"time"
@@ -111,16 +110,17 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 			ToolName:      "web_fetch",
 			PromptSnippet: "Fetch one or more HTTP(S) URLs with structured JSON selection and caching",
 			PromptGuidelines: []string{
-				"Use web_fetch to read known URLs; pass urls (array) to race multiple candidate endpoints and return the first valid response, and use select (e.g. data[0:5]) to extract JSON fields without re-fetching.",
+				"Use web_fetch to read known URLs; pass urls (array) to race multiple candidate endpoints and return the first valid response, and use select (e.g. data[0:5], a,b, items[0:5].[a,b], or items[0:5].{alias:path}) to extract JSON fields without re-fetching.",
+				"If an API or endpoint returns empty, 404, or 403, verify against an alternative authoritative source (e.g., feed or web page) before asserting absence, or state the exact scope checked.",
 			},
-			ToolDesc: "Fetch an HTTP/HTTPS URL (or race multiple candidate URLs concurrently, returning the first valid 2xx response and cancelling the rest). Supports structured JSON extraction via response_type and select (e.g. 'data[0:5]' or 'data[0:5].title'), same-turn response caching for follow-up extraction, and SSRF protection.",
+			ToolDesc: "Fetch an HTTP/HTTPS URL (or race multiple candidate URLs concurrently, returning the first valid 2xx response and cancelling the rest). Auto-detects Content-Type (JSON, HTML, XML, plain text) when response_type is omitted. Supports structured JSON extraction via select: dot paths ('data.title'), indices/slices ('items[0:5]'), comma-separated fields ('a,b'), bracket field lists ('items[0:5].[a,b]'), and aliased projections ('items[0:5].{name:title,link:url}'). Same-turn response caching enables follow-up extraction without re-fetching.",
 			ToolParams: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"url":           map[string]any{"type": "string", "description": "HTTP or HTTPS URL to fetch"},
 					"urls":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of candidate URLs to fetch concurrently; returns the first successful (2xx) response and cancels the rest"},
-					"response_type": map[string]any{"type": "string", "enum": []string{"auto", "json", "text", "html"}, "description": "Expected response handling (default auto)"},
-					"select":        map[string]any{"type": "string", "description": "Optional JSON path/slice selector such as 'data[0:5]' or 'data[0:5].title'"},
+					"response_type": map[string]any{"type": "string", "enum": []string{"auto", "json", "text", "html"}, "description": "Expected response handling (default auto: detects JSON/HTML/XML/text from Content-Type)"},
+					"select":        map[string]any{"type": "string", "description": "Optional JSON selector: dot paths ('data.title'), indices/slices ('items[0:5]'), comma-separated fields ('a,b'), bracket lists ('items[0:5].[a,b]'), or aliased object projections ('items[0:5].{alias:path}')"},
 					"timeout_ms":    map[string]any{"type": "integer", "description": "Optional request timeout in milliseconds (1000-60000)"},
 					"max_chars":     map[string]any{"type": "integer", "description": "Maximum characters to return (default 20000, max 200000)"},
 				},
@@ -149,7 +149,7 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 					reqCtx, cancel = context.WithTimeout(ctx, d)
 					defer cancel()
 				}
-				res, err := fetchFirstValid(reqCtx, client, cache, candidates, maxBytes, allowPrivate, policy, responseType == "json" || selectExpr != "", selectExpr)
+				res, err := fetchFirstValid(reqCtx, client, cache, candidates, maxBytes, allowPrivate, policy, responseType, selectExpr)
 				if err != nil {
 					return "", err
 				}
@@ -389,6 +389,9 @@ func responseBody(resp *http.Response, limit int64) ([]byte, error) {
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, fmt.Errorf("HTTP %d from %s [hint: source requires authentication or denied access; try another legitimate public source instead of retrying unchanged]", resp.StatusCode, resp.Request.URL.String())
 	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("HTTP 404 from %s [hint: endpoint not found; a missing API path does not prove absence—verify via an alternative official page, feed, or web_search before asserting non-existence]", resp.Request.URL.String())
+	}
 	if resp.StatusCode/100 != 2 {
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
@@ -493,9 +496,18 @@ func fetchSingle(ctx context.Context, client *http.Client, cache *fetchCache, ra
 	}
 	scope := tools.TurnScope(ctx)
 	key := fmt.Sprintf("%s:%t:%s", scope, preferJSON, rawURL)
-	if cached, ok := cache.get(key); scope != "" && ok {
-		cached.CacheHit = true
-		return cached, nil
+	if scope != "" {
+		if cached, ok := cache.get(key); ok {
+			cached.CacheHit = true
+			return cached, nil
+		}
+		altKey := fmt.Sprintf("%s:%t:%s", scope, !preferJSON, rawURL)
+		if cached, ok := cache.get(altKey); ok {
+			if !preferJSON || isJSONContentType(cached.ContentType) || looksLikeJSONBody(cached.Body) {
+				cached.CacheHit = true
+				return cached, nil
+			}
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -526,10 +538,8 @@ func fetchSingle(ctx context.Context, client *http.Client, cache *fetchCache, ra
 	return res, nil
 }
 
-func fetchFirstValid(ctx context.Context, client *http.Client, cache *fetchCache, candidates []string, maxBytes int64, allowPrivate bool, policy *security.EgressPolicy, preferJSON bool, selector string) (fetchedResource, error) {
-	if strings.ContainsAny(selector, "{}") {
-		return fetchedResource{}, fmt.Errorf("unsupported selector: use data[0:5].title or data[0:5]")
-	}
+func fetchFirstValid(ctx context.Context, client *http.Client, cache *fetchCache, candidates []string, maxBytes int64, allowPrivate bool, policy *security.EgressPolicy, responseType, selector string) (fetchedResource, error) {
+	preferJSON := responseType == "json" || (responseType == "auto" && selector != "")
 	if len(candidates) == 1 {
 		return fetchSingle(ctx, client, cache, candidates[0], maxBytes, allowPrivate, policy, preferJSON)
 	}
@@ -554,14 +564,28 @@ func fetchFirstValid(ctx context.Context, client *http.Client, cache *fetchCache
 		close(ch)
 	}()
 
-	var errs []string
+	var (
+		errs            []string
+		fallbackJSON    *fetchedResource
+		fallbackNonJSON *fetchedResource
+	)
 	for out := range ch {
-		if out.err == nil && preferJSON {
+		if out.err == nil && (responseType == "json" || selector != "") {
 			var parsed any
 			if err := json.Unmarshal(out.res.Body, &parsed); err != nil {
+				if responseType == "auto" && fallbackNonJSON == nil {
+					cp := out.res
+					fallbackNonJSON = &cp
+				}
 				out.err = err
-			} else if _, ok := tools.SelectJSONPath(parsed, selector); !ok {
-				out.err = fmt.Errorf("selector %q did not match", selector)
+			} else if selector != "" {
+				if _, ok := tools.SelectJSONPath(parsed, selector); !ok {
+					if fallbackJSON == nil {
+						cp := out.res
+						fallbackJSON = &cp
+					}
+					out.err = fmt.Errorf("selector %q did not match", selector)
+				}
 			}
 		}
 		if out.err == nil {
@@ -570,12 +594,53 @@ func fetchFirstValid(ctx context.Context, client *http.Client, cache *fetchCache
 		}
 		errs = append(errs, fmt.Sprintf("%s: %v", out.url, out.err))
 	}
+	if fallbackJSON != nil {
+		return *fallbackJSON, nil
+	}
+	if fallbackNonJSON != nil {
+		return *fallbackNonJSON, nil
+	}
 	return fetchedResource{}, fmt.Errorf("all %d candidate URLs failed: %s", len(candidates), strings.Join(errs, "; "))
 }
 
+func isJSONContentType(ct string) bool {
+	return strings.Contains(ct, "json")
+}
+
+func isExplicitNonJSONContentType(ct string) bool {
+	return strings.Contains(ct, "text/html") ||
+		strings.Contains(ct, "application/xhtml") ||
+		strings.Contains(ct, "xml") ||
+		strings.Contains(ct, "text/plain") ||
+		strings.Contains(ct, "text/csv") ||
+		strings.Contains(ct, "text/markdown")
+}
+
+func looksLikeJSONBody(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return false
+	}
+	return trimmed[0] == '{' || trimmed[0] == '['
+}
+
 func formatFetchResult(res fetchedResource, responseType, selectExpr string, maxChars int) (string, error) {
-	looksJSON := responseType == "json" || selectExpr != "" || strings.Contains(res.ContentType, "json")
-	if looksJSON && responseType != "html" && responseType != "text" {
+	shouldTryJSON := false
+	switch responseType {
+	case "json":
+		shouldTryJSON = true
+	case "auto":
+		if isJSONContentType(res.ContentType) {
+			shouldTryJSON = true
+		} else if !isExplicitNonJSONContentType(res.ContentType) && looksLikeJSONBody(res.Body) {
+			shouldTryJSON = true
+		} else if selectExpr != "" && looksLikeJSONBody(res.Body) {
+			shouldTryJSON = true
+		}
+	}
+
+	var selectIgnoredNote string
+	if shouldTryJSON {
 		var parsed any
 		if err := json.Unmarshal(res.Body, &parsed); err == nil {
 			selected := parsed
@@ -583,7 +648,7 @@ func formatFetchResult(res fetchedResource, responseType, selectExpr string, max
 				var ok bool
 				selected, ok = tools.SelectJSONPath(parsed, selectExpr)
 				if !ok {
-					return "", fmt.Errorf("JSON selector %q did not match response from %s (HTTP %d)", selectExpr, res.URL, res.Status)
+					return formatSelectorFallback(res, parsed, selectExpr, maxChars)
 				}
 			}
 			encoded, err := json.Marshal(selected)
@@ -595,22 +660,30 @@ func formatFetchResult(res fetchedResource, responseType, selectExpr string, max
 						"truncated":  false,
 						"source":     res.URL,
 						"fetched_at": res.FetchedAt.Format(time.RFC3339),
-						"data":       selected, "cache_hit": res.CacheHit,
+						"data":       selected,
+						"cache_hit":  res.CacheHit,
+					}
+					if arr, isArr := selected.([]any); isArr && len(arr) == 0 {
+						envelope["hint"] = "Endpoint returned an empty list []. Do not treat an empty API response alone as proof of absence; verify against an alternative official page, feed, or web_search before asserting non-existence."
 					}
 					if full, mErr := json.Marshal(envelope); mErr == nil {
 						return string(full), nil
 					}
 				}
 				cut := strings.ToValidUTF8(string(encoded[:min(maxChars, len(encoded))]), "\uFFFD")
-				return fmt.Sprintf("URL: %s (HTTP %d)\nFetched-At: %s\nTruncated: true\n\n%s\n[truncated; call web_fetch again with a narrower select (e.g. \"data[0:5]\") or higher max_chars — the response is cached locally]", res.URL, res.Status, res.FetchedAt.Format(time.RFC3339), cut), nil
+				return fmt.Sprintf("URL: %s (HTTP %d)\nFetched-At: %s\nTruncated: true\n\n%s\n[truncated; call web_fetch again with a narrower select (e.g. \"data[0:5]\" or \"data[0:5].[a,b]\") or higher max_chars — the response is cached locally]", res.URL, res.Status, res.FetchedAt.Format(time.RFC3339), cut), nil
 			}
-		} else if responseType == "json" || selectExpr != "" {
+		} else if responseType == "json" {
 			return "", fmt.Errorf("response from %s is not valid JSON (Content-Type: %s): %w", res.URL, res.ContentType, err)
+		} else if selectExpr != "" {
+			selectIgnoredNote = fmt.Sprintf("Note: response Content-Type is %q (not valid JSON); ignored select %q.\n", cmp.Or(res.ContentType, "unknown"), selectExpr)
 		}
+	} else if responseType == "auto" && selectExpr != "" {
+		selectIgnoredNote = fmt.Sprintf("Note: response Content-Type is %q (not JSON); ignored select %q.\n", cmp.Or(res.ContentType, "unknown"), selectExpr)
 	}
 
 	text := string(res.Body)
-	if responseType == "html" || (responseType == "auto" && (strings.Contains(res.ContentType, "text/html") || strings.Contains(strings.ToLower(text[:min(256, len(text))]), "<html"))) {
+	if responseType == "html" || (responseType == "auto" && (strings.Contains(res.ContentType, "text/html") || strings.Contains(res.ContentType, "application/xhtml") || strings.Contains(strings.ToLower(text[:min(256, len(text))]), "<html"))) {
 		text = htmlToText(res.Body)
 	}
 	text = strings.ToValidUTF8(text, "\uFFFD")
@@ -618,5 +691,38 @@ func formatFetchResult(res fetchedResource, responseType, selectExpr string, max
 	if truncated {
 		text = strings.ToValidUTF8(text[:maxChars], "\uFFFD") + "\n[truncated; increase max_chars if more content is needed]"
 	}
-	return fmt.Sprintf("URL: %s (HTTP %d)\nFetched-At: %s\nTruncated: %t\n\n%s", res.URL, res.Status, res.FetchedAt.Format(time.RFC3339), truncated, text), nil
+	return fmt.Sprintf("URL: %s (HTTP %d)\nFetched-At: %s\nTruncated: %t\n%s\n%s", res.URL, res.Status, res.FetchedAt.Format(time.RFC3339), truncated, selectIgnoredNote, text), nil
 }
+
+func formatSelectorFallback(res fetchedResource, parsed any, selectExpr string, maxChars int) (string, error) {
+	envelope := map[string]any{
+		"status":        res.Status,
+		"source":        res.URL,
+		"fetched_at":    res.FetchedAt.Format(time.RFC3339),
+		"cache_hit":     res.CacheHit,
+		"select_error":  fmt.Sprintf("JSON selector %q did not match", selectExpr),
+		"selector_hint": "Supported select syntax: dot paths (a.b), indices (items[0]), slices (items[0:5]), comma-separated fields (a,b), bracket lists (items[0:5].[a,b]), and aliased objects (items[0:5].{alias:path}). The response is cached locally for follow-up web_fetch calls.",
+		"structure":     tools.SummarizeJSONStructure(parsed, 0),
+	}
+	if full, err := json.Marshal(parsed); err == nil {
+		inlineLimit := min(maxChars, 8000)
+		if len(full) <= inlineLimit {
+			envelope["truncated"] = false
+			envelope["data"] = parsed
+		} else {
+			envelope["truncated"] = true
+			previewLimit := min(maxChars/2, 2000)
+			if previewLimit < 200 {
+				previewLimit = min(len(full), 200)
+			}
+			envelope["preview"] = strings.ToValidUTF8(string(full[:min(previewLimit, len(full))]), "\uFFFD")
+		}
+	}
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		return "", fmt.Errorf("JSON selector %q did not match response from %s (HTTP %d)", selectExpr, res.URL, res.Status)
+	}
+	return string(encoded), nil
+}
+
+

@@ -91,7 +91,7 @@ func (e *Engine) ExecuteToolGate(
 		mode = state.Mode
 	}
 	decision, reason, provenance := e.policy.EvaluateModeDetailed(mode, sessionID, tc.Name, tool.RiskLevel(), tc.Arguments, skipConfirm)
-	if decision == security.DecisionAllow && state.Tainted() && !skipConfirm && !e.policy.HasSessionGrant(sessionID, tc.Name, tc.Arguments) && !isReadOnlyBrowserAction(tc.Name, tc.Arguments) {
+	if decision == security.DecisionAllow && state.Tainted() && !skipConfirm && !e.policy.HasSessionGrant(sessionID, tc.Name, tc.Arguments) && !isReadOnlyBrowserAction(tc.Name, tc.Arguments) && !isApprovedReadOnlyWebFetchRetry(tc.Name, tc.Arguments, state) {
 		egress := false
 		if et, ok := tool.(tools.EgressTool); ok {
 			egress = et.Egress()
@@ -185,9 +185,15 @@ func (e *Engine) ExecuteToolGate(
 		if dec.AlwaysAllow {
 			e.policy.GrantSession(sessionID, tc.Name, tc.Arguments)
 		}
+		if tc.Name == "web_fetch" {
+			state.RecordApprovedFetchURLs(extractFetchURLs(tc.Arguments))
+		}
 		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "prompt_allow", tool.RiskLevel(), cmp.Or(dec.Reason, "approved by user"), tc.Arguments, provDetails)
 
 	case security.DecisionAllow:
+		if tc.Name == "web_fetch" {
+			state.RecordApprovedFetchURLs(extractFetchURLs(tc.Arguments))
+		}
 		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "allow", tool.RiskLevel(), reason, tc.Arguments, provDetails)
 	}
 
@@ -222,7 +228,7 @@ func (e *Engine) ExecuteToolGate(
 	res := protocol.ToolResult{
 		ToolCallID: tc.ID,
 		Name:       tc.Name,
-		Tainted:    tool.Tainted(),
+		Tainted:    tool.Tainted() && execErr == nil,
 		DurationMS: dur,
 	}
 	if execErr != nil {
@@ -284,6 +290,45 @@ func (e *Engine) ExecuteToolGate(
 	}
 
 	return res, tTrace
+}
+
+// isApprovedReadOnlyWebFetchRetry reports whether a web_fetch call targets only
+// exact URL(s) already approved in this turn (for example, re-running select or
+// max_chars against a locally cached response), so extraction-parameter retries
+// do not trigger redundant taint_reapproval prompts. Any new or modified URL
+// still requires fresh approval.
+func isApprovedReadOnlyWebFetchRetry(toolName string, args map[string]any, state *TurnState) bool {
+	if toolName != "web_fetch" || state == nil {
+		return false
+	}
+	urls := extractFetchURLs(args)
+	return len(urls) > 0 && state.HasApprovedFetchURLs(urls)
+}
+
+func extractFetchURLs(args map[string]any) []string {
+	var urls []string
+	if raw, ok := args["url"].(string); ok {
+		if u := strings.TrimSpace(raw); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	if rawList, ok := args["urls"].([]any); ok {
+		for _, item := range rawList {
+			if s, ok := item.(string); ok {
+				if u := strings.TrimSpace(s); u != "" {
+					urls = append(urls, u)
+				}
+			}
+		}
+	}
+	if rawList, ok := args["urls"].([]string); ok {
+		for _, s := range rawList {
+			if u := strings.TrimSpace(s); u != "" {
+				urls = append(urls, u)
+			}
+		}
+	}
+	return urls
 }
 
 // isReadOnlyBrowserAction identifies non-mutating browser inspection and

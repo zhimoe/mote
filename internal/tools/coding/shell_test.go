@@ -2,6 +2,8 @@ package coding
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -156,5 +158,46 @@ func TestShellJobListingAndOwnerScope(t *testing.T) {
 	}
 	if err := mgr.KillJob("owner", id); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRunCommandPreservesLogicalPWDAndBlocksSymlinkEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell test uses POSIX sh and symlinks")
+	}
+	base := t.TempDir()
+	realWS := filepath.Join(base, "real-ws")
+	if err := os.MkdirAll(realWS, 0755); err != nil {
+		t.Fatal(err)
+	}
+	linkWS := filepath.Join(base, "link-ws")
+	if err := os.Symlink(realWS, linkWS); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	escapeLink := filepath.Join(realWS, "escape")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := tools.NewRegistry()
+	mgr := NewShellManager()
+	t.Cleanup(mgr.CloseAll)
+	RegisterShell(reg, linkWS, nil, mgr)
+	rc, _ := reg.Get("run_command")
+
+	// Logical PWD should match the symlinked workspace path passed to RegisterShell.
+	out, err := rc.Execute(t.Context(), map[string]any{"command": "pwd"})
+	if err != nil {
+		t.Fatalf("pwd failed: %v", err)
+	}
+	gotPWD := strings.TrimSpace(out)
+	if gotPWD != linkWS {
+		t.Fatalf("expected logical PWD %q, got %q", linkWS, gotPWD)
+	}
+
+	// Symlink escaping the workspace as cwd must still be blocked.
+	if _, err := rc.Execute(t.Context(), map[string]any{"cwd": "escape", "command": "pwd"}); err == nil {
+		t.Fatal("expected symlink escape cwd to be rejected")
 	}
 }
