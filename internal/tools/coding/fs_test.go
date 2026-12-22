@@ -249,3 +249,19 @@ func TestReadJSONSelection(t *testing.T) {
 		t.Fatal(out, err)
 	}
 }
+
+func TestListSettingsHintWithoutReadingFiles(t *testing.T) {
+	ws := t.TempDir()
+	reg := tools.NewRegistry()
+	RegisterFilesystem(reg, Options{Workspace: ws})
+	list, _ := reg.Get("list_dir")
+	for i, file := range []string{"app.toml", "readme.md", "app.YAML"} {
+		if err := os.WriteFile(filepath.Join(ws, file), []byte("private value"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := list.Execute(t.Context(), map[string]any{"path": "."})
+		if err != nil || strings.Contains(out, "private value") || strings.Contains(out, "[hint]") != (i == 2) {
+			t.Fatal(out, err)
+		}
+	}
+}

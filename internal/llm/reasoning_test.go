@@ -106,9 +106,10 @@ func TestDeepSeekReasoningContentReplayScope(t *testing.T) {
 	_, err = p.Stream(t.Context(), Request{
 		Model:           "deepseek-flash",
 		ReasoningEffort: "high",
+		Tools:           []protocol.ToolSpec{{Name: "read_file"}},
 		Messages: []protocol.Message{
 			{Role: protocol.RoleUser, Content: "turn 1"},
-			{Role: protocol.RoleAssistant, Content: "answer 1", Thinking: "old thinking"},
+			{Role: protocol.RoleAssistant, Content: "answer 1", Thinking: "old thinking", Metadata: map[string]any{"reasoning_provider": "deepseek"}},
 			{Role: protocol.RoleUser, Content: "turn 2"},
 			{Role: protocol.RoleAssistant, Thinking: "step 1 thinking", ToolCalls: []protocol.ToolCall{{ID: "c1", Name: "read_file", Arguments: map[string]any{"path": "a.go"}}}},
 			{Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{ToolCallID: "c1", Name: "read_file", Content: "package a"}},
@@ -128,9 +129,19 @@ func TestDeepSeekReasoningContentReplayScope(t *testing.T) {
 	if len(payload.Messages) != 7 {
 		t.Fatalf("expected 7 messages, got %d", len(payload.Messages))
 	}
-	// Earlier user turn assistant message must omit reasoning_content.
-	if _, has := payload.Messages[1]["reasoning_content"]; has {
-		t.Fatalf("earlier turn assistant should omit reasoning_content: %+v", payload.Messages[1])
+	if payload.Messages[1]["reasoning_content"] != "old thinking" {
+		t.Fatal("missing tagged history with tools")
+	}
+	for _, tc := range []struct {
+		src   string
+		tools []protocol.ToolSpec
+	}{{"deepseek", nil}, {"other", []protocol.ToolSpec{{Name: "read"}}}, {"", []protocol.ToolSpec{{Name: "read"}}}} {
+		_, err = p.Stream(t.Context(), Request{Model: "deepseek-flash", Tools: tc.tools, Messages: []protocol.Message{
+			{Role: protocol.RoleAssistant, Thinking: "private", Content: "old", Metadata: map[string]any{"reasoning_provider": tc.src}},
+			{Role: protocol.RoleUser, Content: "next"}}}, nil)
+		if err != nil || strings.Contains(bodies[len(bodies)-1], "reasoning_content") {
+			t.Fatalf("unexpected history replay: %v", err)
+		}
 	}
 	// Current turn assistant messages must preserve reasoning_content (including empty string).
 	if got := payload.Messages[3]["reasoning_content"]; got != "step 1 thinking" {

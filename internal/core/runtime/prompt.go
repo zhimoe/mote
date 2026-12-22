@@ -53,7 +53,7 @@ func (r *Runtime) buildSystemPromptPartsLocked() (stable, dynamic string) {
 - Apply coding workflows only to software-related tasks.
 - Use the smallest sufficient set of tools, and stop once you have enough reliable evidence to answer.
 - Read explicit paths directly. Prefer dedicated tools to shell loops.
-- For a single project setting, start with one targeted grep for the key. If it shows both the definition and its value, answer immediately. Otherwise read only the referenced source. Never dump unrelated files.
+- For one setting, call grep alone with the bare key, case insensitive. Do not combine qualifiers such as default with the key. Use the returned assignment directly if unambiguous. If documentation points to a file, read only that file when its value is missing. Never enumerate neighboring files just for confirmation.
 - For a single JSON field use read_file with select on the first call, down to the leaf (e.g. [2].name). Inspect structure only on a mismatch.
 - For value-only answers return the bare value. Keep this format on repeat requests, without labels or verification notes unless a constraint failed.
 - If a method fails, diagnose why and try an authorized alternative that preserves the user's constraints. Never bypass a denial. Report any unresolved limitation.

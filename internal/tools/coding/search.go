@@ -25,6 +25,14 @@ import (
 
 const maxGrepFileBytes = 16 << 20
 
+func isConfigPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".json", ".toml", ".yaml", ".yml", ".ini":
+		return true
+	}
+	return false
+}
+
 func compileSearchMatcher(pat string, ignoreCase bool) (func([]byte) bool, error) {
 	goPat := pat
 	opts := regexp2.None
@@ -115,7 +123,7 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "grep",
 		PromptSnippet: "Search file contents with a regex (ripgrep-backed when available)", PromptGuidelines: []string{"Prefer grep over shell grep/rg for workspace content searches; it applies ignore rules, bounds output, and supports glob/context/limit filters."},
-		ToolDesc: "Search file contents with a regular expression (uses ripgrep when available). Supports optional path, glob filter, ignore_case, context lines, and match limit.",
+		ToolDesc: "Search file contents. For a setting use the bare key alone with ignore_case=true. Hits include path, line and value. Supports optional path, glob filter, ignore_case, context lines, and match limit.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -163,6 +171,7 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 			hits := 0
 			truncated := false
 			explicitFile := false
+			configHit := false
 			visit := func(path string) error {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -206,6 +215,7 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 								return fs.SkipAll
 							}
 							fmt.Fprintf(&b, "%s:%d:%s\n", path, line, strings.ToValidUTF8(sc.Text(), "\uFFFD"))
+							configHit = configHit || isConfigPath(path)
 							hits++
 						}
 					}
@@ -266,6 +276,9 @@ func RegisterSearch(reg *tools.Registry, ws string) {
 			}
 			if b.Len() == 0 {
 				return "(no matches)", nil
+			}
+			if configHit && !truncated && hits <= 5 && !explicitFile {
+				b.WriteString("[hint] For a settings lookup, use the matched value if the source is clear. Only inspect another file for missing or conflicting evidence.\n")
 			}
 			if truncated {
 				fmt.Fprintf(&b, "... (truncated at %d matches; narrow with path, glob, or limit)\n", hits)

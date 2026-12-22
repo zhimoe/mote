@@ -200,13 +200,13 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 			}
 		case protocol.RoleAssistant:
 			om := oaiMessage{Role: "assistant", Content: m.Content}
-			// DeepSeek thinking mode requires reasoning_content on assistant messages
-			// within the current user turn (tool-call sub-turns), while omitting it
-			// on earlier user turns.
-			if isDeepSeek && idx > lastUserHistoryIdx {
+			// Only replay stored reasoning with tools. Older sessions may lack
+			// provenance, so trust untagged messages only inside this user turn.
+			src, _ := m.Metadata["reasoning_provider"].(string)
+			if isDeepSeek && len(req.Tools) > 0 && (src == "deepseek" || (src == "" && idx > lastUserHistoryIdx)) {
 				if m.Thinking != "" {
 					om.ReasoningContent = new(m.Thinking)
-				} else if requireDeepSeekReasoning {
+				} else if requireDeepSeekReasoning && len(m.ToolCalls) > 0 {
 					om.ReasoningContent = new("")
 				}
 			}
@@ -423,7 +423,11 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 	}
 
 	usage.CostUSD = EstimateCost(req.Model, usage)
-	return Response{
+	var metadata map[string]any
+	if isDeepSeek && thinkingBuf.Len() > 0 {
+		metadata = map[string]any{"reasoning_provider": p.Name()}
+	}
+	return Response{Metadata: metadata,
 		Text:       textBuf.String(),
 		Thinking:   thinkingBuf.String(),
 		ToolCalls:  toolCalls,

@@ -508,7 +508,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "list_dir",
-		PromptSnippet: "List entries in a directory", PromptGuidelines: []string{"Use glob to find files by pattern; use list_dir for a quick directory overview."},
+		PromptSnippet: "List entries in a directory", PromptGuidelines: []string{"Use list_dir for directory overviews only. For a single setting, grep the bare key directly instead of listing files."},
 		ToolDesc: "List entries in a directory.",
 		ToolParams: map[string]any{
 			"type": "object",
@@ -534,12 +534,18 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 				return "", err
 			}
 			var b strings.Builder
+			configs := 0
 			for _, e := range entries {
 				name := e.Name()
 				if e.IsDir() {
 					name += "/"
+				} else if isConfigPath(name) {
+					configs++
 				}
 				b.WriteString(name + "\n")
+			}
+			if configs > 1 {
+				b.WriteString("[hint] For one setting, grep the bare key once across this directory. Do not read every candidate file.\n")
 			}
 			return b.String(), nil
 		},

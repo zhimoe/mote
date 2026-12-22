@@ -97,3 +97,19 @@ func TestGrepTruncationAndOptions(t *testing.T) {
 		t.Fatalf("unexpected truncation notice for 1 match:\n%s", out)
 	}
 }
+
+func TestConfigLookupHint(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "dev.toml"), []byte("port = 4123\nport_backup = 5000"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reg := tools.NewRegistry()
+	RegisterSearch(reg, ws)
+	grepTool, _ := reg.Get("grep")
+	for _, limit := range []int{1, 5} {
+		out, err := grepTool.Execute(t.Context(), map[string]any{"pattern": "port", "limit": float64(limit)})
+		if err != nil || !strings.Contains(out, "port = 4123") || strings.Contains(out, "[hint]") != (limit == 5) {
+			t.Fatal(out, err)
+		}
+	}
+}
