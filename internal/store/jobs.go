@@ -344,7 +344,7 @@ func (s *SQLiteStore) QueueRevision(ctx context.Context, sid string) (int64, err
 	return rev, err
 }
 
-func (s *SQLiteStore) QueueSteer(ctx context.Context, sid, id, text string) error {
+func (s *SQLiteStore) QueueSteer(ctx context.Context, sid, id, text string) (err error) {
 	if _, err := s.GetSession(ctx, sid); err != nil {
 		return err
 	}
@@ -406,7 +406,7 @@ func (s *SQLiteStore) ClearSteers(ctx context.Context, sid string) error {
 	return err
 }
 
-func (s *SQLiteStore) EnqueueFollowUp(ctx context.Context, item protocol.QueuedPrompt) error {
+func (s *SQLiteStore) EnqueueFollowUp(ctx context.Context, item protocol.QueuedPrompt) (err error) {
 	if _, err := s.GetSession(ctx, item.SessionID); err != nil {
 		return err
 	}

@@ -86,7 +86,25 @@ func verifyPassword(password, encoded string) bool {
 	return subtle.ConstantTimeCompare(key, expected) == 1
 }
 
-func (s *Server) issueToken(ctx context.Context, w http.ResponseWriter, user User) (string, error) {
+var dummyPasswordHash = func() string {
+	h, err := hashPassword("mote-dummy-timing-guard-password")
+	if err != nil {
+		panic(err)
+	}
+	return h
+}()
+
+func (s *Server) cookieSecure(r *http.Request) bool {
+	if s.cfg.SecureCookies {
+		return true
+	}
+	if r != nil && (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) issueToken(ctx context.Context, w http.ResponseWriter, r *http.Request, user User) (string, error) {
 	raw := rand.Text()
 	expires := s.now().Add(s.cfg.SessionTTL)
 	if err := s.store.SaveAuthToken(ctx, hashToken(raw), user.ID, expires); err != nil {
@@ -99,16 +117,16 @@ func (s *Server) issueToken(ctx context.Context, w http.ResponseWriter, user Use
 		Expires:  expires,
 		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
 		HttpOnly: true,
-		Secure:   s.cfg.SecureCookies,
+		Secure:   s.cookieSecure(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 	return raw, nil
 }
 
-func (s *Server) clearCookie(w http.ResponseWriter) {
+func (s *Server) clearCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, Secure: s.cfg.SecureCookies, SameSite: http.SameSiteStrictMode,
+		HttpOnly: true, Secure: s.cookieSecure(r), SameSite: http.SameSiteStrictMode,
 	})
 }
 
@@ -189,7 +207,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not create account")
 		return
 	}
-	token, err := s.issueToken(r.Context(), w, user)
+	token, err := s.issueToken(r.Context(), w, r, user)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not create session token")
 		return
@@ -210,7 +228,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, hash, err := s.store.UserAuth(r.Context(), body.Email)
-	if errors.Is(err, ErrNotFound) || (err == nil && !verifyPassword(body.Password, hash)) {
+	if errors.Is(err, ErrNotFound) {
+		_ = verifyPassword(body.Password, dummyPasswordHash)
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid email or password")
 		return
 	}
@@ -218,7 +237,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not load account")
 		return
 	}
-	token, err := s.issueToken(r.Context(), w, user)
+	if !verifyPassword(body.Password, hash) {
+		writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid email or password")
+		return
+	}
+	token, err := s.issueToken(r.Context(), w, r, user)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not create session token")
 		return
@@ -237,7 +260,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not revoke token")
 		return
 	}
-	s.clearCookie(w)
+	s.clearCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

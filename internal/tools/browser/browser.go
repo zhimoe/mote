@@ -55,7 +55,10 @@ type Hooks struct {
 // ResolveProfileDir returns the effective persistent Chrome profile directory
 // when persistence is enabled, or an empty string otherwise.
 func ResolveProfileDir(cfg config.WebToolsConfig, dataDir string) string {
-	home, _ := os.UserHomeDir()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = ""
+	}
 	return ResolveProfileDirForOS(cfg, dataDir, runtime.GOOS, os.Getenv, home)
 }
 
@@ -305,7 +308,10 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 						}
 					}
 					slices.Sort(labels)
-					data, _ := json.Marshal(labels)
+					data, err := json.Marshal(labels)
+					if err != nil {
+						return "", fmt.Errorf("marshal browser tabs: %w", err)
+					}
 					return string(data), nil
 				}
 				if s, ok := mgr.sessions[name]; ok {
@@ -327,14 +333,22 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			}
 			attaching := strings.TrimSpace(cfg.BrowserCDP) != "" || cfg.BrowserAutoConnect
 			profileDir := ""
-			home, _ := os.UserHomeDir()
+			home, homeErr := os.UserHomeDir()
+			if homeErr != nil {
+				home = ""
+			}
 			if !attaching {
 				profileDir = ResolveProfileDir(cfg, hooks.DataDir)
-				if profileDir != "" && !filepath.IsAbs(profileDir) {
-					return "", errors.New("browser_profile_dir must be an absolute path")
-				}
-				if isRestrictedSecretPath(profileDir, home) {
-					return "", errors.New("browser_profile_dir cannot be inside a protected credential directory")
+				if profileDir != "" {
+					if !filepath.IsAbs(profileDir) {
+						return "", errors.New("browser_profile_dir must be an absolute path")
+					}
+					if homeErr != nil {
+						return "", fmt.Errorf("cannot verify browser_profile_dir safety: %w", homeErr)
+					}
+					if isRestrictedSecretPath(profileDir, home) {
+						return "", errors.New("browser_profile_dir cannot be inside a protected credential directory")
+					}
 				}
 			}
 			seatbeltActive := false
@@ -398,7 +412,9 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 				if seatbeltActive {
 					if home != "" {
 						abDir := filepath.Join(home, ".agent-browser")
-						_ = os.MkdirAll(abDir, 0o700)
+						if err := os.MkdirAll(abDir, 0o700); err != nil {
+							return "", fmt.Errorf("create browser state dir: %w", err)
+						}
 						extraWrite = append(extraWrite, abDir)
 					}
 					if tmp := os.TempDir(); tmp != "" && !isRestrictedSecretPath(tmp, home) {
@@ -433,8 +449,8 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			case "diff":
 				cmdArgs = []string{"diff", "snapshot"}
 			case "open":
-				if _, err := web.ValidateURLWithPolicy(urlStr, allowPrivate, egress); err != nil {
-					if !allowPrivate && strings.Contains(err.Error(), "blocked private") {
+				if _, err := web.ResolveAndValidateURL(ctx, urlStr, allowPrivate, egress); err != nil {
+					if !allowPrivate && (strings.Contains(err.Error(), "blocked private") || strings.Contains(err.Error(), "SSRF protection")) {
 						return "", fmt.Errorf("%w (enable permissions.allow_private_net in Mote config to allow private or loopback browser targets)", err)
 					}
 					return "", err
@@ -659,6 +675,7 @@ func driver(sb *sandbox.Sandbox, binPath, ws string, limit int) runner {
 		cmd.Dir = ws
 		cmd.Env = sandbox.MergeEnvironment(cmd.Env, []string{"AGENT_BROWSER_NO_VERSION_CHECK=1", "AGENT_BROWSER_MAX_SESSIONS=" + strconv.Itoa(limit)})
 		configureBrowserProcess(cmd)
+		cmd.WaitDelay = time.Second
 		stdout, stderr := proc.NewBoundedBuffer(0), proc.NewBoundedBuffer(16384)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
@@ -771,7 +788,7 @@ func sweepStaleBrowserTemp(ws string, maxAge time.Duration) {
 	cutoff := time.Now().Add(-maxAge)
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, ".mote-screen-") && !strings.HasPrefix(name, ".mote-download-") {
+		if !strings.HasPrefix(name, ".mote-screen-") && !strings.HasPrefix(name, ".mote-download-") && !strings.HasPrefix(name, ".mote-upload-") {
 			continue
 		}
 		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {

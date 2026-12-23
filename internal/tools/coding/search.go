@@ -18,6 +18,7 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/dlclark/regexp2"
+	"github.com/zhimoe/mote/internal/proc"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/tools"
 	"github.com/zhimoe/mote/internal/workspace"
@@ -109,7 +110,7 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 				matches++
 				return nil
 			}, doublestar.WithNoFollow(), doublestar.WithFailOnIOErrors())
-			if err != nil && err != fs.SkipAll {
+			if err != nil && !errors.Is(err, fs.SkipAll) {
 				return "", err
 			}
 			if b.Len() == 0 {
@@ -324,6 +325,8 @@ func walkSearch(ctx context.Context, ws string, root *os.Root, target string, vi
 		if err1 == nil && err2 == nil {
 			if _, relErr := workspace.Relative(evalRoot, evalTarget); relErr == nil {
 				cmd := exec.CommandContext(ctx, rg, "--no-config", "--files", "--null")
+				proc.ConfigureGroup(cmd)
+				cmd.WaitDelay = time.Second
 				cmd.Dir = evalTarget
 				out, err := cmd.StdoutPipe()
 				if err != nil {
@@ -332,11 +335,15 @@ func walkSearch(ctx context.Context, ws string, root *os.Root, target string, vi
 				if err := cmd.Start(); err != nil {
 					return err
 				}
+				if attachErr := proc.AttachGroup(cmd); attachErr != nil {
+					_ = attachErr
+				}
+				defer proc.ReleaseGroup(cmd)
 				reader := bufio.NewReader(out)
 				var scanErr error
 				for {
 					name, err := reader.ReadString(0)
-					if err == io.EOF {
+					if errors.Is(err, io.EOF) {
 						break
 					}
 					if err != nil {

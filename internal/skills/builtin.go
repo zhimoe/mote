@@ -3,6 +3,7 @@ package skills
 import (
 	"embed"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,11 +89,25 @@ func materializeBuiltin(dataDir string) string {
 	if _, err := os.Stat(marker); err == nil {
 		return dir
 	}
-	_ = os.RemoveAll(dir)
 	if err := os.Rename(tmp, dir); err != nil {
 		if _, statErr := os.Stat(marker); statErr == nil {
 			return dir
 		}
+		// Only replace an incomplete target directory (missing .ready) by moving it aside first.
+		stale := dir + ".stale." + filepath.Base(tmp)
+		if renameErr := os.Rename(dir, stale); renameErr == nil {
+			if rmErr := os.RemoveAll(stale); rmErr != nil {
+				slog.Debug("remove stale builtin skills dir", "dir", stale, "error", rmErr)
+			}
+			if err2 := os.Rename(tmp, dir); err2 == nil {
+				cleanup = false
+				return dir
+			}
+		}
+		if _, statErr := os.Stat(marker); statErr == nil {
+			return dir
+		}
+		slog.Warn("materialize builtin skills failed", "dir", dir, "error", err)
 		return ""
 	}
 	cleanup = false

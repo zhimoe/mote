@@ -18,7 +18,7 @@ workers; the subprocess transport lives in `mote-sdk/rpc` (Node.js only).
 ```ts
 import { MoteClient } from "mote-sdk";
 
-const client = new MoteClient("http://127.0.0.1:4096", { token: process.env.MOTE_TOKEN });
+const client = new MoteClient({ baseUrl: "http://127.0.0.1:4096", token: process.env.MOTE_TOKEN });
 const session = await client.createSession({ title: "Fix failing tests" });
 
 const result = await client.run(session.id, "Fix the failing test and run go test", {
@@ -109,7 +109,7 @@ when the child exits, and `MoteTimeoutError` when `timeoutMs` elapses.
 ```ts
 import { MoteGatewayClient } from "mote-sdk";
 
-const gateway = new MoteGatewayClient("http://127.0.0.1:8090");
+const gateway = new MoteGatewayClient({ baseUrl: "http://127.0.0.1:8090" });
 await gateway.register({
   email: "ada@example.com",
   password: "correct horse battery",
@@ -139,7 +139,7 @@ token.
 
 | Class | Meaning |
 |---|---|
-| `MoteHTTPError` | Non-2xx HTTP response. Carries `status`, `serverMessage`, `error_code`/`code`, `body`, `requestId`, and `retryAfter`. |
+| `MoteHTTPError` | Non-2xx HTTP response. Carries `status`, `serverMessage`, `code`, `body`, `requestId`, and `retryAfter`. |
 | `MoteRPCError` | JSON-RPC error from `mote rpc`. Carries `rpcCode` and `data`. |
 | `MoteStreamError` | SSE stream ended early, returned invalid data, or required a resync (`resyncRequired`). |
 | `MoteProcessError` | The `mote rpc` child process exited or failed to start. |

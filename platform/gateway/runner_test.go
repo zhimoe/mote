@@ -67,7 +67,7 @@ func TestDockerRunnerProvisionIsolationDestroySnapshotRestore(t *testing.T) {
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
 		"--network", "mote-workers",
 		"-v", "mote-ws-ws-1:/var/lib/mote",
-		"-e", "MOTE_SERVE_TOKEN=secret-worker-token",
+		"-e", "MOTE_SERVE_TOKEN",
 		"-e", "MOTE_DATA_DIR=/var/lib/mote/data",
 		"-e", "MOTE_CONFIG_DIR=/var/lib/mote/config",
 		"--entrypoint", "/bin/sh", "mote:test",
@@ -75,6 +75,9 @@ func TestDockerRunnerProvisionIsolationDestroySnapshotRestore(t *testing.T) {
 		if !slices.Contains(run, want) {
 			t.Errorf("docker run missing %q in %v", want, run)
 		}
+	}
+	if strings.Contains(joined, "secret-worker-token") {
+		t.Errorf("docker run args leaked worker token in argv: %v", run)
 	}
 	if !strings.Contains(joined, "-p\x00127.0.0.1:"+u.Port()+":4096") {
 		t.Errorf("published port not bound to loopback: %v", run)

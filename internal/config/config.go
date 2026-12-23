@@ -344,14 +344,6 @@ func DefaultDataDir() string {
 	return filepath.Join(home, ".local", "share", "mote")
 }
 
-// DefaultBrowserProfileDir returns the persistent Chrome profile directory
-// managed by Mote so agent sessions reuse login state without touching the
-// user's personal Chrome profile.
-func DefaultBrowserProfileDir(dataDir string) string {
-	home, _ := os.UserHomeDir()
-	return BrowserProfileDirForOS(runtime.GOOS, dataDir, os.Getenv("LOCALAPPDATA"), home)
-}
-
 // BrowserProfileDirForOS computes the default persistent Chrome profile path
 // for the given OS and environment directories.
 func BrowserProfileDirForOS(goos, dataDir, localAppData, home string) string {
@@ -727,6 +719,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Agent.MaxSubagentDepth < 0 {
 		return fmt.Errorf("invalid agent.max_subagent_depth %d: must be >= 0", c.Agent.MaxSubagentDepth)
+	}
+	if c.Agent.CompactThreshold < 0 {
+		return fmt.Errorf("invalid agent.compact_threshold %d: must be >= 0", c.Agent.CompactThreshold)
+	}
+	if c.Web.FetchMaxBytes < 0 || c.Web.FetchTimeoutSec < 0 {
+		return errors.New("web fetch limits must be >= 0")
+	}
+	if c.Plugins.MemoryLimitMB < 0 || c.Plugins.TimeoutSec < 0 {
+		return errors.New("plugin resource limits must be >= 0")
 	}
 	return nil
 }

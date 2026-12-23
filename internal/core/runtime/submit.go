@@ -62,9 +62,14 @@ type turnSlot struct {
 	cancel     context.CancelFunc
 }
 
+const maxSubmitIDsPerSession = 256
+
 type submitRecord struct {
 	digest   string
 	decision SubmitDecision
+	err      error
+	done     chan struct{}
+	storedAt time.Time
 }
 
 // SetEventSink registers an optional observer for queue_update events emitted
@@ -233,22 +238,65 @@ func (r *Runtime) SubmitInput(ctx context.Context, in SubmitInput) (SubmitDecisi
 	}
 	in.Mode = mode
 
+	var inflightDone chan struct{}
+	var digest string
+	var committed bool
 	if in.IdempotencyKey != "" {
-		digest := submitDigest(in)
-		r.submitMu.Lock()
-		if r.submitIDs == nil {
-			r.submitIDs = make(map[string]map[string]submitRecord)
-		}
-		if existing, ok := r.submitIDs[in.SessionID][in.IdempotencyKey]; ok {
-			r.submitMu.Unlock()
-			if existing.digest != digest {
-				return SubmitDecision{Outcome: "rejected", Reason: ErrSubmitConflict.Error()}, ErrSubmitConflict
+		digest = submitDigest(in)
+		for {
+			r.submitMu.Lock()
+			if r.submitIDs == nil {
+				r.submitIDs = make(map[string]map[string]submitRecord)
 			}
-			decision := existing.decision
-			decision.Reason = cmp.Or(decision.Reason, "duplicate")
-			return decision, nil
+			if r.submitIDs[in.SessionID] == nil {
+				r.submitIDs[in.SessionID] = make(map[string]submitRecord)
+			}
+			if existing, ok := r.submitIDs[in.SessionID][in.IdempotencyKey]; ok {
+				waitCh := existing.done
+				r.submitMu.Unlock()
+				if waitCh != nil {
+					select {
+					case <-waitCh:
+						continue
+					case <-ctx.Done():
+						return SubmitDecision{Outcome: "rejected", Reason: ctx.Err().Error()}, ctx.Err()
+					}
+				}
+				if existing.digest != digest {
+					return SubmitDecision{Outcome: "rejected", Reason: ErrSubmitConflict.Error()}, ErrSubmitConflict
+				}
+				decision := existing.decision
+				decision.Reason = cmp.Or(decision.Reason, "duplicate")
+				return decision, existing.err
+			}
+			inflightDone = make(chan struct{})
+			r.submitIDs[in.SessionID][in.IdempotencyKey] = submitRecord{
+				digest: digest,
+				done:   inflightDone,
+			}
+			r.submitMu.Unlock()
+			break
 		}
-		r.submitMu.Unlock()
+		defer func() {
+			if !committed && inflightDone != nil {
+				r.submitMu.Lock()
+				if m := r.submitIDs[in.SessionID]; m != nil {
+					if rec, ok := m[in.IdempotencyKey]; ok && rec.done == inflightDone {
+						delete(m, in.IdempotencyKey)
+					}
+				}
+				close(inflightDone)
+				r.submitMu.Unlock()
+			}
+		}()
+	}
+
+	commit := func(decision SubmitDecision, err error) (SubmitDecision, error) {
+		if inflightDone != nil {
+			r.rememberSubmitLocked(in.SessionID, in.IdempotencyKey, digest, decision, err, inflightDone)
+			committed = true
+		}
+		return decision, err
 	}
 
 	activeID, busy, cancelling := r.ActiveTurnInfo(in.SessionID)
@@ -257,9 +305,7 @@ func (r *Runtime) SubmitInput(ctx context.Context, in SubmitInput) (SubmitDecisi
 		if !r.claimTurn(in.SessionID, turnID) {
 			activeID, _, cancelling = r.ActiveTurnInfo(in.SessionID)
 		} else {
-			decision := SubmitDecision{Outcome: "started", TurnID: turnID}
-			r.rememberSubmit(in, decision)
-			return decision, nil
+			return commit(SubmitDecision{Outcome: "started", TurnID: turnID}, nil)
 		}
 	}
 
@@ -267,7 +313,6 @@ func (r *Runtime) SubmitInput(ctx context.Context, in SubmitInput) (SubmitDecisi
 	case SubmitStartOrReject:
 		decision, err := reject("session busy", engine.ErrSessionBusy)
 		decision.TurnID = activeID
-		r.rememberSubmit(in, decision)
 		return decision, err
 	case SubmitStartOrSteer:
 		if in.ExpectedTurnID != "" && activeID != "" && in.ExpectedTurnID != activeID {
@@ -287,32 +332,52 @@ func (r *Runtime) SubmitInput(ctx context.Context, in SubmitInput) (SubmitDecisi
 		if err != nil {
 			return reject(err.Error(), err)
 		}
-		decision := SubmitDecision{Outcome: "steered", TurnID: activeID, QueueID: item.ID}
-		r.rememberSubmit(in, decision)
-		return decision, nil
+		return commit(SubmitDecision{Outcome: "steered", TurnID: activeID, QueueID: item.ID}, nil)
 	case SubmitStartOrQueue:
 		item, err := r.QueueFollowUp(ctx, in.SessionID, text, in.Images)
 		if err != nil {
 			return reject(err.Error(), err)
 		}
-		decision := SubmitDecision{Outcome: "queued", TurnID: activeID, QueueID: item.ID}
-		r.rememberSubmit(in, decision)
-		return decision, nil
+		return commit(SubmitDecision{Outcome: "queued", TurnID: activeID, QueueID: item.ID}, nil)
 	}
 	return reject("unhandled submit mode", errors.New("unhandled submit mode"))
 }
 
-func (r *Runtime) rememberSubmit(in SubmitInput, decision SubmitDecision) {
-	if in.IdempotencyKey == "" {
-		return
-	}
+func (r *Runtime) rememberSubmitLocked(sessionID, key, digest string, decision SubmitDecision, err error, done chan struct{}) {
 	r.submitMu.Lock()
 	defer r.submitMu.Unlock()
 	if r.submitIDs == nil {
 		r.submitIDs = make(map[string]map[string]submitRecord)
 	}
-	if r.submitIDs[in.SessionID] == nil {
-		r.submitIDs[in.SessionID] = make(map[string]submitRecord)
+	m := r.submitIDs[sessionID]
+	if m == nil {
+		m = make(map[string]submitRecord)
+		r.submitIDs[sessionID] = m
 	}
-	r.submitIDs[in.SessionID][in.IdempotencyKey] = submitRecord{digest: submitDigest(in), decision: decision}
+	m[key] = submitRecord{digest: digest, decision: decision, err: err, storedAt: time.Now()}
+	if len(m) > maxSubmitIDsPerSession {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, rec := range m {
+			if rec.done != nil || k == key {
+				continue
+			}
+			if oldestKey == "" || rec.storedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = rec.storedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(m, oldestKey)
+		}
+	}
+	if done != nil {
+		close(done)
+	}
+}
+
+func (r *Runtime) forgetSubmitIDs(sessionID string) {
+	r.submitMu.Lock()
+	delete(r.submitIDs, sessionID)
+	r.submitMu.Unlock()
 }

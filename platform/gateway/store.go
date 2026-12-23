@@ -259,21 +259,6 @@ func (s *Store) UserAuth(ctx context.Context, email string) (User, string, error
 	return u, hash, nil
 }
 
-// GetUser loads one user.
-func (s *Store) GetUser(ctx context.Context, id string) (User, error) {
-	var u User
-	var created int64
-	err := s.db.QueryRowContext(ctx, `SELECT id,email,name,created_at FROM users WHERE id=?`, id).Scan(&u.ID, &u.Email, &u.Name, &created)
-	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, ErrNotFound
-	}
-	if err != nil {
-		return User{}, err
-	}
-	u.CreatedAt = fromNanos(created)
-	return u, nil
-}
-
 // ListMemberships returns all tenant memberships for a user.
 func (s *Store) ListMemberships(ctx context.Context, userID string) ([]Membership, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT m.user_id,m.tenant_id,m.role,u.email,u.name,t.name

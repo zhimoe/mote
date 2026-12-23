@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -261,28 +262,84 @@ func (s *Sandbox) command(ctx context.Context, name string, args ...string) (*ex
 
 	switch st.Backend {
 	case "seatbelt":
+		if err := s.validateWritableRoots(false); err != nil {
+			return nil, err
+		}
 		profile := s.buildSeatbeltProfile(mode)
 		sbArgs := append([]string{"-p", profile, name}, args...)
 		return exec.CommandContext(ctx, "sandbox-exec", sbArgs...), nil
 	case "bwrap":
-		for _, dir := range append([]string{s.Workspace}, s.Cfg.WriteRoots...) {
-			abs, err := filepath.Abs(config.ExpandHome(dir))
-			if err != nil {
-				return nil, err
-			}
-			real, err := filepath.EvalSymlinks(abs)
-			if err != nil {
-				return nil, err
-			}
-			if real == "/" {
-				return nil, fmt.Errorf("cannot mount host root in sandbox")
-			}
+		if err := s.validateWritableRoots(true); err != nil {
+			return nil, err
 		}
 		bwrapArgs := s.buildBwrapArgs(mode, name, args)
 		return exec.CommandContext(ctx, "bwrap", bwrapArgs...), nil
 	default:
 		return nil, fmt.Errorf("unknown sandbox backend %q", st.Backend)
 	}
+}
+
+func (s *Sandbox) validateWritableRoots(requireExist bool) error {
+	var dirs []string
+	if s.Workspace != "" {
+		dirs = append(dirs, s.Workspace)
+	}
+	dirs = append(dirs, s.Cfg.WriteRoots...)
+	dirs = append(dirs, s.writableDirs...)
+	for _, dir := range dirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		abs, err := filepath.Abs(config.ExpandHome(dir))
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(abs) == "/" {
+			return fmt.Errorf("cannot mount host root in sandbox")
+		}
+		real, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			if requireExist {
+				return err
+			}
+			continue
+		}
+		if filepath.Clean(real) == "/" {
+			return fmt.Errorf("cannot mount host root in sandbox")
+		}
+	}
+	return nil
+}
+
+func protectedCredentialPaths(home string) (dirs []string, files []string) {
+	if home != "" {
+		for _, rel := range []string{".ssh", ".aws", ".gnupg", ".kube", ".config/mote"} {
+			dirs = append(dirs, filepath.Join(home, rel))
+		}
+		files = append(files, filepath.Join(home, ".netrc"))
+	}
+	if cfgDir := config.ConfigDir(); cfgDir != "" {
+		if abs, err := filepath.Abs(cfgDir); err == nil {
+			if real, err := filepath.EvalSymlinks(abs); err == nil {
+				abs = real
+			}
+			if !slices.Contains(dirs, abs) {
+				dirs = append(dirs, abs)
+			}
+		}
+	}
+	if dataDir := config.DefaultDataDir(); dataDir != "" {
+		oauthDir := filepath.Join(dataDir, "mcp-oauth")
+		if abs, err := filepath.Abs(oauthDir); err == nil {
+			if real, err := filepath.EvalSymlinks(abs); err == nil {
+				abs = real
+			}
+			if !slices.Contains(dirs, abs) {
+				dirs = append(dirs, abs)
+			}
+		}
+	}
+	return dirs, files
 }
 
 func (s *Sandbox) buildSeatbeltProfile(mode string) string {
@@ -303,6 +360,9 @@ func (s *Sandbox) buildSeatbeltProfile(mode string) string {
 			r := config.ExpandHome(root)
 			if abs, err := filepath.Abs(r); err == nil {
 				fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", abs)
+				if real, err := filepath.EvalSymlinks(abs); err == nil && real != abs {
+					fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", real)
+				}
 			}
 		}
 		for _, dir := range s.writableDirs {
@@ -318,16 +378,25 @@ func (s *Sandbox) buildSeatbeltProfile(mode string) string {
 		writeSeatbeltGitMetadataDenies(&b, s.Workspace)
 	}
 	// Seatbelt applies later matching rules first. Protect credentials even under writable roots.
-	home, _ := os.UserHomeDir()
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil {
+		home = ""
+	}
 	if home != "" {
 		if real, err := filepath.EvalSymlinks(home); err == nil {
 			home = real
 		}
-		for _, secretDir := range []string{".ssh", ".aws", ".gnupg", ".config/mote"} {
-			p := filepath.Join(home, secretDir)
-			fmt.Fprintf(&b, "(deny file-read* (subpath %q))\n", p)
-			fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", p)
-		}
+	}
+	secretDirs, secretFiles := protectedCredentialPaths(home)
+	for _, p := range secretDirs {
+		fmt.Fprintf(&b, "(deny file-read* (subpath %q))\n", p)
+		fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", p)
+	}
+	for _, p := range secretFiles {
+		fmt.Fprintf(&b, "(deny file-read* (literal %q))\n", p)
+		fmt.Fprintf(&b, "(deny file-write* (literal %q))\n", p)
+	}
+	if home != "" {
 		fmt.Fprintf(&b, "(deny file-write* (literal %q))\n", filepath.Join(home, ".gitconfig"))
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", filepath.Join(home, ".config", "git"))
 	}
@@ -396,15 +465,24 @@ func (s *Sandbox) buildBwrapArgs(mode, name string, args []string) []string {
 	if s.Cfg.NoNetwork {
 		out = append(out, "--unshare-net")
 	}
-	if home, err := os.UserHomeDir(); err == nil {
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil {
+		home = ""
+	}
+	if home != "" {
 		if real, err := filepath.EvalSymlinks(home); err == nil {
 			home = real
 		}
-		for _, dir := range []string{".ssh", ".aws", ".gnupg", ".config/mote"} {
-			path := filepath.Join(home, dir)
-			if _, err := os.Stat(path); err == nil {
-				out = append(out, "--tmpfs", path, "--remount-ro", path)
-			}
+	}
+	secretDirs, secretFiles := protectedCredentialPaths(home)
+	for _, path := range secretDirs {
+		if _, err := os.Stat(path); err == nil {
+			out = append(out, "--tmpfs", path, "--remount-ro", path)
+		}
+	}
+	for _, path := range secretFiles {
+		if _, err := os.Stat(path); err == nil {
+			out = append(out, "--ro-bind", "/dev/null", path)
 		}
 	}
 	out = append(out, "--", "prlimit", "--nofile=1024", "--fsize=536870912", "--cpu=600", "--", name)

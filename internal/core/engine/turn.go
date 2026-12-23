@@ -195,6 +195,9 @@ func (e *Engine) ForgetSession(id string) {
 	e.lastReqMu.Lock()
 	delete(e.lastReqAt, id)
 	e.lastReqMu.Unlock()
+	e.compactMu.Lock()
+	delete(e.compactFailures, id)
+	e.compactMu.Unlock()
 	e.policy.ForgetSession(id)
 	e.drainSteer(id)
 }

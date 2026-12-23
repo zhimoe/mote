@@ -5,7 +5,6 @@
 package runtimeenv
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -546,17 +545,39 @@ func runCaptured(ctx context.Context, dir string, env []string, name string, arg
 		cmd.Dir = dir
 	}
 	cmd.Env = append(append([]string{}, os.Environ()...), env...)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	cmd.WaitDelay = time.Second
+	const maxTail = 6 << 10
+	buf := &tailCapture{limit: maxTail}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
 	err := cmd.Run()
-	text := strings.TrimSpace(buf.String())
-	const max = 6 << 10
-	if len(text) > max {
-		text = text[len(text)-max:]
-	}
-	return text, err
+	return strings.TrimSpace(buf.String()), err
 }
+
+type tailCapture struct {
+	limit int
+	data  []byte
+}
+
+func (t *tailCapture) Write(p []byte) (int, error) {
+	n := len(p)
+	if t.limit <= 0 {
+		return n, nil
+	}
+	if len(p) >= t.limit {
+		t.data = append(t.data[:0], p[len(p)-t.limit:]...)
+		return n, nil
+	}
+	t.data = append(t.data, p...)
+	if len(t.data) > t.limit {
+		excess := len(t.data) - t.limit
+		copy(t.data, t.data[excess:])
+		t.data = t.data[:t.limit]
+	}
+	return n, nil
+}
+
+func (t *tailCapture) String() string { return string(t.data) }
 
 func isScriptCommand(name string) bool {
 	low := strings.ToLower(name)

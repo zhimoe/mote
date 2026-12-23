@@ -277,8 +277,8 @@ func (r *Registry) ActivateTurn(ctx context.Context, names ...string) {
 	if v == nil || len(names) == 0 {
 		return
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for _, name := range names {
 		if t := r.deferred[name]; t != nil && Allowed(ctx, name) {
 			if ca, ok := t.(ContextAvailabilityChecker); ok {

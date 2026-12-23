@@ -1,7 +1,7 @@
 // Official Mote TypeScript SDK — universal entry (fetch + SSE).
 // Import MoteRpcClient from `mote-sdk/rpc` for Node.js subprocess embedding.
 
-export const VERSION = "2.0.2";
+export const VERSION = "2.2.0";
 
 export * from "./types.js";
 export * from "./errors.js";

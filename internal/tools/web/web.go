@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -23,11 +24,6 @@ import (
 	"golang.org/x/net/html"
 )
 
-// ValidateURL blocks non-HTTP(S) schemes and private/loopback/metadata IPs unless allowPrivate is true.
-func ValidateURL(rawURL string, allowPrivate bool) (*url.URL, error) {
-	return ValidateURLWithPolicy(rawURL, allowPrivate, nil)
-}
-
 // ValidateURLWithPolicy applies the configured egress host rules and the
 // private-network boundary before a request is sent.
 func ValidateURLWithPolicy(rawURL string, allowPrivate bool, policy *security.EgressPolicy) (*url.URL, error) {
@@ -35,20 +31,106 @@ func ValidateURLWithPolicy(rawURL string, allowPrivate bool, policy *security.Eg
 	if err != nil {
 		return nil, err
 	}
-	host := u.Hostname()
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if !allowPrivate {
-		if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
-			return nil, fmt.Errorf("blocked private host %q", host)
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+			return nil, fmt.Errorf("blocked private host %q", u.Hostname())
 		}
-		if ip := net.ParseIP(host); ip != nil && isBlockedIP(ip) {
-			return nil, fmt.Errorf("blocked private/loopback IP %s", ip.String())
+		if ip := net.ParseIP(host); ip != nil {
+			if isBlockedIP(ip) {
+				return nil, fmt.Errorf("blocked private/loopback IP %s", ip.String())
+			}
+		} else if isNonCanonicalIPv4(host) {
+			return nil, fmt.Errorf("blocked non-canonical IP host %q", u.Hostname())
 		}
 	}
 	return u, nil
 }
 
+// ResolveAndValidateURL validates rawURL against policy and resolves DNS when
+// allowPrivate is false so browser/external callers cannot bypass SSRF guards
+// via DNS records pointing to private or metadata IP addresses.
+func ResolveAndValidateURL(ctx context.Context, rawURL string, allowPrivate bool, policy *security.EgressPolicy) (*url.URL, error) {
+	u, err := ValidateURLWithPolicy(rawURL, allowPrivate, policy)
+	if err != nil || allowPrivate {
+		return u, err
+	}
+	host := strings.TrimSuffix(strings.TrimSpace(u.Hostname()), ".")
+	if net.ParseIP(host) != nil {
+		return u, nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve host %q: %w", host, err)
+	}
+	for _, ipAddr := range ips {
+		if isBlockedIP(ipAddr.IP) {
+			return nil, fmt.Errorf("SSRF protection: host %q resolves to blocked IP %s", host, ipAddr.IP)
+		}
+	}
+	return u, nil
+}
+
+func isNonCanonicalIPv4(host string) bool {
+	if host == "" {
+		return false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
+			if len(p) <= 2 {
+				return false
+			}
+			for _, r := range p[2:] {
+				if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+					return false
+				}
+			}
+			continue
+		}
+		for _, r := range p {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+var (
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	ietfProtoPrefix = netip.MustParsePrefix("192.0.0.0/24")
+	benchPrefix     = netip.MustParsePrefix("198.18.0.0/15")
+	reservedPrefix  = netip.MustParsePrefix("240.0.0.0/4")
+	nat64Prefix     = netip.MustParsePrefix("64:ff9b::/96")
+)
+
 func isBlockedIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	if addr.Is4() {
+		return cgnatPrefix.Contains(addr) || ietfProtoPrefix.Contains(addr) ||
+			benchPrefix.Contains(addr) || reservedPrefix.Contains(addr)
+	}
+	if nat64Prefix.Contains(addr) {
+		raw := addr.As16()
+		embedded := netip.AddrFrom4([4]byte(raw[12:16]))
+		return isBlockedIP(embedded.AsSlice())
+	}
+	return false
 }
 
 func newSafeHTTPClient(timeout time.Duration, allowPrivate bool, policy *security.EgressPolicy) *http.Client {

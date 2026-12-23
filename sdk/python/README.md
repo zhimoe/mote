@@ -15,7 +15,7 @@ python -m pip install './sdk/python[async]'
 ```python
 from mote_sdk import MoteHTTPClient
 
-client = MoteHTTPClient("http://127.0.0.1:4096", token=token)
+client = MoteHTTPClient("http://127.0.0.1:4096", bearer_token=token)
 session = client.create_session("修复失败的测试")
 
 result = client.run(

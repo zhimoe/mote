@@ -80,6 +80,32 @@ type antSSEEvent struct {
 	Usage *struct {
 		OutputTokens int `json:"output_tokens"`
 	} `json:"usage"`
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func appendAntUserBlocks(msgs []antMessage, incoming ...map[string]any) []antMessage {
+	if len(incoming) == 0 {
+		return msgs
+	}
+	if n := len(msgs); n > 0 && msgs[n-1].Role == "user" {
+		switch prev := msgs[n-1].Content.(type) {
+		case []map[string]any:
+			msgs[n-1].Content = append(prev, incoming...)
+		case string:
+			blocks := make([]map[string]any, 0, len(incoming)+1)
+			if prev != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": prev})
+			}
+			msgs[n-1].Content = append(blocks, incoming...)
+		default:
+			msgs[n-1].Content = append([]map[string]any{}, incoming...)
+		}
+		return msgs
+	}
+	return append(msgs, antMessage{Role: "user", Content: incoming})
 }
 
 func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta func(Delta)) (Response, error) {
@@ -88,7 +114,11 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 		switch m.Role {
 		case protocol.RoleUser:
 			if len(m.Images) == 0 {
-				msgs = append(msgs, antMessage{Role: "user", Content: m.Content})
+				if n := len(msgs); n > 0 && msgs[n-1].Role == "user" {
+					msgs = appendAntUserBlocks(msgs, map[string]any{"type": "text", "text": m.Content})
+				} else {
+					msgs = append(msgs, antMessage{Role: "user", Content: m.Content})
+				}
 			} else {
 				blocks := make([]map[string]any, 0, len(m.Images)+1)
 				for _, img := range m.Images {
@@ -104,7 +134,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 				if m.Content != "" {
 					blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
 				}
-				msgs = append(msgs, antMessage{Role: "user", Content: blocks})
+				msgs = appendAntUserBlocks(msgs, blocks...)
 			}
 		case protocol.RoleAssistant:
 			if original, ok := m.Metadata["anthropic_blocks"]; ok {
@@ -150,14 +180,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 				if m.ToolRes.IsError {
 					block["is_error"] = true
 				}
-				// Merge consecutive tool_result blocks into the same user message per Anthropic API rules.
-				if n := len(msgs); n > 0 && msgs[n-1].Role == "user" {
-					if prevBlocks, ok := msgs[n-1].Content.([]map[string]any); ok {
-						msgs[n-1].Content = append(prevBlocks, block)
-						continue
-					}
-				}
-				msgs = append(msgs, antMessage{Role: "user", Content: []map[string]any{block}})
+				msgs = appendAntUserBlocks(msgs, block)
 			}
 		}
 	}
@@ -268,7 +291,6 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 		json               strings.Builder
 	}
 	blocks := make(map[int]*partialBlock)
-	maxIdx := -1
 
 	scanner := bufio.NewScanner(httpResp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -288,7 +310,34 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 		}
 		switch evt.Type {
 		case "error":
-			return Response{}, fmt.Errorf("anthropic stream returned an error event")
+			errType := ""
+			errMsg := "anthropic stream returned an error event"
+			if evt.Error != nil {
+				errType = strings.TrimSpace(evt.Error.Type)
+				if m := strings.TrimSpace(evt.Error.Message); m != "" {
+					errMsg = m
+				}
+			}
+			kind := ErrKindServer
+			status := http.StatusBadGateway
+			switch errType {
+			case "overloaded_error":
+				kind = ErrKindOverloaded
+				status = 529
+			case "rate_limit_error":
+				kind = ErrKindRateLimit
+				status = http.StatusTooManyRequests
+			case "authentication_error", "permission_error":
+				kind = ErrKindAuth
+				status = http.StatusUnauthorized
+			case "invalid_request_error":
+				kind = ErrKindBadRequest
+				status = http.StatusBadRequest
+			}
+			if errType != "" && !strings.Contains(errMsg, errType) {
+				errMsg = errType + ": " + errMsg
+			}
+			return Response{}, &APIError{Provider: "anthropic", StatusCode: status, Kind: kind, Message: errMsg}
 		case "message_start":
 			if evt.Message != nil {
 				usage.InputTokens = evt.Message.Usage.InputTokens
@@ -308,9 +357,6 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 				textBuf.WriteString(evt.ContentBlock.Text)
 				thinkingBuf.WriteString(evt.ContentBlock.Thinking)
 				b.signature.WriteString(evt.ContentBlock.Signature)
-				if evt.Index > maxIdx {
-					maxIdx = evt.Index
-				}
 			}
 		case "content_block_delta":
 			if evt.Delta == nil {
@@ -354,11 +400,8 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 	}
 	var original []map[string]any
 	var toolCalls []protocol.ToolCall
-	for i := 0; i <= maxIdx; i++ {
-		b, ok := blocks[i]
-		if !ok {
-			continue
-		}
+	for _, i := range slices.Sorted(maps.Keys(blocks)) {
+		b := blocks[i]
 		switch b.kind {
 		case "text":
 			original = append(original, map[string]any{"type": "text", "text": b.content.String()})

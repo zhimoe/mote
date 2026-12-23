@@ -716,7 +716,7 @@ class MoteSubprocessClient:
             if msg.get("method") == "ask.request" and "id" in msg:
                 params = msg.get("params") or {}
                 _, on_ask = self._callbacks_for(str(params.get("session_id") or ""))
-                result: dict[str, Any] = {"answer": ""}
+                result: dict[str, Any] = {"cancelled": True}
                 if on_ask is not None:
                     try:
                         value = on_ask(params)

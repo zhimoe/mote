@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/zhimoe/mote/internal/proc"
 	"github.com/zhimoe/mote/internal/protocol"
@@ -37,23 +38,31 @@ func RegisterGitAndPlan(reg *tools.Registry, opts Options) {
 		if !isGitRepo(ws) {
 			return "", fmt.Errorf("not a git repository: %s", ws)
 		}
-		cmd, err := opts.Sandbox.Command(ctx, "git", args...)
+		runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		cmd, err := opts.Sandbox.Command(runCtx, "git", args...)
 		if err != nil {
 			return "", err
 		}
 		proc.ConfigureGroup(cmd)
+		cmd.WaitDelay = time.Second
 		cmd.Dir = ws
 		buf := proc.NewBoundedBuffer(0)
 		cmd.Stdout = buf
 		cmd.Stderr = buf
 		if err = cmd.Start(); err == nil {
-			_ = proc.AttachGroup(cmd)
+			if attachErr := proc.AttachGroup(cmd); attachErr != nil {
+				_ = attachErr
+			}
 			err = cmd.Wait()
+			if killErr := proc.KillGroup(cmd); killErr != nil {
+				_ = killErr
+			}
 			proc.ReleaseGroup(cmd)
 		}
 		out := buf.String()
 		if err != nil {
-			return "", fmt.Errorf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+			return "", fmt.Errorf("git %s: %w\n%s", strings.Join(args, " "), err, out)
 		}
 		return out, nil
 	}

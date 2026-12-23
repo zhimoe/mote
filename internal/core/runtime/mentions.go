@@ -57,10 +57,7 @@ func (r *Runtime) expandMentions(sessionID, prompt string) (string, map[string]a
 				skipped = append(skipped, path+" (total attachment limit)")
 				continue
 			}
-			data = data[:remaining]
-			if cut := validUTF8Cut(data); cut > 0 {
-				data = data[:cut]
-			}
+			data = data[:validUTF8Cut(data[:remaining])]
 			data = append(data, []byte("\n… (truncated: total attachment limit)")...)
 		}
 		total += len(data)
@@ -119,16 +116,12 @@ func (r *Runtime) readMention(root *os.Root, sessionID, mention string) (string,
 			continue
 		}
 		data := img.Data
-		if len(data) > maxMentionFileBytes {
-			if cut := validUTF8Cut(data[:maxMentionFileBytes]); cut > 0 {
-				data = data[:cut]
-			} else {
-				data = data[:maxMentionFileBytes]
-			}
-			data = append(data, []byte("\n… (truncated: 64 KiB file limit)")...)
-		}
 		if isBinary(data) {
 			return rel, nil, "binary file"
+		}
+		if len(data) > maxMentionFileBytes {
+			data = data[:validUTF8Cut(data[:maxMentionFileBytes])]
+			data = append(data, []byte("\n… (truncated: 64 KiB file limit)")...)
 		}
 		text := string(data)
 		if r.Redactor != nil {
@@ -147,10 +140,14 @@ func isBinary(data []byte) bool {
 }
 
 func validUTF8Cut(data []byte) int {
-	for len(data) > 0 && !utf8.Valid(data) {
-		data = data[:len(data)-1]
+	cut := len(data)
+	for cut > 0 && len(data)-cut < utf8.UTFMax && !utf8.Valid(data[:cut]) {
+		cut--
 	}
-	return len(data)
+	if !utf8.Valid(data[:cut]) {
+		return 0
+	}
+	return cut
 }
 
 func mentionAttr(s string) string {

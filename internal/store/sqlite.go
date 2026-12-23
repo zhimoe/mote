@@ -292,15 +292,12 @@ func (s *SQLiteStore) Close() error {
 }
 
 func encodeSessionSettings(settings protocol.SessionSettings) (string, error) {
-	if settings.ThinkingLevel == "" && len(settings.DisabledTools) == 0 && !settings.PlanActive &&
-		settings.PlanPrevMode == "" && settings.PlanDraft == "" && len(settings.PlanItems) == 0 &&
-		!settings.AgentScopeSet && !settings.AgentAllowedSet && len(settings.AgentAllowedTools) == 0 &&
-		settings.AgentMode == "" && !settings.AgentReadOnly && settings.AgentDepth == 0 && !settings.AgentIsolated {
-		return "", nil
-	}
 	data, err := json.Marshal(settings)
 	if err != nil {
 		return "", err
+	}
+	if string(data) == "{}" {
+		return "", nil
 	}
 	return string(data), nil
 }
@@ -685,10 +682,12 @@ func (s *SQLiteStore) SearchBranch(ctx context.Context, sessionID, headID, query
 			shortTerms = append(shortTerms, term)
 		}
 	}
-	sqlQuery := `WITH RECURSIVE chain(id, parent_id, depth) AS (
-		SELECT id, parent_id, 0 FROM messages WHERE id = ? AND session_id = ?
-		UNION
-		SELECT m.id, m.parent_id, chain.depth + 1 FROM messages m JOIN chain ON m.id = chain.parent_id WHERE m.session_id = ?
+	sqlQuery := `WITH RECURSIVE chain(id, parent_id, path, depth) AS (
+		SELECT id, parent_id, ',' || id || ',', 0 FROM messages WHERE id = ? AND session_id = ?
+		UNION ALL
+		SELECT m.id, m.parent_id, chain.path || m.id || ',', chain.depth + 1
+		FROM messages m JOIN chain ON m.id = chain.parent_id
+		WHERE m.session_id = ? AND chain.depth < 100000 AND instr(chain.path, ',' || m.id || ',') = 0
 	)
 	SELECT m.id, m.role, m.content, m.thinking, m.tool_calls_json, m.tool_result_json, m.created_at
 	FROM chain c JOIN messages m ON m.id = c.id WHERE 1=1`

@@ -170,11 +170,6 @@ type Options struct {
 	InitialPrompt string
 }
 
-// Run launches the interactive Bubble Tea v2 Terminal Coding TUI.
-func Run(ctx context.Context, rt *runtime.Runtime, sessionID, approval string) error {
-	return RunWithOptions(ctx, rt, Options{SessionID: sessionID, Approval: approval})
-}
-
 // RunWithOptions launches the TUI with optional initial prompt and session settings.
 func RunWithOptions(ctx context.Context, rt *runtime.Runtime, opts Options) error {
 	restoreConsole := prepareConsole()
@@ -1533,15 +1528,17 @@ func (m *model) startTurnWithOptions(prompt string, opts turnOptions) tea.Cmd {
 		case <-m.ctx.Done():
 		}
 	}
+	sessionID := m.sessionID
+	allowedTools := m.allowedTools()
 	go func() {
 		turnCtx, cancel := context.WithCancel(m.ctx)
 		defer cancel()
-		m.rt.AttachTurnCancel(m.sessionID, turnID, cancel)
+		m.rt.AttachTurnCancel(sessionID, turnID, cancel)
 		released := false
 		release := func() {
 			if !released {
 				released = true
-				m.rt.FinishTurn(m.sessionID, turnID)
+				m.rt.FinishTurn(sessionID, turnID)
 			}
 		}
 		defer release()
@@ -1566,13 +1563,13 @@ func (m *model) startTurnWithOptions(prompt string, opts turnOptions) tea.Cmd {
 			}
 		})
 		trace, err := m.rt.RunTurn(turnCtx, engine.TurnInput{
-			SessionID:      m.sessionID,
+			SessionID:      sessionID,
 			TurnID:         turnID,
 			Prompt:         prompt,
 			Images:         opts.Images,
 			ReadOnly:       opts.ReadOnly,
 			ExpandMentions: opts.ExpandMentions,
-			AllowedTools:   m.allowedTools(),
+			AllowedTools:   allowedTools,
 			ApprovalMode:   opts.ApprovalMode,
 			SystemExtra:    opts.SystemExtra,
 			ApprovalHook:   approvalHook,
@@ -1626,10 +1623,14 @@ func (m *model) runShellEscape(command string) tea.Cmd {
 	started := time.Now()
 	m.turnStarted = started
 	m.refreshViewport(false)
+	if m.shellCancel != nil {
+		m.shellCancel()
+	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.shellCancel = cancel
 	go func() {
 		defer cancel()
+		var streamMu sync.Mutex
 		streams := map[string]*security.Stream{"stdout": m.rt.Redactor.Stream(), "stderr": m.rt.Redactor.Stream()}
 		send := func(text string) {
 			if text != "" {
@@ -1639,10 +1640,26 @@ func (m *model) runShellEscape(command string) tea.Cmd {
 				}
 			}
 		}
-		runCtx := tools.WithOutput(ctx, func(name, text string) { send(streams[name].Push(text)) })
+		runCtx := tools.WithOutput(ctx, func(name, text string) {
+			streamMu.Lock()
+			st := streams[name]
+			if st == nil {
+				st = m.rt.Redactor.Stream()
+				streams[name] = st
+			}
+			out := st.Push(text)
+			streamMu.Unlock()
+			send(out)
+		})
 		out, err := tool.Execute(runCtx, map[string]any{"command": command})
+		streamMu.Lock()
+		flushed := make([]string, 0, len(streams))
 		for _, stream := range streams {
-			send(stream.Flush())
+			flushed = append(flushed, stream.Flush())
+		}
+		streamMu.Unlock()
+		for _, text := range flushed {
+			send(text)
 		}
 		select {
 		case m.evCh <- shellDone{output: out, err: err, idx: idx, dur: time.Since(started)}:

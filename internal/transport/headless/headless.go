@@ -111,8 +111,8 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 	if effectiveMode == "yolo" {
 		// Yolo already allows ordinary file and shell operations in the policy
 		// engine. Remaining approvals (explicit ask rules, sensitive files or
-		// credential commands, browser eval/download, and tainted calls) need a
-		// human and are never auto-approved when headless.
+		// credential commands, and browser eval/download) need a human and are
+		// never auto-approved when headless.
 		approvalHook = protocol.ApprovalHookFunc(func(ctx context.Context, req protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
 			if interactiveHook != nil {
 				return interactiveHook.RequestApproval(ctx, req)
@@ -121,8 +121,6 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 			switch {
 			case strings.HasPrefix(req.Reason, "matched ask rule"):
 				reason = "explicit ask rule requires interactive approval"
-			case strings.HasPrefix(req.Reason, "session consumed untrusted content"):
-				reason = "untrusted content requires interactive approval for execution"
 			case req.ToolName == "browser":
 				reason = "browser action requires interactive approval"
 			}

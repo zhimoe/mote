@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/zhimoe/mote/internal/config"
@@ -29,7 +30,7 @@ func NewEgressPolicy(allow, deny []string) (*EgressPolicy, error) {
 		if err != nil {
 			return nil, fmt.Errorf("egress allowlist: %w", err)
 		}
-		if !slicesContains(p.allow, rule) {
+		if !slices.Contains(p.allow, rule) {
 			p.allow = append(p.allow, rule)
 		}
 	}
@@ -38,20 +39,11 @@ func NewEgressPolicy(allow, deny []string) (*EgressPolicy, error) {
 		if err != nil {
 			return nil, fmt.Errorf("egress denylist: %w", err)
 		}
-		if !slicesContains(p.deny, rule) {
+		if !slices.Contains(p.deny, rule) {
 			p.deny = append(p.deny, rule)
 		}
 	}
 	return p, nil
-}
-
-func slicesContains(items []string, want string) bool {
-	for _, item := range items {
-		if item == want {
-			return true
-		}
-	}
-	return false
 }
 
 // AllowedDomains returns the normalized allowlist for passing to external

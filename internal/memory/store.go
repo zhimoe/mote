@@ -4,9 +4,11 @@ package memory
 
 import (
 	"cmp"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +17,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
+
+	"github.com/gofrs/flock"
 
 	"github.com/zhimoe/mote/internal/config"
 )
@@ -31,10 +36,10 @@ const (
 type Entry struct {
 	ID         string `json:"id"`
 	Text       string `json:"text"`
-	Category   string `json:"category,omitempty"`   // url | preference | workflow | fact
-	Importance int    `json:"importance,omitzero"`  // 1=low, 2=medium, 3=high
+	Category   string `json:"category,omitempty"`  // url | preference | workflow | fact
+	Importance int    `json:"importance,omitzero"` // 1=low, 2=medium, 3=high
 	Enabled    bool   `json:"enabled"`
-	Source     string `json:"source,omitempty"`     // user | agent
+	Source     string `json:"source,omitempty"` // user | agent
 	CreatedAt  int64  `json:"createdAt,omitempty"`
 	UpdatedAt  int64  `json:"updatedAt,omitempty"`
 }
@@ -114,6 +119,25 @@ func readLocked() ([]Entry, error) {
 	return list, nil
 }
 
+func withFileLock(fn func() error) error {
+	fileMu.Lock()
+	defer fileMu.Unlock()
+	path := Path()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	fl := flock.New(path + ".lock")
+	if err := fl.Lock(); err != nil {
+		return err
+	}
+	defer func() {
+		if err := fl.Unlock(); err != nil {
+			slog.Debug("unlock memories lockfile", "error", err)
+		}
+	}()
+	return fn()
+}
+
 func writeLocked(list []Entry) error {
 	if list == nil {
 		list = []Entry{}
@@ -123,7 +147,7 @@ func writeLocked(list []Entry) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(list, "", "  ")
+	data, err := json.Marshal(list, jsontext.WithIndent("  "))
 	if err != nil {
 		return err
 	}
@@ -223,56 +247,57 @@ func Save(in Entry) (Entry, error) {
 	}
 	imp = EffectiveImportance(imp)
 
-	fileMu.Lock()
-	defer fileMu.Unlock()
-	list, err := readLocked()
-	if err != nil {
-		return Entry{}, err
-	}
-	now := time.Now().UnixMilli()
-	targetIdx := -1
-	if id := strings.TrimSpace(in.ID); id != "" {
-		targetIdx = slices.IndexFunc(list, func(e Entry) bool { return e.ID == id })
-	}
-	if targetIdx < 0 {
-		norm := normalizeTextKey(text)
-		targetIdx = slices.IndexFunc(list, func(e Entry) bool {
-			return normalizeTextKey(e.Text) == norm || (cat == "url" && sharesURL(e.Text, text))
-		})
-	}
-
 	var saved Entry
-	if targetIdx >= 0 {
-		existing := list[targetIdx]
-		saved = Entry{
-			ID:         existing.ID,
-			Text:       text,
-			Category:   cat,
-			Importance: max(imp, EffectiveImportance(existing.Importance)),
-			Enabled:    true,
-			Source:     cmp.Or(strings.TrimSpace(in.Source), existing.Source, "agent"),
-			CreatedAt:  cmp.Or(existing.CreatedAt, now),
-			UpdatedAt:  now,
+	err := withFileLock(func() error {
+		list, err := readLocked()
+		if err != nil {
+			return err
 		}
-		if in.Importance > 0 {
-			saved.Importance = imp
+		now := time.Now().UnixMilli()
+		targetIdx := -1
+		if id := strings.TrimSpace(in.ID); id != "" {
+			targetIdx = slices.IndexFunc(list, func(e Entry) bool { return e.ID == id })
 		}
-		list[targetIdx] = saved
-	} else {
-		saved = Entry{
-			ID:         cmp.Or(strings.TrimSpace(in.ID), fmt.Sprintf("mem-%d", now)),
-			Text:       text,
-			Category:   cat,
-			Importance: imp,
-			Enabled:    true,
-			Source:     cmp.Or(strings.TrimSpace(in.Source), "agent"),
-			CreatedAt:  now,
-			UpdatedAt:  now,
+		if targetIdx < 0 {
+			norm := normalizeTextKey(text)
+			targetIdx = slices.IndexFunc(list, func(e Entry) bool {
+				return normalizeTextKey(e.Text) == norm || (cat == "url" && sharesURL(e.Text, text))
+			})
 		}
-		list = append(list, saved)
-	}
-	sortEntries(list)
-	if err := writeLocked(list); err != nil {
+
+		if targetIdx >= 0 {
+			existing := list[targetIdx]
+			saved = Entry{
+				ID:         existing.ID,
+				Text:       text,
+				Category:   cat,
+				Importance: max(imp, EffectiveImportance(existing.Importance)),
+				Enabled:    true,
+				Source:     cmp.Or(strings.TrimSpace(in.Source), existing.Source, "agent"),
+				CreatedAt:  cmp.Or(existing.CreatedAt, now),
+				UpdatedAt:  now,
+			}
+			if in.Importance > 0 {
+				saved.Importance = imp
+			}
+			list[targetIdx] = saved
+		} else {
+			saved = Entry{
+				ID:         cmp.Or(strings.TrimSpace(in.ID), "mem-"+uuid.New().String()),
+				Text:       text,
+				Category:   cat,
+				Importance: imp,
+				Enabled:    true,
+				Source:     cmp.Or(strings.TrimSpace(in.Source), "agent"),
+				CreatedAt:  now,
+				UpdatedAt:  now,
+			}
+			list = append(list, saved)
+		}
+		sortEntries(list)
+		return writeLocked(list)
+	})
+	if err != nil {
 		return Entry{}, err
 	}
 	return saved, nil
@@ -284,18 +309,18 @@ func Delete(id string) error {
 	if id == "" {
 		return errors.New("memory id is required")
 	}
-	fileMu.Lock()
-	defer fileMu.Unlock()
-	list, err := readLocked()
-	if err != nil {
-		return err
-	}
-	idx := slices.IndexFunc(list, func(e Entry) bool { return e.ID == id })
-	if idx < 0 {
-		return fmt.Errorf("memory %q not found", id)
-	}
-	list = slices.Delete(list, idx, idx+1)
-	return writeLocked(list)
+	return withFileLock(func() error {
+		list, err := readLocked()
+		if err != nil {
+			return err
+		}
+		idx := slices.IndexFunc(list, func(e Entry) bool { return e.ID == id })
+		if idx < 0 {
+			return fmt.Errorf("memory %q not found", id)
+		}
+		list = slices.Delete(list, idx, idx+1)
+		return writeLocked(list)
+	})
 }
 
 func importanceLabel(imp int) string {
@@ -319,7 +344,11 @@ func FormatPrompt(maxItems, maxBytes int) string {
 		maxBytes = 4096
 	}
 	list, err := List()
-	if err != nil || len(list) == 0 {
+	if err != nil {
+		slog.Warn("load personal memories failed", "path", Path(), "error", err)
+		return ""
+	}
+	if len(list) == 0 {
 		return ""
 	}
 	var b strings.Builder

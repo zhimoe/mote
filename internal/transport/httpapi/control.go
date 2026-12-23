@@ -47,7 +47,7 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request) bool {
 		writeJSON(w, 429, map[string]string{"error": "rate limit exceeded"})
 		return false
 	}
-	if r.Method == "POST" && !strings.HasSuffix(r.Pattern, "/uploads") {
+	if (r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut) && !strings.HasSuffix(r.Pattern, "/uploads") {
 		limit := int64(1 << 20)
 		if strings.HasSuffix(r.Pattern, "/prompt") {
 			limit = 2 << 20

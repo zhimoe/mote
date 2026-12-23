@@ -700,10 +700,12 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	}
 
 	if e.plugins != nil {
-		e.plugins.RunHooks(turnCtx, "stop", map[string]any{
+		hookCtx, stopHook := context.WithTimeout(context.WithoutCancel(turnCtx), 5*time.Second)
+		e.plugins.RunHooks(hookCtx, "stop", map[string]any{
 			"session_id":  sess.ID,
 			"stop_reason": string(trace.StopReason),
 		})
+		stopHook()
 	}
 	if !validOutput {
 		return e.finishTurn(turnCtx, trace, send, fmt.Errorf("no valid schema output: %s", trace.StopReason))

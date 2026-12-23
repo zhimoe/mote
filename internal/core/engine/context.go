@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -382,7 +383,11 @@ func (e *Engine) restoreRecentActiveFiles(sessionID string, msgs []protocol.Mess
 	if err != nil {
 		return ""
 	}
-	defer func() { _ = root.Close() }()
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			slog.Debug("close active-file root", "error", closeErr)
+		}
+	}()
 
 	var sections []string
 	for _, rel := range candidates {

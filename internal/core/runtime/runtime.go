@@ -190,8 +190,10 @@ func (r *Runtime) DeleteSession(ctx context.Context, id string) error {
 	}
 	for _, child := range children {
 		r.Engine.ForgetSession(child)
+		r.forgetSubmitIDs(child)
 	}
 	r.Engine.ForgetSession(id)
+	r.forgetSubmitIDs(id)
 	return nil
 }
 
@@ -468,6 +470,8 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	r.mu.RLock()
 	ws := r.Config.Workspace
 	skillsDirs := slices.Clone(r.Config.SkillsDirs)
+	disabledSkills := slices.Clone(r.Config.DisabledSkills)
+	dataDir := r.Config.DataDir
 	trusted := r.Trusted
 	pluginsEnabled := !r.disableTools && r.Config.Plugins.Enabled
 	hasMCP := !r.disableTools && !r.disableMCP && len(r.Config.MCPServers) > 0
@@ -484,7 +488,7 @@ func (r *Runtime) Reload(ctx context.Context) error {
 			}
 		}
 	}
-	newSkills := skills.DiscoverWithDisabled(ws, skillsDirs, trusted, r.Config.DisabledSkills, r.Config.DataDir)
+	newSkills := skills.DiscoverWithDisabled(ws, skillsDirs, trusted, disabledSkills, dataDir)
 	newCmds := instructions.LoadCustomCommands(ws, trusted)
 	newSubagents := instructions.LoadSubagentProfiles(ws, trusted)
 
@@ -535,10 +539,11 @@ func (r *Runtime) RefreshSkills() {
 	r.mu.RLock()
 	ws := r.Config.Workspace
 	dirs := slices.Clone(r.Config.SkillsDirs)
+	disabledSkills := slices.Clone(r.Config.DisabledSkills)
 	trusted := r.Trusted
 	dataDir := r.Config.DataDir
 	r.mu.RUnlock()
-	next := skills.DiscoverWithDisabled(ws, dirs, trusted, r.Config.DisabledSkills, dataDir)
+	next := skills.DiscoverWithDisabled(ws, dirs, trusted, disabledSkills, dataDir)
 	r.mu.Lock()
 	r.Skills = next
 	r.mu.Unlock()

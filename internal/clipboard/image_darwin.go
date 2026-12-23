@@ -5,6 +5,7 @@ package clipboard
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -27,9 +28,17 @@ func Read(ctx context.Context) (Image, error) {
 		return Image{}, err
 	}
 	defer func() { _ = os.Remove(path) }()
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return Image{}, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, MaxImageBytes+1))
+	closeErr := f.Close()
+	if err != nil {
+		return Image{}, err
+	}
+	if closeErr != nil {
+		return Image{}, closeErr
 	}
 	return validate(data)
 }
@@ -44,7 +53,6 @@ func appleScriptImage(ctx context.Context) (string, error) {
 		_ = os.Remove(path)
 		return "", err
 	}
-	_ = os.Remove(path)
 	script := fmt.Sprintf(`set pngData to the clipboard as «class PNGf»
 set outFile to open for access POSIX file "%s" with write permission
 set eof outFile to 0

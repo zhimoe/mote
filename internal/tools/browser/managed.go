@@ -106,8 +106,10 @@ func acquire(ctx context.Context, dir string, cfg config.WebToolsConfig, nested 
 	if err != nil {
 		return nil, "", err
 	}
-	if ok, err := p.use.TryRLock(); !ok || err != nil {
-		return nil, "", fmt.Errorf("cannot lease browser profile: %v", err)
+	if ok, err := p.use.TryRLock(); err != nil {
+		return nil, "", fmt.Errorf("cannot lease browser profile: %w", err)
+	} else if !ok {
+		return nil, "", errors.New("cannot lease browser profile: busy")
 	}
 	return p, endpoint, nil
 }

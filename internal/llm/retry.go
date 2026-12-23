@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrorKind classifies LLM HTTP/API failures for retry & recovery decisions.
@@ -46,7 +47,11 @@ func (e *APIError) Retryable() bool {
 func ClassifyHTTPStatus(provider string, status int, hdr http.Header, body string) *APIError {
 	msg := strings.TrimSpace(body)
 	if len(msg) > 512 {
-		msg = msg[:512] + "..."
+		cut := 512
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "..."
 	}
 	lower := strings.ToLower(msg)
 	kind := ErrKindServer
@@ -152,7 +157,12 @@ func (r *RetryProvider) Stream(ctx context.Context, req Request, onDelta func(De
 		}
 
 		if delay <= 0 {
-			delay = min(baseDelay<<attempt, maxDelay)
+			shift := min(attempt, 30)
+			if baseDelay > maxDelay>>shift {
+				delay = maxDelay
+			} else {
+				delay = min(baseDelay<<shift, maxDelay)
+			}
 			// Add +/- 20% jitter.
 			jitter := time.Duration(float64(delay) * (0.8 + rand.Float64()*0.4))
 			delay = jitter

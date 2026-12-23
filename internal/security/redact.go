@@ -7,14 +7,19 @@ import (
 	"sync"
 )
 
-var secretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`sk-ant-[A-Za-z0-9\-_]{16,}`),
-	regexp.MustCompile(`sk-[A-Za-z0-9\-_]{20,}`),
-	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
-	regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*`),
-	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`),
+type secretPattern struct {
+	re          *regexp.Regexp
+	replacement string
+}
+
+var secretPatterns = []secretPattern{
+	{re: regexp.MustCompile(`sk-ant-[A-Za-z0-9\-_]{16,}`), replacement: "[REDACTED]"},
+	{re: regexp.MustCompile(`sk-[A-Za-z0-9\-_]{20,}`), replacement: "[REDACTED]"},
+	{re: regexp.MustCompile(`AKIA[0-9A-Z]{16}`), replacement: "[REDACTED]"},
+	{re: regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`), replacement: "[REDACTED]"},
+	{re: regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`), replacement: "[REDACTED]"},
+	{re: regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*`), replacement: "${1}[REDACTED]"},
+	{re: regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`), replacement: "[REDACTED]"},
 }
 
 // Redactor scrubs known secret values and common credential patterns from text and maps.
@@ -54,12 +59,8 @@ func (r *Redactor) RedactString(s string) (string, bool) {
 	}
 	r.mu.RUnlock()
 
-	for i, pat := range secretPatterns {
-		if i == 5 { // Bearer token keeps prefix
-			s = pat.ReplaceAllString(s, "${1}[REDACTED]")
-		} else {
-			s = pat.ReplaceAllString(s, "[REDACTED]")
-		}
+	for _, pat := range secretPatterns {
+		s = pat.re.ReplaceAllString(s, pat.replacement)
 	}
 	return s, s != orig
 }

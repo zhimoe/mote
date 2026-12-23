@@ -135,11 +135,24 @@ func (b *Bus) CloseSession(sessionID string, deleteFn func() error) error {
 	return nil
 }
 
-// Clear drops all tracked brokers (called during server shutdown).
+// Clear drops all tracked brokers and closes subscriber channels (called during server shutdown).
 func (b *Bus) Clear() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	sessions := make([]*Session, 0, len(b.sessions))
+	for _, s := range b.sessions {
+		sessions = append(sessions, s)
+	}
 	clear(b.sessions)
+	b.mu.Unlock()
+	for _, s := range sessions {
+		s.mu.Lock()
+		s.closed = true
+		for ch := range s.subs {
+			close(ch)
+		}
+		clear(s.subs)
+		s.mu.Unlock()
+	}
 }
 
 // ErrSessionBusy indicates a session currently has an active turn.
@@ -254,8 +267,8 @@ func (s *Session) PublishLocked(ev protocol.Event) protocol.Event {
 			s.draft.WriteString(text)
 		}
 	}
-	s.lastSeq++
-	ev.Seq = s.lastSeq
+	nextSeq := s.lastSeq + 1
+	ev.Seq = nextSeq
 	if ev.ID == "" {
 		ev.ID = uuid.New().String()
 	}
@@ -266,9 +279,12 @@ func (s *Session) PublishLocked(ev protocol.Event) protocol.Event {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.store.AppendEvent(ctx, ev); err != nil {
 			slog.Error("append event", "session_id", s.sid, "error", err)
+			cancel()
+			return ev
 		}
 		cancel()
 	}
+	s.lastSeq = nextSeq
 	limit := s.maxRing
 	if limit <= 0 {
 		limit = DefaultRingSize

@@ -168,6 +168,7 @@ if [ "$NEED_BUMP" -eq 1 ]; then
   VERSION="$VERSION" perl -pi -e 's/^const Version = "[^"]*"/const Version = "$ENV{VERSION}"/' internal/version/version.go
   VERSION="$VERSION" perl -pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/' sdk/python/pyproject.toml
   VERSION="$VERSION" perl -pi -e 's/^__version__ = "[^"]*"/__version__ = "$ENV{VERSION}"/' sdk/python/mote_sdk/__init__.py
+  VERSION="$VERSION" perl -pi -e 's/^export const VERSION = "[^"]*";/export const VERSION = "$ENV{VERSION}";/' sdk/typescript/src/index.ts
   VERSION="$VERSION" node -e '
     const fs = require("fs");
     const v = process.env.VERSION;
@@ -187,6 +188,7 @@ if [ "$NEED_BUMP" -eq 1 ]; then
     "internal/version/version.go:$(sed -n 's/^const Version = "\([^"]*\)"$/\1/p' internal/version/version.go)" \
     "sdk/python/pyproject.toml:$(sed -n 's/^version = "\([^"]*\)"$/\1/p' sdk/python/pyproject.toml)" \
     "sdk/python/mote_sdk/__init__.py:$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' sdk/python/mote_sdk/__init__.py)" \
+    "sdk/typescript/src/index.ts:$(sed -n 's/^export const VERSION = "\([^"]*\)";$/\1/p' sdk/typescript/src/index.ts)" \
     "sdk/typescript/package.json:$(node -e 'console.log(JSON.parse(require("fs").readFileSync("sdk/typescript/package.json","utf8")).version)')" \
     "sdk/typescript/package-lock.json:$(node -e 'const l=JSON.parse(require("fs").readFileSync("sdk/typescript/package-lock.json","utf8")); console.log(l.packages && l.packages[""] ? l.packages[""].version : "")')"; do
     [ "${pair#*:}" = "$VERSION" ] || die "failed to update version in ${pair%%:*}"

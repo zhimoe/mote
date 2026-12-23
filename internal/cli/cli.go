@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -472,6 +473,7 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		Addr:              ln.Addr().String(),
 		Handler:           apiSrv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	shutdownDone := make(chan struct{})
@@ -482,7 +484,11 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		if err := apiSrv.Shutdown(shutCtx); err != nil {
 			fmt.Fprintf(stderr, "runtime shutdown: %v\n", err)
 		}
-		_ = httpSrv.Shutdown(shutCtx)
+		httpShutCtx, httpCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer httpCancel()
+		if err := httpSrv.Shutdown(httpShutCtx); err != nil {
+			slog.Warn("http server shutdown", "error", err)
+		}
 	})
 
 	if *printReady {
@@ -507,7 +513,7 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	if !stopShutdown() {
 		<-shutdownDone
 	}
-	if err != nil && err != http.ErrServerClosed {
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(stderr, "serve error: %v\n", err)
 		return 1
 	}

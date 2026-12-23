@@ -8,7 +8,9 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/zhimoe/mote/internal/protocol"
@@ -324,7 +326,6 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 		args strings.Builder
 	}
 	tcByIndex := make(map[int]*partialTC)
-	maxTCIdx := -1
 
 	scanner := bufio.NewScanner(httpResp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -373,9 +374,6 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 					ptc = &partialTC{}
 					tcByIndex[tc.Index] = ptc
 				}
-				if tc.Index > maxTCIdx {
-					maxTCIdx = tc.Index
-				}
 				if tc.ID != "" {
 					ptc.id = tc.ID
 				}
@@ -396,11 +394,8 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 		return Response{}, fmt.Errorf("incomplete openai stream: missing stop reason")
 	}
 	var toolCalls []protocol.ToolCall
-	for i := 0; i <= maxTCIdx; i++ {
-		ptc, ok := tcByIndex[i]
-		if !ok {
-			continue
-		}
+	for _, i := range slices.Sorted(maps.Keys(tcByIndex)) {
+		ptc := tcByIndex[i]
 		rawArgs := strings.TrimSpace(ptc.args.String())
 		parsed := make(map[string]any)
 		if rawArgs != "" {

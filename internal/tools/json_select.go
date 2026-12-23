@@ -295,10 +295,11 @@ func splitTopLevel(s string, sep byte) ([]string, bool) {
 	bracketDepth, braceDepth := 0, 0
 	var quote byte
 	start := 0
-	for i := range len(s) {
+	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if quote != 0 {
 			if c == '\\' && i+1 < len(s) {
+				i++
 				continue
 			}
 			if c == quote {
@@ -340,10 +341,11 @@ func splitTopLevel(s string, sep byte) ([]string, bool) {
 func cutTopLevel(s string, sep byte) (string, string, bool) {
 	bracketDepth, braceDepth := 0, 0
 	var quote byte
-	for i := range len(s) {
+	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if quote != 0 {
 			if c == '\\' && i+1 < len(s) {
+				i++
 				continue
 			}
 			if c == quote {

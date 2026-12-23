@@ -98,7 +98,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	conn, cancel := context.WithCancel(ctx)
 	defer cancel()
 	sc := bufio.NewScanner(s.in)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
 	var wg sync.WaitGroup
 	for sc.Scan() {
 		if ctx.Err() != nil {
@@ -253,17 +253,21 @@ func (s *Server) handle(ctx context.Context, req rpcFrame) {
 			return
 		}
 		approvalHook := protocol.ApprovalHookFunc(func(aCtx context.Context, aReq protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
+			toolCall := map[string]any{
+				"toolCallId": aReq.ID,
+				"title":      aReq.ToolName,
+				"kind":       aReq.RiskLevel,
+				"rawInput":   aReq.Args,
+				"diff":       aReq.Diff,
+				"reason":     aReq.Reason,
+				"provenance": aReq.Provenance,
+			}
+			if s.rt.Redactor != nil {
+				toolCall = s.rt.Redactor.RedactMap(toolCall)
+			}
 			resp, err := s.callClient(aCtx, "session/request_permission", map[string]any{
 				"sessionId": sid,
-				"toolCall": map[string]any{
-					"toolCallId": aReq.ID,
-					"title":      aReq.ToolName,
-					"kind":       aReq.RiskLevel,
-					"rawInput":   aReq.Args,
-					"diff":       aReq.Diff,
-					"reason":     aReq.Reason,
-					"provenance": aReq.Provenance,
-				},
+				"toolCall":  toolCall,
 				"options": []map[string]string{
 					{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
 					{"optionId": "allow_always", "name": "Allow identical arguments this session", "kind": "allow_always"},

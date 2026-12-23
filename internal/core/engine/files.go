@@ -255,7 +255,7 @@ func (e *Engine) PreviewRewind(ctx context.Context, sessionID, targetMsgID strin
 	var steps []protocol.FileSnapshot
 	for i := len(snaps) - 1; i >= 0; i-- {
 		sn := snaps[i]
-		if sn.Pending || !undoMsgIDs[sn.MessageID] {
+		if !undoMsgIDs[sn.MessageID] {
 			continue
 		}
 		steps = append(steps, sn)
@@ -381,7 +381,24 @@ func (e *Engine) ApplyReviewed(ctx context.Context, sid string, batch []workspac
 			e.recordAudit(ctx, sid, "", "tool", "close_workspace", "error", protocol.RiskRead, err.Error(), nil)
 		}
 	}()
-	return e.Journal(ctx, sid, batch, func() error { return workspace.ApplyBatch(ctx, root, batch, nil) })
+	if err := e.Journal(ctx, sid, batch, func() error { return workspace.ApplyBatch(ctx, root, batch, nil) }); err != nil {
+		return err
+	}
+	if cache := e.FileState(sid); cache != nil {
+		now := time.Now().UTC()
+		for _, c := range batch {
+			if c.After.Exists {
+				modTime := now
+				if info, statErr := root.Lstat(c.Path); statErr == nil {
+					modTime = info.ModTime()
+				}
+				cache.RecordWrite(c.Path, c.After.Data, modTime)
+			} else {
+				cache.RecordDelete(c.Path)
+			}
+		}
+	}
+	return nil
 }
 
 // ApplyInstructionDraft anchors a local edit even in a brand-new session.

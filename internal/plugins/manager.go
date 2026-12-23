@@ -145,6 +145,14 @@ func (m *Manager) LoadAll() []PluginInfo {
 // LoadFile compiles and initializes a single .js or .ts plugin in an isolated MoeJS runtime.
 func (m *Manager) LoadFile(path string) PluginInfo {
 	name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	const maxPluginBytes = 2 << 20
+	info, err := os.Stat(path)
+	if err != nil {
+		return PluginInfo{Name: name, Path: path, Error: err.Error()}
+	}
+	if info.Size() > maxPluginBytes {
+		return PluginInfo{Name: name, Path: path, Error: fmt.Sprintf("plugin file exceeds %d bytes limit", maxPluginBytes)}
+	}
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return PluginInfo{Name: name, Path: path, Error: err.Error()}

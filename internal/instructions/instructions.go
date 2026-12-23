@@ -23,18 +23,20 @@ type CustomCommand struct {
 	Path        string `json:"path"`
 }
 
-// Expand substitutes $ARGUMENTS and $1..$9 in the command prompt template.
+// Expand substitutes $ARGUMENTS and $1..$9 in a single pass so argument values
+// containing "$1".."$9" are never double-substituted.
 func (c CustomCommand) Expand(rawArgs string) string {
-	out := strings.ReplaceAll(c.Prompt, "$ARGUMENTS", rawArgs)
 	fields := strings.Fields(rawArgs)
+	pairs := make([]string, 0, 20)
+	pairs = append(pairs, "$ARGUMENTS", rawArgs)
 	for i := range 9 {
 		val := ""
 		if i < len(fields) {
 			val = fields[i]
 		}
-		out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i+1), val)
+		pairs = append(pairs, fmt.Sprintf("$%d", i+1), val)
 	}
-	return out
+	return strings.NewReplacer(pairs...).Replace(c.Prompt)
 }
 
 // SubagentProfile defines a named subagent role and its tool/permission constraints.

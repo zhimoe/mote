@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"hash/maphash"
 	"io"
 	"log/slog"
@@ -30,18 +31,37 @@ type Config struct {
 	SignedTTL           time.Duration
 }
 
+type authRateLimiter struct {
+	mu       sync.Mutex
+	windowAt time.Time
+	count    int
+}
+
+func (l *authRateLimiter) allow(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.windowAt.IsZero() || now.Sub(l.windowAt) >= time.Second {
+		l.windowAt = now
+		l.count = 0
+	}
+	l.count++
+	return l.count <= 20
+}
+
 // Server is the multi-tenant gateway HTTP handler.
 type Server struct {
-	promptLocks [256]sync.Mutex
-	fileLocks   [256]sync.Mutex
-	lockSeed    maphash.Seed
-	cfg         Config
-	store       *Store
-	objects     ObjectStore
-	runner      Runner
-	signer      *SignedURLs
-	httpClient  *http.Client
-	now         func() time.Time
+	promptLocks  [256]sync.Mutex
+	fileLocks    [256]sync.Mutex
+	lockSeed     maphash.Seed
+	cfg          Config
+	store        *Store
+	objects      ObjectStore
+	runner       Runner
+	signer       *SignedURLs
+	httpClient   *http.Client
+	promptClient *http.Client
+	authRate     authRateLimiter
+	now          func() time.Time
 }
 
 // NewServer constructs a gateway server.
@@ -72,13 +92,21 @@ func NewServer(store *Store, objects ObjectStore, runner Runner, cfg Config) (*S
 	if err != nil {
 		return nil, err
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
 	transport.MaxIdleConnsPerHost = 16
+	promptTransport := transport.Clone()
 	transport.ResponseHeaderTimeout = 60 * time.Second
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Server{
 		lockSeed: maphash.MakeSeed(), cfg: cfg, store: store, objects: objects, runner: runner, signer: signer,
-		httpClient: &http.Client{Transport: transport},
-		now:        time.Now,
+		httpClient:   &http.Client{Transport: transport, CheckRedirect: noRedirect},
+		promptClient: &http.Client{Transport: promptTransport, CheckRedirect: noRedirect},
+		now:          time.Now,
 	}, nil
 }
 
@@ -88,8 +116,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
-	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
-	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/auth/register", s.limitAuth(s.handleRegister))
+	mux.HandleFunc("POST /api/auth/login", s.limitAuth(s.handleLogin))
 	mux.HandleFunc("POST /api/auth/logout", s.auth(s.handleLogout))
 	mux.HandleFunc("GET /api/auth/me", s.auth(s.handleMe))
 
@@ -122,7 +150,23 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/workspaces/{wid}/asks/{id}", s.auth(s.handleAskProxy))
 
 	s.fileRoutes(mux)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) limitAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authRate.allow(s.now()) {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many authentication attempts")
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) workerURL(ws Workspace, path string) string {
@@ -130,11 +174,20 @@ func (s *Server) workerURL(ws Workspace, path string) string {
 }
 
 func (s *Server) callWorker(r *http.Request, ws Workspace, method, path string, body []byte, headers http.Header) (*http.Response, error) {
+	return s.callWorkerWithClient(s.httpClient, r, ws, method, path, body, headers)
+}
+
+func (s *Server) callWorkerWithClient(client *http.Client, r *http.Request, ws Workspace, method, path string, body []byte, headers http.Header) (*http.Response, error) {
+	target := s.workerURL(ws, path)
+	parsed, err := url.Parse(target)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, errors.New("invalid worker url")
+	}
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(r.Context(), method, s.workerURL(ws, path), reader)
+	req, err := http.NewRequestWithContext(r.Context(), method, target, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +198,17 @@ func (s *Server) callWorker(r *http.Request, ws Workspace, method, path string, 
 			req.Header.Add(key, v)
 		}
 	}
-	return s.httpClient.Do(req)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			slog.Debug("close redirected worker response", "error", closeErr)
+		}
+		return nil, fmt.Errorf("worker returned unexpected redirect %d", resp.StatusCode)
+	}
+	return resp, nil
 }
 
 func workerSessionPath(sid, suffix string) string {
@@ -162,7 +225,9 @@ func copyWorkerResponse(w http.ResponseWriter, resp *http.Response) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if _, err := io.Copy(w, io.LimitReader(resp.Body, 32<<20)); err != nil {
+		slog.Debug("copy worker response", "error", err)
+	}
 }
 
 func readBodyLimited(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, *APIError) {
@@ -687,8 +752,16 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	resp, err := s.callWorker(r, ws, http.MethodPost, workerSessionPath(rec.ID, "/prompt"), body, forwardedHeaders(r))
-	if charged && (err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300) {
+	resp, err := s.callWorkerWithClient(s.promptClient, r, ws, http.MethodPost, workerSessionPath(rec.ID, "/prompt"), body, forwardedHeaders(r))
+	shouldRefund := false
+	if charged {
+		if resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+			shouldRefund = true
+		} else if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			shouldRefund = true
+		}
+	}
+	if shouldRefund {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer cancel()
 		if e := s.store.refundPrompt(ctx, charge); e != nil {

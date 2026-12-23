@@ -61,7 +61,7 @@ func NewPolicyEngine(workspace string, cfg config.PermissionsConfig) *PolicyEngi
 	}
 	mode, err := config.ParsePermissionMode(cfg.Mode)
 	if err != nil {
-		mode = "auto"
+		mode = "plan"
 	}
 	protected := make([]string, 0, len(cfg.ProtectedPaths))
 	for _, p := range cfg.ProtectedPaths {
@@ -236,7 +236,7 @@ func (p *PolicyEngine) EvaluateModeDetailed(mode, sessionID, toolName, riskLevel
 	}
 	normalized, err := config.ParsePermissionMode(mode)
 	if err != nil {
-		normalized = "auto"
+		return DecisionDeny, "invalid permission mode", provenance("invalid_mode", "", mode)
 	}
 	mode = normalized
 
@@ -467,8 +467,11 @@ func policyPath(path string) string {
 }
 
 func (p *PolicyEngine) isInsideWorkspace(target string) bool {
-	if target == "" || p.workspace == "" {
+	if target == "" {
 		return true
+	}
+	if p.workspace == "" {
+		return false
 	}
 	lexical := config.ExpandHome(target)
 	if !filepath.IsAbs(lexical) {
@@ -511,7 +514,7 @@ func extractPathArgs(args map[string]any) []string {
 			}
 		}
 	}
-	if args["action"] == "screenshot" {
+	if action, _ := args["action"].(string); action == "screenshot" || action == "download" || action == "upload" {
 		if path, ok := args["value"].(string); ok {
 			paths = append(paths, path)
 		}
@@ -529,6 +532,13 @@ func extractPathArgs(args map[string]any) []string {
 // isDangerousShellCommand reports catastrophic commands that are denied in all
 // modes, regardless of approval or session grants.
 func isDangerousShellCommand(cmd string) (string, bool) {
+	return isDangerousShellCommandDepth(cmd, 0)
+}
+
+func isDangerousShellCommandDepth(cmd string, depth int) (string, bool) {
+	if depth > 4 || strings.TrimSpace(cmd) == "" {
+		return "", false
+	}
 	lower := strings.ToLower(cmd)
 	for _, bad := range dangerousShellSubstrings {
 		if strings.Contains(lower, bad) {
@@ -543,6 +553,21 @@ func isDangerousShellCommand(cmd string) (string, bool) {
 		fields := strings.Fields(seg)
 		if len(fields) >= 2 && (fields[0] == "format" || strings.HasSuffix(fields[0], "format.com")) {
 			return "format", true
+		}
+	}
+	for _, stmt := range splitShellStatements(lexShellCommand(cmd)) {
+		i := skipCommandWrappers(stmt)
+		if i >= len(stmt) {
+			continue
+		}
+		if code, ok := shellInlineCode(stmt[i:]); ok {
+			if why, bad := isDangerousShellCommandDepth(code, depth+1); bad {
+				return why, true
+			}
+		} else if commandBase(stmt[i]) == "eval" && i+1 < len(stmt) {
+			if why, bad := isDangerousShellCommandDepth(strings.Join(stmt[i+1:], " "), depth+1); bad {
+				return why, true
+			}
 		}
 	}
 	return "", false

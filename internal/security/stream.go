@@ -30,10 +30,19 @@ func (s *Stream) Push(chunk string) string {
 	if loc := openToken.FindStringIndex(raw); loc != nil {
 		cut = loc[0]
 	}
-	if i := strings.LastIndex(raw, "-----BEGIN "); i >= 0 && !strings.Contains(raw[i:], "-----END ") {
-		cut = min(cut, i)
-	} else if i >= 0 && !strings.Contains(raw[strings.LastIndex(raw, "-----END "):], "PRIVATE KEY-----") {
-		cut = min(cut, i)
+	if i := strings.LastIndex(raw, "-----BEGIN "); i >= 0 {
+		tail := raw[i:]
+		hdrLine, _, hasNL := strings.Cut(tail, "\n")
+		if !hasNL {
+			if _, afterBegin, ok := strings.Cut(hdrLine, "-----BEGIN "); ok && (!strings.Contains(afterBegin, "-----") || strings.Contains(hdrLine, "PRIVATE KEY")) {
+				cut = min(cut, i)
+			}
+		} else if strings.Contains(hdrLine, "PRIVATE KEY-----") {
+			endIdx := strings.LastIndex(tail, "-----END ")
+			if endIdx < 0 || !strings.Contains(tail[endIdx:], "PRIVATE KEY-----") {
+				cut = min(cut, i)
+			}
+		}
 	}
 	// Only test prefixes ending at the right edge, including partial configured secrets.
 	hold := func(key string, fold bool) {
@@ -56,7 +65,7 @@ func (s *Stream) Push(chunk string) string {
 	if cut < len(raw) {
 		// Never cut through an already complete match.
 		for _, pattern := range secretPatterns {
-			for _, loc := range pattern.FindAllStringIndex(raw, -1) {
+			for _, loc := range pattern.re.FindAllStringIndex(raw, -1) {
 				if loc[0] < cut && cut < loc[1] {
 					cut = loc[0]
 				}

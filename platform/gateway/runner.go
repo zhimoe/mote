@@ -107,11 +107,15 @@ func NewDockerRunner(cfg DockerConfig) (*DockerRunner, error) {
 }
 
 func (r *DockerRunner) docker(ctx context.Context, args ...string) ([]byte, error) {
+	return r.dockerWithEnv(ctx, nil, args...)
+}
+
+func (r *DockerRunner) dockerWithEnv(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
 	if r.run != nil {
 		return r.run(ctx, args...)
 	}
 	cmd := exec.CommandContext(ctx, r.cfg.Binary, args...)
-	cmd.Env = append(os.Environ(), "DOCKER_CLI_HINTS=false")
+	cmd.Env = append(append(os.Environ(), "DOCKER_CLI_HINTS=false"), extraEnv...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		text := strings.TrimSpace(string(out))
@@ -181,7 +185,7 @@ func (r *DockerRunner) containerArgs(spec WorkerSpec, port int, name, volume str
 		"--network", r.cfg.Network,
 		"-p", fmt.Sprintf("%s:%d:4096", r.cfg.HostBind, port),
 		"-v", volume + ":/var/lib/mote",
-		"-e", "MOTE_SERVE_TOKEN=" + spec.Token,
+		"-e", "MOTE_SERVE_TOKEN",
 		"-e", "MOTE_DATA_DIR=/var/lib/mote/data",
 		"-e", "MOTE_CONFIG_DIR=/var/lib/mote/config",
 		"--entrypoint", "/bin/sh",
@@ -213,7 +217,7 @@ func (r *DockerRunner) Provision(ctx context.Context, spec WorkerSpec) (WorkerIn
 		_ = r.destroyVolume(ctx, volume)
 		return WorkerInstance{}, err
 	}
-	out, err := r.docker(ctx, args...)
+	out, err := r.dockerWithEnv(ctx, []string{"MOTE_SERVE_TOKEN=" + spec.Token}, args...)
 	if err != nil {
 		_ = r.destroyVolume(ctx, volume)
 		return WorkerInstance{}, err
@@ -336,7 +340,10 @@ func WaitReady(ctx context.Context, baseURL string, timeout time.Duration) error
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout:       2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	url := strings.TrimRight(baseURL, "/") + "/readyz"
 	var lastErr error
 	for {

@@ -227,31 +227,44 @@ func (r *Runtime) ResolveAgent(ctx context.Context, parent, id, key string, merg
 		return errors.New("read-only session")
 	}
 	r.agentMu.Lock()
-	defer r.agentMu.Unlock()
 	tree, err := r.agentTreeLocked(ctx, parent, id)
 	if err != nil {
+		r.agentMu.Unlock()
 		return err
 	}
+	scope, hadScope := r.agentScopes[id]
 	batch, _, digest := tree.review()
 	if key != digest {
+		r.agentMu.Unlock()
 		return errors.New("review is stale; inspect the latest changes")
 	}
 	if merge && len(batch) > 0 {
 		for _, c := range batch {
 			rel, err := workspace.Relative(tree.parent, c.Path)
 			if err != nil {
+				r.agentMu.Unlock()
 				return err
 			}
 			if decision, reason := r.Policy.Evaluate(parent, "merge_agent", protocol.RiskWrite, map[string]any{"path": rel}); decision == security.DecisionDeny {
+				r.agentMu.Unlock()
 				return errors.New(reason)
 			}
 		}
+	}
+	delete(r.agentScopes, id)
+	r.agentMu.Unlock()
+
+	if merge && len(batch) > 0 {
 		if err := r.Engine.ApplyReviewed(ctx, parent, batch); err != nil {
+			if hadScope {
+				r.agentMu.Lock()
+				r.agentScopes[id] = scope
+				r.agentMu.Unlock()
+			}
 			return err
 		}
 	}
 	r.Shells.CloseSession(id)
-	delete(r.agentScopes, id)
 	if err := tree.remove(); err != nil {
 		return fmt.Errorf("decision applied; worktree cleanup failed at %s: %w", tree.dir, err)
 	}

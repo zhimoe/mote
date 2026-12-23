@@ -190,14 +190,73 @@ type LoginOptions struct {
 	Client   *http.Client
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func validateOAuthEndpointURL(rawURL string, allowLoopbackHTTP bool) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid OAuth URL %q: %w", rawURL, err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("OAuth URL %q missing host", rawURL)
+	}
+	loopback := isLoopbackHost(host)
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if !loopback || !allowLoopbackHTTP {
+			return fmt.Errorf("OAuth endpoint %q must use https", rawURL)
+		}
+	default:
+		return fmt.Errorf("OAuth endpoint %q uses unsupported scheme %q", rawURL, u.Scheme)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("OAuth endpoint %q targets blocked IP %s", rawURL, ip)
+		}
+		if !allowLoopbackHTTP && (ip.IsLoopback() || ip.IsPrivate()) {
+			return fmt.Errorf("OAuth endpoint %q targets blocked private IP %s", rawURL, ip)
+		}
+	}
+	return nil
+}
+
 func oauthHTTPClient(c *http.Client) *http.Client {
 	if c != nil {
 		return c
 	}
-	return &http.Client{Timeout: 20 * time.Second}
+	return &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			allowLoop := len(via) > 0 && isLoopbackHost(via[0].URL.Hostname())
+			if err := validateOAuthEndpointURL(req.URL.String(), allowLoop); err != nil {
+				return err
+			}
+			if len(via) > 0 && originFromParsed(req.URL) != originFromParsed(via[0].URL) {
+				req.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
 }
 
 func fetchOAuthJSON(ctx context.Context, client *http.Client, method, rawURL string, body []byte) (int, http.Header, []byte, error) {
+	if err := validateOAuthEndpointURL(rawURL, true); err != nil {
+		return 0, nil, nil, err
+	}
 	var reader io.Reader
 	if body != nil {
 		reader = strings.NewReader(string(body))
@@ -597,7 +656,13 @@ func callbackListener(redirectURL string) (net.Listener, string, string, error) 
 		if err != nil {
 			return nil, "", "", err
 		}
-		host = u.Hostname()
+		if u.Scheme != "" && !strings.EqualFold(u.Scheme, "http") {
+			return nil, "", "", fmt.Errorf("OAuth callback redirect_uri must use http scheme, got %q", u.Scheme)
+		}
+		host = cmp.Or(u.Hostname(), "127.0.0.1")
+		if !isLoopbackHost(host) {
+			return nil, "", "", fmt.Errorf("OAuth callback host %q must be loopback", host)
+		}
 		path = cmp.Or(u.Path, "/callback")
 		if p := u.Port(); p != "" {
 			port = p
@@ -607,12 +672,14 @@ func callbackListener(redirectURL string) (net.Listener, string, string, error) 
 	if err != nil {
 		return nil, "", "", err
 	}
-	actualPort := ln.Addr().(*net.TCPAddr).Port
-	displayHost := host
-	if displayHost == "::1" {
-		displayHost = "[::1]"
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		if closeErr := ln.Close(); closeErr != nil {
+			return nil, "", "", fmt.Errorf("unexpected OAuth listener addr %T (close: %w)", ln.Addr(), closeErr)
+		}
+		return nil, "", "", fmt.Errorf("unexpected OAuth listener addr %T", ln.Addr())
 	}
-	redirect := "http://" + net.JoinHostPort(displayHost, strconv.Itoa(actualPort)) + path
+	redirect := "http://" + net.JoinHostPort(host, strconv.Itoa(tcpAddr.Port)) + path
 	return ln, redirect, path, nil
 }
 
@@ -839,6 +906,7 @@ func revokeOAuthToken(ctx context.Context, client *http.Client, cred OAuthCreden
 type oauthTransport struct {
 	name     string
 	resource string
+	origin   string
 	store    *OAuthStore
 	headers  map[string]string
 	base     http.RoundTripper
@@ -854,8 +922,12 @@ func newOAuthTransport(name string, cfg config.MCPServerConfig, store *OAuthStor
 	if err != nil {
 		return nil, err
 	}
+	parsed, err := url.Parse(resource)
+	if err != nil {
+		return nil, err
+	}
 	return &oauthTransport{
-		name: name, resource: resource, store: store,
+		name: name, resource: resource, origin: originFromParsed(parsed), store: store,
 		headers: cfg.Headers, base: http.DefaultTransport,
 		client: oauthHTTPClient(nil),
 	}, nil
@@ -904,6 +976,9 @@ func (t *oauthTransport) applyHeaders(req *http.Request, token string) {
 }
 
 func (t *oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.origin != "" && req.URL != nil && originFromParsed(req.URL) != t.origin {
+		return nil, fmt.Errorf("refusing cross-origin MCP OAuth request to %s", originFromParsed(req.URL))
+	}
 	cred, err := t.credential(req.Context())
 	if err != nil {
 		return nil, err
@@ -914,8 +989,13 @@ func (t *oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
 		return resp, err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	_ = resp.Body.Close()
+	if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)); copyErr != nil {
+		// Best-effort drain before retry.
+		_ = copyErr
+	}
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		_ = closeErr
+	}
 	t.mu.Lock()
 	refreshed, refreshErr := t.credentialLocked(req.Context(), true)
 	t.mu.Unlock()

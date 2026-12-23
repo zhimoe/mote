@@ -46,10 +46,16 @@ func skipCommandWrappers(toks []string) int {
 	i := 0
 	for i < len(toks) {
 		t := toks[i]
-		if slices.Contains([]string{"sudo", "env", "command", "nohup", "exec"}, commandBase(t)) {
+		base := commandBase(t)
+		switch base {
+		case "sudo", "env", "command", "nohup", "exec", "time", "setsid", "builtin":
 			i++
 			// Skip wrapper flags (e.g. `sudo -u root`, `env -i`) and KEY=VAL assignments.
 			for i < len(toks) {
+				if toks[i] == "--" {
+					i++
+					break
+				}
 				if strings.HasPrefix(toks[i], "-") {
 					flag := toks[i]
 					i++
@@ -60,6 +66,43 @@ func skipCommandWrappers(toks []string) int {
 					i++
 				} else {
 					break
+				}
+			}
+			continue
+		case "timeout":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				flag := toks[i]
+				i++
+				if slices.Contains([]string{"-s", "--signal", "-k", "--kill-after"}, flag) && i < len(toks) {
+					i++
+				}
+			}
+			// Skip the duration positional argument.
+			if i < len(toks) {
+				i++
+			}
+			continue
+		case "nice":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				flag := toks[i]
+				i++
+				if flag == "-n" && i < len(toks) {
+					i++
+				}
+			}
+			continue
+		case "ionice", "stdbuf", "xargs":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				flag := toks[i]
+				i++
+				if flag == "--" {
+					break
+				}
+				if slices.Contains([]string{"-c", "-n", "-p", "-P", "-u", "-i", "-o", "-e", "-I", "-J", "-L", "-s", "-d", "-E"}, flag) && i < len(toks) {
+					i++
 				}
 			}
 			continue
@@ -179,12 +222,34 @@ func hasDestructiveGit(norm string) (string, bool) {
 // operations. Auto mode asks before running them; plan mode blocks them,
 // and yolo skips the prompt unless an explicit rule or sensitive check matches.
 func classifyDestructiveCommand(cmd string) (string, bool) {
+	return classifyDestructiveCommandDepth(cmd, 0)
+}
+
+func classifyDestructiveCommandDepth(cmd string, depth int) (string, bool) {
+	if depth > 4 || strings.TrimSpace(cmd) == "" {
+		return "", false
+	}
 	norm := normalizeCommandForCheck(cmd)
 	if hasDestructiveRm(norm) {
 		return "recursive forced deletion of root or home directory", true
 	}
 	if why, dangerous := hasDestructiveGit(norm); dangerous {
 		return why, true
+	}
+	for _, stmt := range splitShellStatements(lexShellCommand(cmd)) {
+		i := skipCommandWrappers(stmt)
+		if i >= len(stmt) {
+			continue
+		}
+		if code, ok := shellInlineCode(stmt[i:]); ok {
+			if why, dangerous := classifyDestructiveCommandDepth(code, depth+1); dangerous {
+				return why, true
+			}
+		} else if commandBase(stmt[i]) == "eval" && i+1 < len(stmt) {
+			if why, dangerous := classifyDestructiveCommandDepth(strings.Join(stmt[i+1:], " "), depth+1); dangerous {
+				return why, true
+			}
+		}
 	}
 	return "", false
 }
@@ -577,6 +642,16 @@ func classifyProtectedGitCommandDepth(cmd string, depth int) (string, bool) {
 			}
 			continue
 		}
+		if commandBase(stmt[i]) == "eval" && i+1 < len(stmt) {
+			joined := strings.Join(stmt[i+1:], " ")
+			if why, matched := classifyProtectedGitCommandDepth(joined, depth+1); matched {
+				return why, true
+			}
+			if gitMetadataWordPattern.MatchString(joined) {
+				return "shell eval references protected Git metadata", true
+			}
+			continue
+		}
 		if why, matched := mutatingCommandTouchesGit(stmt, i); matched {
 			return why, true
 		}
@@ -598,6 +673,7 @@ var credentialCommandPatterns = []struct {
 }{
 	{"mcp-auth.json", "command accesses stored MCP OAuth tokens (`mcp-auth.json`)"},
 	{"mcp-credentials", "command accesses stored MCP OAuth credentials (`mcp-credentials`)"},
+	{"mcp-oauth", "command accesses stored MCP OAuth credentials (`mcp-oauth`)"},
 	{"auth.json", "command accesses stored API credentials (`auth.json`)"},
 	{"/.ssh/id_", "command accesses private SSH keys"},
 	{"id_rsa", "command accesses private SSH key (`id_rsa`)"},
@@ -640,6 +716,17 @@ func sensitivePathReason(abs string) (string, bool) {
 				return "modifies protected agent credential or configuration store (" + base + ")", true
 			}
 		}
+	}
+	if dataDir := config.DefaultDataDir(); dataDir != "" {
+		if absDir, err := filepath.Abs(dataDir); err == nil {
+			dataDir = resolveCanonicalPath("", absDir)
+		}
+		if isPathWithinDir(filepath.Join(dataDir, "mcp-oauth"), abs) {
+			return "modifies protected MCP OAuth credential store (" + base + ")", true
+		}
+	}
+	if strings.Contains(slash, "/mcp-oauth/") {
+		return "modifies protected MCP OAuth credential store (" + base + ")", true
 	}
 	if strings.Contains(slash, "/.ssh/") || slices.Contains([]string{"id_rsa", "id_ed25519", "authorized_keys"}, base) {
 		return "touches SSH key or configuration (" + base + ")", true
@@ -751,7 +838,7 @@ func classifyShellTaintRiskDepth(cmd string, sandboxNoNetwork bool, depth int) (
 	}
 	norm := normalizeCommandForCheck(cmd)
 	for _, secretMarker := range []string{
-		"/.ssh", "/.aws", "/.gnupg", "/.kube", ".netrc", ".npmrc", ".pypirc",
+		"/.ssh", "/.aws", "/.gnupg", "/.kube", ".netrc", ".npmrc", ".pypirc", "mcp-oauth",
 		"/etc/shadow", "find-generic-password", "find-internet-password",
 	} {
 		if strings.Contains(norm, secretMarker) {
@@ -798,6 +885,9 @@ func classifyShellTaintRiskDepth(cmd string, sandboxNoNetwork bool, depth int) (
 				return why, true
 			}
 			continue
+		}
+		if commandBase(stmt[i]) == "eval" {
+			return "command uses dynamic shell eval", true
 		}
 		if sandboxNoNetwork {
 			continue

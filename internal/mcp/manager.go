@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"slices"
 	"strings"
@@ -127,6 +128,19 @@ func (m *Manager) connectOne(ctx context.Context, name string, cfg config.MCPSer
 	var stdioCmd *exec.Cmd
 	switch strings.ToLower(cmp.Or(cfg.Transport, "stdio")) {
 	case "http", "streamable-http", "sse":
+		var expectedOrigin string
+		if parsed, parseErr := url.Parse(cfg.URL); parseErr == nil {
+			expectedOrigin = originFromParsed(parsed)
+		}
+		sameOriginRedirect := func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if expectedOrigin != "" && originFromParsed(req.URL) != expectedOrigin {
+				return fmt.Errorf("refusing cross-origin MCP redirect to %s", originFromParsed(req.URL))
+			}
+			return nil
+		}
 		var httpClient *http.Client
 		if cfg.OAuth != nil && cfg.OAuth.Enabled {
 			authTransport, err := newOAuthTransport(name, cfg, m.oauth)
@@ -139,10 +153,11 @@ func (m *Manager) connectOne(ctx context.Context, name string, cfg config.MCPSer
 				}
 				return m.recordFailure(name, cfg, err)
 			}
-			httpClient = &http.Client{Transport: authTransport}
+			httpClient = &http.Client{Transport: authTransport, CheckRedirect: sameOriginRedirect}
 		} else {
 			httpClient = &http.Client{
-				Transport: headerRoundTripper{base: http.DefaultTransport, headers: cfg.Headers},
+				Transport:     headerRoundTripper{base: http.DefaultTransport, headers: cfg.Headers, origin: expectedOrigin},
+				CheckRedirect: sameOriginRedirect,
 			}
 		}
 		transport = &mcpsdk.StreamableClientTransport{
@@ -161,7 +176,11 @@ func (m *Manager) connectOne(ctx context.Context, name string, cfg config.MCPSer
 			return m.recordFailure(name, cfg, err)
 		}
 		proc.ConfigureGroup(cmd)
-		cmd.Env = append(sandbox.Environment(), formatEnv(cfg.Env)...)
+		baseEnv := cmd.Env
+		if len(baseEnv) == 0 {
+			baseEnv = sandbox.Environment()
+		}
+		cmd.Env = sandbox.MergeEnvironment(baseEnv, formatEnv(cfg.Env))
 		stdioCmd = cmd
 		transport = &mcpsdk.CommandTransport{Command: cmd}
 	}
@@ -231,7 +250,7 @@ func (m *Manager) connectOne(ctx context.Context, name string, cfg config.MCPSer
 		ms.tools = append(ms.tools, ft)
 	}
 	if err := m.registry.ReplaceExtensions(nil, ms.tools, cfg.Deferred); err != nil {
-		_ = session.Close()
+		ms.retire()
 		return m.recordFailure(name, cfg, err)
 	}
 
@@ -333,9 +352,14 @@ func (ms *managedServer) retire() {
 	defer ms.gate.Unlock()
 	ms.retired = true
 	if ms.session != nil {
-		_ = ms.session.Close()
+		if err := ms.session.Close(); err != nil {
+			slog.Debug("close mcp session", "server", ms.name, "error", err)
+		}
 	}
 	if ms.cmd != nil {
+		if err := proc.KillGroup(ms.cmd); err != nil {
+			slog.Debug("kill mcp process group", "server", ms.name, "error", err)
+		}
 		proc.ReleaseGroup(ms.cmd)
 	}
 }
@@ -476,12 +500,15 @@ func formatEnv(env map[string]string) []string {
 type headerRoundTripper struct {
 	base    http.RoundTripper
 	headers map[string]string
+	origin  string
 }
 
 func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	for k, v := range h.headers {
-		clone.Header.Set(k, v)
+	if h.origin == "" || (req.URL != nil && originFromParsed(req.URL) == h.origin) {
+		for k, v := range h.headers {
+			clone.Header.Set(k, v)
+		}
 	}
 	return h.base.RoundTrip(clone)
 }

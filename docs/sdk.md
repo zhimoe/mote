@@ -153,7 +153,7 @@ npm install ./sdk/typescript
 ```ts
 import { MoteClient } from "mote-sdk";
 
-const client = new MoteClient("http://127.0.0.1:4096", { token });
+const client = new MoteClient({ baseUrl: "http://127.0.0.1:4096", token });
 const session = await client.createSession({ title: "修复失败的测试" });
 
 const result = await client.run(session.id, "修复失败的测试并运行 go test", {
@@ -195,7 +195,7 @@ try {
 ```ts
 import { MoteGatewayClient } from "mote-sdk";
 
-const gateway = new MoteGatewayClient("http://127.0.0.1:8090");
+const gateway = new MoteGatewayClient({ baseUrl: "http://127.0.0.1:8090" });
 await gateway.register({ email, password, name: "Ada", tenantName: "Acme" });
 const workspace = await gateway.createWorkspace(tenantId, { name: "acme" });
 const session = await gateway.createSession(workspace.id, { title: "Weekly report" });

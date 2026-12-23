@@ -90,6 +90,7 @@ export async function* streamEventEndpoint(endpoint: EventStreamEndpoint): Async
             }
             if (typeof event.seq === "number") lastEventId = String(event.seq);
             else if (message.id !== undefined) lastEventId = message.id;
+            attempt = 0;
             yield event;
           }
           if (!controller.signal.aborted && reconnectOpt) {

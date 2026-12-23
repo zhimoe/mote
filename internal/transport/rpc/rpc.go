@@ -553,7 +553,10 @@ func (s *Server) runTurnLoop(ctx context.Context, sid, prompt, outputSchema stri
 			return lastTrace, err
 		}
 		next, ok, popErr := s.rt.PopFollowUp(ctx, sid)
-		if popErr != nil || !ok {
+		if popErr != nil {
+			return lastTrace, popErr
+		}
+		if !ok {
 			return lastTrace, nil
 		}
 		s.publishEvent(sid, protocol.Event{
@@ -674,6 +677,9 @@ func (s *Server) runSingleTurn(ctx context.Context, sid, prompt, outputSchema st
 		resp, err := s.callClient(aCtx, "ask.request", payload)
 		if err != nil {
 			return protocol.AskResponse{Cancelled: true}, err
+		}
+		if resp.Error != nil {
+			return protocol.AskResponse{Cancelled: true}, nil
 		}
 		return parseAskClientResult(resp.Result), nil
 	})

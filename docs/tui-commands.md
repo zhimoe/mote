@@ -26,7 +26,7 @@
 | 模式 | 行为 |
 |---|---|
 | `auto` | 默认。自动放行读、工作区内写、系统临时目录新建文件和普通 Shell 命令（含 `&&`、管道、`cd`、`sed`、解释器脚本）；写入工作区外已有路径、敏感文件、破坏性命令、凭据访问和显式 ask 规则需要审批；`.git` 元数据写入硬拒绝。 |
-| `yolo` | 跳过常规文件和命令审批；显式 deny/ask、protected path、`.git` 元数据硬拒绝（`.git/config`、`.git/hooks` 等）、危险命令黑名单、敏感文件与凭据访问命令、`browser eval/download` 仍拦截或要求确认，消费不可信输出后的执行/外部工具调用也重新要求审批。 |
+| `yolo` | 跳过常规文件和命令审批（也不对不可信输出后的调用重新审批）；显式 deny/ask、protected path、`.git` 元数据硬拒绝（`.git/config`、`.git/hooks` 等）、危险命令黑名单、敏感文件与凭据访问命令、`browser eval/download` 仍拦截或要求确认。 |
 | `plan` | 只读边界：写和执行直接拒绝。由 `/plan`、`/review` 进入，`/plan off` 或 `/plan approve` 恢复到进入前的 `auto` 或 `yolo`。 |
 
 不保留别名：`auto-edit`、`read-only`、`full-auto` 等旧名会报 invalid mode。模式随会话保存。用 `mote tui --session ID` 启动会加载当前分支。显式传入 `--approval` 会更新该会话模式，已处于 plan 的会话需先用 `/plan off` 退出。计划草稿、任务清单和进入计划前的权限模式也会按会话保存，重启或切换回来后可继续查看和退出到原模式。

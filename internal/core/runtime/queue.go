@@ -44,8 +44,8 @@ func (r *Runtime) QueueSteer(ctx context.Context, sessionID, text string) (proto
 // QueueFollowUp enqueues a prompt to execute automatically after the current turn finishes.
 func (r *Runtime) QueueFollowUp(ctx context.Context, sessionID, text string, images []protocol.ImageAttachment) (protocol.QueuedPrompt, error) {
 	text = strings.TrimSpace(text)
-	if text == "" {
-		return protocol.QueuedPrompt{}, errors.New("prompt text is required")
+	if text == "" && len(images) == 0 {
+		return protocol.QueuedPrompt{}, errors.New("prompt text or image is required")
 	}
 	sess, err := r.Store.GetSession(ctx, sessionID)
 	if err != nil {

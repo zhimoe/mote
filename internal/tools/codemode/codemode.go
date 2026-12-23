@@ -56,8 +56,14 @@ func Register(reg *tools.Registry, invoker ToolInvoker, memoryLimitMB int64) {
 				DisableDynamicCode: true,
 			})
 
+			const maxLogBytes = 256 << 10
 			var logs []string
+			logBytes := 0
+			logTruncated := false
 			_ = rt.SetGlobal("print", moejs.NativeFunc(func(_ *moejs.Realm, _ moejs.Value, fnArgs []moejs.Value) (moejs.Value, error) {
+				if logTruncated {
+					return moejs.Undefined(), nil
+				}
 				parts := make([]string, 0, len(fnArgs))
 				for _, a := range fnArgs {
 					gv, err := rt.ToGo(a)
@@ -67,7 +73,19 @@ func Register(reg *tools.Registry, invoker ToolInvoker, memoryLimitMB int64) {
 						parts = append(parts, fmt.Sprint(gv))
 					}
 				}
-				logs = append(logs, strings.Join(parts, " "))
+				line := strings.Join(parts, " ")
+				if logBytes+len(line) > maxLogBytes {
+					rem := max(maxLogBytes-logBytes, 0)
+					if rem > 0 {
+						logs = append(logs, line[:rem])
+					}
+					logs = append(logs, "... (codemode print output truncated at 256 KiB)")
+					logBytes = maxLogBytes
+					logTruncated = true
+					return moejs.Undefined(), nil
+				}
+				logs = append(logs, line)
+				logBytes += len(line)
 				return moejs.Undefined(), nil
 			}))
 

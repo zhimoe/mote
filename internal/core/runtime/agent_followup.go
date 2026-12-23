@@ -161,6 +161,12 @@ func (r *Runtime) SendAgent(ctx context.Context, parentID, id, message string, a
 	if !ok {
 		return errors.New("parallel subagent limit reached")
 	}
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
 	scope.mode = narrowerMode(scope.mode, mode, sess.PermissionMode)
 	scope.allowed = intersectTools(intersectTools(scope.allowed, allowed), prof.AllowedTools)
 	scope.readOnly = scope.readOnly || prof.ReadOnly || tc.readOnly || scope.tree == nil
@@ -170,6 +176,7 @@ func (r *Runtime) SendAgent(ctx context.Context, parentID, id, message string, a
 	}); err != nil {
 		return err
 	}
+	r.agentScopes[id] = scope
 	in := engine.TurnInput{
 		SessionID: id, Prompt: message, Model: sess.Model, SystemExtra: prof.SystemPrompt,
 		MaxTurns: cmp.Or(prof.MaxTurns, 15), Depth: scope.depth,
@@ -179,5 +186,6 @@ func (r *Runtime) SendAgent(ctx context.Context, parentID, id, message string, a
 		scope.tree.bind(&in)
 	}
 	r.startAgentLocked(scope.budget, in, release)
+	started = true
 	return nil
 }

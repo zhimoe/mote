@@ -88,8 +88,8 @@ func TestCustomToolFilterSchema(t *testing.T) {
 	reg.Activate(tools.WithScope(t.Context(), "s-filter", nil), "mcp_lookup")
 
 	_, err = eng.RunTurn(t.Context(), TurnInput{
-		SessionID: "s-filter",
-		Prompt:    "with mcp",
+		SessionID:    "s-filter",
+		Prompt:       "with mcp",
 		AllowedTools: []string{"read", "mcp_lookup"},
 	}, nil)
 	if err != nil {

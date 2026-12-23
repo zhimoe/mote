@@ -209,7 +209,6 @@ func (r *Runtime) setDefaultThinkingLevel(level string) (string, error) {
 	provName, model := r.Engine.SessionModel("")
 	r.mu.RLock()
 	prof := r.Config.Profiles[provName]
-	creds := r.Credentials
 	r.mu.RUnlock()
 	kind := prof.Provider
 	if kind == "" {
@@ -228,10 +227,10 @@ func (r *Runtime) setDefaultThinkingLevel(level string) (string, error) {
 	r.mu.Lock()
 	r.Config.Profiles[provName] = prof
 	var next *config.Credentials
-	if creds != nil {
+	if r.Credentials != nil {
 		next = &config.Credentials{
-			DefaultProvider: creds.DefaultProvider,
-			Providers:       maps.Clone(creds.Providers),
+			DefaultProvider: r.Credentials.DefaultProvider,
+			Providers:       maps.Clone(r.Credentials.Providers),
 		}
 		if entry, ok := next.Providers[provName]; ok {
 			entry.ReasoningEffort = level

@@ -2,11 +2,18 @@ version: "2"
 # Pair with --new-from-rev. The full lint job still covers its existing baseline.
 linters:
   default: none
-  enable: [errcheck]
+  enable:
+    - bodyclose
+    - errcheck
+    - errorlint
+    - forcetypeassert
+    - nilerr
+    - rowserrcheck
+    - sqlclosecheck
   settings:
     errcheck:
       check-blank: true
   exclusions:
     rules:
       - path: _test\.go$
-        linters: [errcheck]
+        linters: [bodyclose, errcheck, forcetypeassert]

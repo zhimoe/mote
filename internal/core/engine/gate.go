@@ -234,16 +234,39 @@ func (e *Engine) ExecuteToolGate(
 	}
 
 	if tc.Name == "run_command" && send != nil {
+		var streamMu sync.Mutex
+		streamClosed := false
 		streams := map[string]*security.Stream{"stdout": e.redactor.Stream(), "stderr": e.redactor.Stream()}
 		publish := func(channel, text string) {
 			if text != "" {
 				send(protocol.EventToolOutputDelta, map[string]any{"call_id": tc.ID, "stream": channel, "text": text})
 			}
 		}
-		ctx = tools.WithOutput(ctx, func(channel, text string) { publish(channel, streams[channel].Push(text)) })
+		ctx = tools.WithOutput(ctx, func(channel, text string) {
+			streamMu.Lock()
+			if streamClosed {
+				streamMu.Unlock()
+				return
+			}
+			st := streams[channel]
+			if st == nil {
+				st = e.redactor.Stream()
+				streams[channel] = st
+			}
+			out := st.Push(text)
+			streamMu.Unlock()
+			publish(channel, out)
+		})
 		defer func() {
+			streamMu.Lock()
+			streamClosed = true
+			flushed := make(map[string]string, len(streams))
 			for channel, stream := range streams {
-				publish(channel, stream.Flush())
+				flushed[channel] = stream.Flush()
+			}
+			streamMu.Unlock()
+			for channel, text := range flushed {
+				publish(channel, text)
 			}
 		}()
 	}

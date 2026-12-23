@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,14 @@ import (
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
+	if _, err := s.rt.Store.GetSession(r.Context(), sid); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load session"})
+		return
+	}
 	_, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
