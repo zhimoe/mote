@@ -37,6 +37,7 @@ const (
 )
 
 type entry struct {
+	id         uint64
 	kind       entryKind
 	text       string
 	title      string
@@ -526,12 +527,14 @@ func (e *entry) renderLines(width int, showThoughts bool) []string {
 			label += fmt.Sprintf(" (%d %s)", lineCount, noun)
 		}
 		icon := "✧"
+		headerStyle := thoughtStyle
 		if e.expanded {
 			icon = "✦"
+			headerStyle = brandStyle
 		}
-		base := "  " + thoughtStyle.Render(icon+" "+label)
+		base := "  " + headerStyle.Render(icon+" "+label)
 		if e.expanded {
-			out := []string{appendHint(base, "Ctrl+O to collapse", width)}
+			out := []string{appendHint(base, "click / Ctrl+O to collapse", width)}
 			out = append(out, blockLines(e.text, width, 2, mutedStyle, borderStyle, false, 120)...)
 			return out
 		}
@@ -721,32 +724,335 @@ func toolGroupExpanded(entries []entry) bool {
 	return false
 }
 
-// renderEntries renders the transcript, grouping consecutive tool calls of the
-// same semantic category into compact activity rows that expand on demand.
-func renderEntries(entries []entry, width int, showThoughts bool) []string {
+// turnCollapseMinLines is the minimum number of collapsed process lines in a
+// completed turn before it automatically rolls up into a single "Worked for..."
+// header line.
+const turnCollapseMinLines = 8
+
+type clickTargetKind int
+
+const (
+	clickNone clickTargetKind = iota
+	clickTurn
+	clickEntry
+	clickGroup
+)
+
+type clickTarget struct {
+	kind    clickTargetKind
+	turnKey string
+	start   int
+	end     int
+}
+
+func turnKeyForEntry(entries []entry, userIdx int) string {
+	e := entries[userIdx]
+	if e.messageID != "" {
+		return "m:" + e.messageID
+	}
+	if e.id != 0 {
+		return fmt.Sprintf("e:%d", e.id)
+	}
+	return fmt.Sprintf("u:%d", userIdx)
+}
+
+func renderSegmentWithTargets(entries []entry, start, end, width int, showThoughts bool) ([]string, map[int]clickTarget) {
 	var out []string
-	for i := 0; i < len(entries); {
+	targets := map[int]clickTarget{}
+	for i := start; i < end; {
 		if entries[i].kind == entryTool && toolCategoryOf(entries[i].title) == toolSilentMeta {
 			if entries[i].expanded {
-				out = append(out, entries[i].render(width, showThoughts)...)
+				lineIdx := len(out)
+				rendered := entries[i].render(width, showThoughts)
+				if len(rendered) > 0 && canCollapse(&entries[i]) {
+					targets[lineIdx] = clickTarget{kind: clickEntry, start: i, end: i + 1}
+				}
+				out = append(out, rendered...)
 			}
 			i++
 			continue
 		}
 		if isGroupableTool(&entries[i]) {
-			_, end := toolGroupRun(entries, i)
-			group := make([]*entry, 0, end-i)
-			for k := i; k < end; k++ {
+			_, runEnd := toolGroupRun(entries[:end], i)
+			if runEnd > end {
+				runEnd = end
+			}
+			group := make([]*entry, 0, runEnd-i)
+			for k := i; k < runEnd; k++ {
 				group = append(group, &entries[k])
 			}
-			out = append(out, renderToolGroup(group, width)...)
-			i = end
+			lineIdx := len(out)
+			rendered := renderToolGroup(group, width)
+			if len(rendered) > 0 && toolGroupCollapsible(entries[i:runEnd]) {
+				targets[lineIdx] = clickTarget{kind: clickGroup, start: i, end: runEnd}
+			}
+			out = append(out, rendered...)
+			i = runEnd
 			continue
 		}
-		out = append(out, entries[i].render(width, showThoughts)...)
+		lineIdx := len(out)
+		rendered := entries[i].render(width, showThoughts)
+		if len(rendered) > 0 && canCollapse(&entries[i]) {
+			targets[lineIdx] = clickTarget{kind: clickEntry, start: i, end: i + 1}
+		}
+		out = append(out, rendered...)
 		i++
 	}
-	return out
+	return out, targets
+}
+
+// collapsedSegmentLineCount estimates how many lines a turn's process segment
+// occupies when all inner groups/thoughts are collapsed.
+func collapsedSegmentLineCount(entries []entry, start, end, width int, showThoughts bool) int {
+	lines := 0
+	for i := start; i < end; {
+		e := entries[i]
+		if e.kind == entryTool && toolCategoryOf(e.title) == toolSilentMeta {
+			i++
+			continue
+		}
+		if isGroupableTool(&entries[i]) {
+			_, runEnd := toolGroupRun(entries[:end], i)
+			if runEnd > end {
+				runEnd = end
+			}
+			// 1 header line + any inline error lines + any tree child rows for parallel subagents.
+			cat := toolCategoryOf(entries[i].title)
+			visibleCount := 0
+			errorCount := 0
+			for k := i; k < runEnd; k++ {
+				if toolCategoryOf(entries[k].title) == toolSilentMeta {
+					continue
+				}
+				visibleCount++
+				if entries[k].isError {
+					errorCount++
+				}
+			}
+			if visibleCount > 0 {
+				lines++
+				if cat == toolAgent && visibleCount >= 2 {
+					lines += visibleCount + errorCount
+				} else {
+					lines += errorCount
+				}
+			}
+			i = runEnd
+			continue
+		}
+		if e.kind == entryThinking {
+			if showThoughts && strings.TrimSpace(e.text) != "" {
+				lines++
+			}
+			i++
+			continue
+		}
+		if e.kind == entryTool {
+			lines++
+			if e.isError && strings.TrimSpace(e.text) != "" {
+				lines += min(2, len(outputLines(e.text, width, true, 2)))
+			}
+			i++
+			continue
+		}
+		lines += len(e.render(width, showThoughts))
+		i++
+	}
+	return lines
+}
+
+func summarizeTurnProcess(entries []entry, start, end int) (string, int64, int) {
+	var counts activityCounts
+	var toolPtrs []*entry
+	for i := start; i < end; i++ {
+		e := &entries[i]
+		if e.kind != entryTool {
+			continue
+		}
+		counts.addTool(e.title)
+		if e.isError {
+			counts.addFailure()
+		}
+		if toolCategoryOf(e.title) != toolSilentMeta {
+			toolPtrs = append(toolPtrs, e)
+		}
+	}
+	return counts.summary(), groupDurationMS(toolPtrs), counts.failed
+}
+
+func renderTurnSummaryHeader(summary string, durationMS int64, failed int, expanded bool, width int) string {
+	icon := "✧"
+	titleStyle := thoughtStyle
+	hint := "click / Ctrl+O"
+	if expanded {
+		icon = "✦"
+		titleStyle = brandStyle
+		hint = "click to collapse"
+	}
+	label := "Worked"
+	if durationMS > 0 {
+		label += " for " + formatDuration(time.Duration(durationMS)*time.Millisecond)
+	}
+	row := "  " + titleStyle.Render(icon+" "+label)
+	if summary != "" {
+		// Split off trailing "· N failed" so failures stay highlighted in red.
+		baseSummary := summary
+		if failed > 0 {
+			failSuffix := fmt.Sprintf("%d failed", failed)
+			if before, ok := strings.CutSuffix(baseSummary, " · "+failSuffix); ok {
+				baseSummary = before
+			} else if baseSummary == failSuffix {
+				baseSummary = ""
+			}
+		}
+		if baseSummary != "" {
+			row += dimStyle.Render(" · ") + mutedStyle.Render(baseSummary)
+		}
+		if failed > 0 {
+			row += dimStyle.Render(" · ") + errorStyle.Render(fmt.Sprintf("%d failed", failed))
+		}
+	}
+	return appendHint(row, hint, width)
+}
+
+// collectHeavyTurnKeys returns the stable keys of all completed turns that
+// currently meet the automatic roll-up threshold.
+func collectHeavyTurnKeys(entries []entry, width int, showThoughts bool) []string {
+	var keys []string
+	for i := 0; i < len(entries); {
+		if entries[i].kind != entryUser {
+			i++
+			continue
+		}
+		turnEnd := i + 1
+		for turnEnd < len(entries) && entries[turnEnd].kind != entryUser {
+			turnEnd++
+		}
+		if _, ok := turnRollupRange(entries, i, turnEnd, width, showThoughts); ok {
+			keys = append(keys, turnKeyForEntry(entries, i))
+		}
+		i = turnEnd
+	}
+	return keys
+}
+
+// turnRollupRange returns the process slice end index (the final assistant
+// message index) when a completed turn qualifies for automatic roll-up.
+func turnRollupRange(entries []entry, userIdx, turnEnd, width int, showThoughts bool) (int, bool) {
+	procStart := userIdx + 1
+	if procStart >= turnEnd {
+		return 0, false
+	}
+	finalAssistant := -1
+	for k := turnEnd - 1; k >= procStart; k-- {
+		switch entries[k].kind {
+		case entryRunningPlaceholder:
+			return 0, false
+		case entryError:
+			if finalAssistant == -1 {
+				return 0, false
+			}
+		case entryAssistant:
+			if finalAssistant == -1 {
+				finalAssistant = k
+			}
+		case entryTool, entryThinking:
+			if finalAssistant == -1 {
+				return 0, false
+			}
+		}
+	}
+	if finalAssistant <= procStart {
+		return 0, false
+	}
+	for k := procStart; k < turnEnd; k++ {
+		if entries[k].running {
+			return 0, false
+		}
+	}
+	if collapsedSegmentLineCount(entries, procStart, finalAssistant, width, showThoughts) < turnCollapseMinLines {
+		return 0, false
+	}
+	return finalAssistant, true
+}
+
+const entryRunningPlaceholder entryKind = -1
+
+// renderEntries renders the transcript, grouping consecutive tool calls of the
+// same semantic category and rolling up heavy completed turns (>= 8 lines).
+func renderEntries(entries []entry, width int, showThoughts bool) []string {
+	lines, _ := renderEntriesWithTargets(entries, width, showThoughts, nil)
+	return lines
+}
+
+func renderEntriesWithTargets(entries []entry, width int, showThoughts bool, expandedTurns map[string]bool) ([]string, map[int]clickTarget) {
+	var out []string
+	targets := map[int]clickTarget{}
+
+	appendMapped := func(lines []string, subTargets map[int]clickTarget, prefix string) {
+		base := len(out)
+		for idx, tgt := range subTargets {
+			targets[base+idx] = tgt
+		}
+		if prefix == "" {
+			out = append(out, lines...)
+			return
+		}
+		for _, line := range lines {
+			out = append(out, prefix+line)
+		}
+	}
+
+	i := 0
+	// Render any leading entries before the first user message flat.
+	firstUser := 0
+	for firstUser < len(entries) && entries[firstUser].kind != entryUser {
+		firstUser++
+	}
+	if firstUser > 0 {
+		lines, sub := renderSegmentWithTargets(entries, 0, firstUser, width, showThoughts)
+		appendMapped(lines, sub, "")
+		i = firstUser
+	}
+
+	for i < len(entries) {
+		userIdx := i
+		turnEnd := userIdx + 1
+		for turnEnd < len(entries) && entries[turnEnd].kind != entryUser {
+			turnEnd++
+		}
+		// Render user message.
+		out = append(out, entries[userIdx].render(width, showThoughts)...)
+
+		if finalAssistant, ok := turnRollupRange(entries, userIdx, turnEnd, width, showThoughts); ok {
+			key := turnKeyForEntry(entries, userIdx)
+			expanded := expandedTurns != nil && expandedTurns[key]
+			summary, durMS, failed := summarizeTurnProcess(entries, userIdx+1, finalAssistant)
+			headerLine := len(out)
+			out = append(out, renderTurnSummaryHeader(summary, durMS, failed, expanded, width))
+			targets[headerLine] = clickTarget{
+				kind:    clickTurn,
+				turnKey: key,
+				start:   userIdx + 1,
+				end:     finalAssistant,
+			}
+			if expanded {
+				innerW := max(8, width-2)
+				procLines, procTargets := renderSegmentWithTargets(entries, userIdx+1, finalAssistant, innerW, showThoughts)
+				appendMapped(procLines, procTargets, "  "+borderStyle.Render("│"))
+			}
+			tailLines, tailTargets := renderSegmentWithTargets(entries, finalAssistant, turnEnd, width, showThoughts)
+			if len(tailLines) > 0 && strings.TrimSpace(tailLines[0]) != "" {
+				out = append(out, "")
+			}
+			appendMapped(tailLines, tailTargets, "")
+		} else {
+			bodyLines, bodyTargets := renderSegmentWithTargets(entries, userIdx+1, turnEnd, width, showThoughts)
+			appendMapped(bodyLines, bodyTargets, "")
+		}
+		i = turnEnd
+	}
+	return out, targets
 }
 
 func toolEntryIcon(e *entry) (string, lipgloss.Style) {
@@ -904,6 +1210,14 @@ func runningCommandHeartbeat(group []*entry) string {
 }
 
 func toolGroupSummary(group []*entry, cat toolCategory, running bool) string {
+	return toolGroupSummaryStyled(group, cat, running, false)
+}
+
+func toolGroupSummaryStyled(group []*entry, cat toolCategory, running, expanded bool) string {
+	labelStyle := toolStyle
+	if expanded {
+		labelStyle = brandStyle
+	}
 	visible := make([]*entry, 0, len(group))
 	for _, e := range group {
 		if toolCategoryOf(e.title) != toolSilentMeta {
@@ -1164,7 +1478,7 @@ func toolGroupSummary(group []*entry, cat toolCategory, running bool) string {
 	if failedCount > 0 {
 		glyph, glyphStyle = "✗", errorStyle
 	}
-	row := glyphStyle.Render(glyph) + " " + toolStyle.Render(label)
+	row := glyphStyle.Render(glyph) + " " + labelStyle.Render(label)
 	if len(parts) > 0 {
 		sep := " "
 		if cat == toolWeb && label == "Browsed web" {
@@ -1218,7 +1532,11 @@ func renderAgentGroup(group []*entry, width int) []string {
 		e := visible[0]
 		icon, iconStyle := toolEntryIcon(e)
 		label := agentSingleLabel(e)
-		row := "  " + iconStyle.Render(icon) + " " + toolStyle.Render(label)
+		labelStyle := toolStyle
+		if expanded {
+			labelStyle = brandStyle
+		}
+		row := "  " + iconStyle.Render(icon) + " " + labelStyle.Render(label)
 		if e.detail != "" {
 			row += mutedStyle.Render(" · " + truncateCells(oneLine(e.detail), 60))
 		}
@@ -1228,7 +1546,7 @@ func renderAgentGroup(group []*entry, width int) []string {
 		if expandable {
 			hint := "Ctrl+O to expand"
 			if expanded {
-				hint = "Ctrl+O to collapse"
+				hint = "click / Ctrl+O to collapse"
 			}
 			row = appendHint(row, hint, width)
 		} else {
@@ -1255,6 +1573,10 @@ func renderAgentGroup(group []*entry, width int) []string {
 
 	// Parallel / consecutive subagent spawns rendered as a compact tree.
 	var header string
+	headerStyle := toolStyle
+	if expanded {
+		headerStyle = brandStyle
+	}
 	if anyRunning {
 		label := fmt.Sprintf("Running %s", counted(len(visible), "subagent", "subagents"))
 		if doneCount > 0 {
@@ -1262,14 +1584,14 @@ func renderAgentGroup(group []*entry, width int) []string {
 		} else {
 			label += "…"
 		}
-		header = "  " + brandStyle.Render("◌") + " " + toolStyle.Render(label)
+		header = "  " + brandStyle.Render("◌") + " " + headerStyle.Render(label)
 	} else {
 		glyph, glyphStyle := "✓", successStyle
 		if failedCount > 0 {
 			glyph, glyphStyle = "✗", errorStyle
 		}
 		label := fmt.Sprintf("%s finished", counted(len(visible), "subagent", "subagents"))
-		header = "  " + glyphStyle.Render(glyph) + " " + toolStyle.Render(label)
+		header = "  " + glyphStyle.Render(glyph) + " " + headerStyle.Render(label)
 		if failedCount > 0 {
 			header += dimStyle.Render(" · ") + errorStyle.Render(fmt.Sprintf("%d failed", failedCount))
 		}
@@ -1280,7 +1602,7 @@ func renderAgentGroup(group []*entry, width int) []string {
 	if expandable {
 		hint := "Ctrl+O to expand"
 		if expanded {
-			hint = "Ctrl+O to collapse"
+			hint = "click / Ctrl+O to collapse"
 		}
 		header = appendHint(header, hint, width)
 	} else {
@@ -1403,11 +1725,11 @@ func renderToolGroup(group []*entry, width int) []string {
 			expanded = true
 		}
 	}
-	row := "  " + toolGroupSummary(group, cat, anyRunning)
+	row := "  " + toolGroupSummaryStyled(group, cat, anyRunning, expanded)
 	if expandable {
 		hint := "Ctrl+O to expand"
 		if expanded {
-			hint = "Ctrl+O to collapse"
+			hint = "click / Ctrl+O to collapse"
 		}
 		row = appendHint(row, hint, width)
 	} else {
@@ -1469,7 +1791,11 @@ func renderToolEntry(e *entry, width int) []string {
 	if toolCategoryOf(e.title) == toolStandalone {
 		title = standaloneToolTitle(e)
 	}
-	row := "  " + iconStyle.Render(icon) + " " + toolStyle.Render(title)
+	titleStyle := toolStyle
+	if e.expanded {
+		titleStyle = brandStyle
+	}
+	row := "  " + iconStyle.Render(icon) + " " + titleStyle.Render(title)
 	if e.detail != "" {
 		row += mutedStyle.Render(" · " + oneLine(e.detail))
 	}

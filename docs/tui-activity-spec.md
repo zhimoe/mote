@@ -238,7 +238,49 @@ Mote 支持非阻塞 `spawn_agent` + `wait_agent` + `send_agent` + `merge_agent`
 
 ---
 
-## 8. 落地对照表（Mote & Ris）
+## 8. 整轮卷叠（Turn Roll-up）与鼠标单击展开规范
+
+为平衡长任务的信噪比（Codex 优势）与短/中任务的可审计性（Claude / Agy 优势），采用 **两级折叠 + 单击变蓝高亮展开**：
+
+### 8.1 Turn 自动卷叠条件
+
+当一个已完成 Turn 同时满足以下条件时，中间过程区（从该轮首条思考/工具到最终助手回复之前的所有思考、工具组、过渡性中间说明）自动卷叠为 **1 行 Turn 汇总**：
+
+1. **已结束**：该 Turn 当前不在运行中，且已产出最终助手回复；
+2. **非报错收尾**：该 Turn 不是以未恢复的错误条目结束；
+3. **达到复杂度阈值**：过程区在组级折叠后的总渲染行数 **≥ 8 行**（`TURN_COLLAPSE_MIN_LINES = 8`）；
+4. **未被用户手动展开**。
+
+低于 8 行的常规轮次保持现有的组级摘要，不做额外嵌套。
+
+### 8.2 Turn 汇总行格式与两级下钻
+
+- **收起态（1 行，带结果摘要，不做纯耗时盲盒）**：
+  ```text
+    ✧ Worked for 1m 24s · searched for 2 patterns, read 6 files, edited 2 files, ran 3 commands   (click / Ctrl+O)
+  ```
+  - 若本轮过程存在失败项，末尾追加红色 `· N failed`；
+  - 若无可用耗时（如历史回放），省略 `for ...`，显示 `✧ Worked · ...`。
+- **第 1 次单击（展开为组级摘要层，标题行切为实心 `✦` + 蓝色 `accent` 高亮）**：
+  ```text
+    ✦ Worked for 1m 24s · searched for 2 patterns, read 6 files, edited 2 files, ran 3 commands   (click to collapse)
+    │ ✧ Thought for 3s · Let me check refresh…
+    │ ✓ Explored 4 files, 2 searches (auth.go, token.go +4) · 45ms
+    │ ✓ Edited 2 files (auth.go, auth_test.go) · 18ms
+    │ ...
+  ```
+- **第 2 次单击内部任意折叠行（思考行、工具组、子代理块）**：展开/收起该单组详情，展开态标题行同样高亮为蓝色 `accent`。
+
+### 8.3 鼠标单击与划选复制不冲突规则
+
+- **纯单击**（`MouseDown` 与 `MouseUp` 坐标一致、无拖拽）落在可折叠行上 → 切换对应 Turn / 思考行 / 工具组的展开态；
+- **拖拽**（`anchor != head`）→ 维持原有文本划选与剪贴板复制行为，绝不误触折叠；
+- **命中表与渲染同源**：每次渲染 `renderEntries` / `flat_transcript` 在产出每一行文本的同时写入对应行的 `ClickTarget`（使用稳定 ID 而非行号做展开状态 key），避免错位与漂移。
+- **键盘联动**：`Ctrl+O` 优先切换最近一个可折叠 Turn 或工具/思考组；`/expand all` 两层全开，`/expand collapse` 两层全收。
+
+---
+
+## 9. 落地对照表（Mote & Ris）
 
 ### 8.1 Mote（Go）改造清单
 

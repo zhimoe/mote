@@ -13,6 +13,8 @@ func (m *model) applySession(sess protocol.Session, msgs []protocol.Message) {
 	m.sessionID = sess.ID
 	m.entries = nil
 	m.selection = nil
+	m.expandedTurns = nil
+	m.lineTargets = nil
 	m.toolEntries = map[string]int{}
 	m.thoughtEntry = -1
 	m.usage = protocol.Usage{}

@@ -86,7 +86,9 @@ func (m *model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		m.selection.dragging = false
 		if m.selection.empty() {
+			pos := m.selection.anchor
 			m.selection = nil
+			m.handleTranscriptClick(pos.line)
 			return m, nil
 		}
 		text := m.selectedText()

@@ -78,8 +78,11 @@ type model struct {
 	vp    viewport.Model
 	input textarea.Model
 
-	entries []entry
-	banner  []string
+	entries       []entry
+	nextEntryID   uint64
+	expandedTurns map[string]bool
+	lineTargets   map[int]clickTarget
+	banner        []string
 
 	bannerDirty bool
 	bannerWidth int
@@ -470,14 +473,22 @@ func (m *model) refreshViewport(forceBottom bool) {
 	atBottom := forceBottom || m.vp.AtBottom()
 
 	var b strings.Builder
+	lineCount := 0
 	writeLines := func(lines []string) {
 		for _, line := range lines {
 			b.WriteString(fitLine(line, width))
 			b.WriteByte('\n')
+			lineCount++
 		}
 	}
 	writeLines(m.banner)
-	writeLines(renderEntries(m.entries, width, m.rt.Config.ShowThoughts))
+	bannerOffset := lineCount
+	entryLines, entryTargets := renderEntriesWithTargets(m.entries, width, m.rt.Config.ShowThoughts, m.expandedTurns)
+	writeLines(entryLines)
+	m.lineTargets = make(map[int]clickTarget, len(entryTargets))
+	for idx, tgt := range entryTargets {
+		m.lineTargets[bannerOffset+idx] = tgt
+	}
 	if m.streamBuf.Len() > 0 {
 		writeLines(m.streamTail(width))
 	}
@@ -565,6 +576,10 @@ func boundOutput(s string, limit int) string {
 }
 
 func (m *model) appendEntry(e entry) {
+	if e.id == 0 {
+		m.nextEntryID++
+		e.id = m.nextEntryID
+	}
 	m.entries = append(m.entries, e)
 	m.refreshViewport(false)
 }
@@ -1446,6 +1461,18 @@ func canCollapse(e *entry) bool {
 
 func (m *model) toggleLatestCollapse() tea.Cmd {
 	m.selection = nil
+	// Prefer toggling the most recent rendered target (turn roll-up, group, or entry).
+	latestLine := -1
+	var latestTarget clickTarget
+	for line, tgt := range m.lineTargets {
+		if line > latestLine {
+			latestLine = line
+			latestTarget = tgt
+		}
+	}
+	if latestLine >= 0 && m.applyClickTarget(latestTarget) {
+		return nil
+	}
 	for i := len(m.entries) - 1; i >= 0; i-- {
 		e := &m.entries[i]
 		if isGroupableTool(e) {
@@ -1472,8 +1499,63 @@ func (m *model) toggleLatestCollapse() tea.Cmd {
 	return m.showToast("Nothing to expand yet", true)
 }
 
+func (m *model) applyClickTarget(tgt clickTarget) bool {
+	switch tgt.kind {
+	case clickTurn:
+		if m.expandedTurns == nil {
+			m.expandedTurns = map[string]bool{}
+		}
+		if m.expandedTurns[tgt.turnKey] {
+			delete(m.expandedTurns, tgt.turnKey)
+		} else {
+			m.expandedTurns[tgt.turnKey] = true
+		}
+		m.refreshViewport(false)
+		return true
+	case clickGroup:
+		if tgt.start < 0 || tgt.end > len(m.entries) || tgt.start >= tgt.end {
+			return false
+		}
+		expand := !toolGroupExpanded(m.entries[tgt.start:tgt.end])
+		for k := tgt.start; k < tgt.end; k++ {
+			m.entries[k].expanded = expand
+			m.entries[k].invalidate()
+		}
+		m.refreshViewport(false)
+		return true
+	case clickEntry:
+		if tgt.start < 0 || tgt.start >= len(m.entries) {
+			return false
+		}
+		m.entries[tgt.start].expanded = !m.entries[tgt.start].expanded
+		m.entries[tgt.start].invalidate()
+		m.refreshViewport(false)
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *model) handleTranscriptClick(line int) bool {
+	tgt, ok := m.lineTargets[line]
+	if !ok {
+		return false
+	}
+	return m.applyClickTarget(tgt)
+}
+
 func (m *model) setCollapseAll(expanded bool) {
 	m.selection = nil
+	if expanded {
+		if m.expandedTurns == nil {
+			m.expandedTurns = map[string]bool{}
+		}
+		for _, key := range collectHeavyTurnKeys(m.entries, m.contentWidth(), m.rt.Config.ShowThoughts) {
+			m.expandedTurns[key] = true
+		}
+	} else {
+		clear(m.expandedTurns)
+	}
 	for i := range m.entries {
 		e := &m.entries[i]
 		if e.kind == entryThinking || e.kind == entryTool {
@@ -2021,6 +2103,8 @@ func (m *model) handleSlash(line string) (quit bool) {
 	case "/clear":
 		m.entries = nil
 		m.selection = nil
+		m.expandedTurns = nil
+		m.lineTargets = nil
 		m.thoughtEntry = -1
 		if m.plan != nil {
 			m.plan.items = nil

@@ -209,3 +209,128 @@ func TestThoughtActivityIncludesWebGitMcpAgents(t *testing.T) {
 		t.Fatalf("activity summary = %q, want %q", got, want)
 	}
 }
+
+func TestHeavyTurnAutoRollupAndTwoLevelClickExpand(t *testing.T) {
+	m, _ := newTestModel(t, "fixture-key")
+	m.width, m.height = 140, 45
+
+	// Build a completed turn with >= 8 collapsed process lines:
+	// 2 rounds of thinking + explore + edit + run_command = 8 process lines.
+	m.appendEntry(entry{kind: entryUser, text: "fix concurrent token refresh", messageID: "u-heavy"})
+	m.appendEntry(entry{kind: entryThinking, text: "round 1 reasoning", meta: "2s"})
+	m.appendEntry(entry{kind: entryTool, title: "read_file", detail: "auth.go", text: "package auth", durationMS: 100})
+	m.appendEntry(entry{kind: entryTool, title: "edit_file", detail: "auth.go", text: "+mu.Lock()", durationMS: 150})
+	m.appendEntry(entry{kind: entryTool, title: "run_command", detail: "go test ./...", text: "FAIL TestRefresh", isError: true, durationMS: 500})
+	m.appendEntry(entry{kind: entryThinking, text: "round 2 reasoning", meta: "3s"})
+	m.appendEntry(entry{kind: entryTool, title: "read_file", detail: "lock.go", text: "package lock", durationMS: 80})
+	m.appendEntry(entry{kind: entryTool, title: "edit_file", detail: "auth.go", text: "+defer mu.Unlock()", durationMS: 120})
+	m.appendEntry(entry{kind: entryTool, title: "run_command", detail: "go test ./...", text: "ok auth", durationMS: 450})
+	m.appendEntry(entry{kind: entryAssistant, text: "Fixed token refresh race and verified tests."})
+
+	m.refreshViewport(true)
+	collapsed := xansi.Strip(m.vp.GetContent())
+	if !strings.Contains(collapsed, "✧ Worked for 1.4s · read 2 files, ran 2 shell commands, edited 2 files · 1 failed") {
+		t.Fatalf("expected rolled-up heavy turn header:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "Explored 1 file (auth.go)") {
+		t.Fatalf("inner groups should be hidden inside collapsed turn:\n%s", collapsed)
+	}
+	if !strings.Contains(collapsed, "Fixed token refresh race") {
+		t.Fatalf("final assistant message must remain visible:\n%s", collapsed)
+	}
+
+	// Level-1 click: find the Worked header line and click it.
+	workedLine := -1
+	for line, tgt := range m.lineTargets {
+		if tgt.kind == clickTurn {
+			workedLine = line
+			break
+		}
+	}
+	if workedLine < 0 {
+		t.Fatalf("missing clickTurn target in lineTargets: %+v", m.lineTargets)
+	}
+	if !m.handleTranscriptClick(workedLine) {
+		t.Fatal("clicking turn header should toggle expansion")
+	}
+	level1 := xansi.Strip(m.vp.GetContent())
+	for _, want := range []string{
+		"✦ Worked for 1.4s",
+		"Explored 1 file (auth.go)",
+		"Edited 1 file (auth.go)",
+		"Ran 1 command (go test ./...)",
+	} {
+		if !strings.Contains(level1, want) {
+			t.Fatalf("level-1 expanded turn missing %q:\n%s", want, level1)
+		}
+	}
+	if strings.Contains(level1, "+mu.Lock()") {
+		t.Fatalf("inner group details should still be collapsed at level 1:\n%s", level1)
+	}
+
+	// Level-2 click: click the first inner Edit group (150ms) to inspect diff output.
+	editGroupLine := -1
+	lines := strings.Split(level1, "\n")
+	for line, tgt := range m.lineTargets {
+		if tgt.kind == clickGroup && line < len(lines) && strings.Contains(lines[line], "Edited 1 file (auth.go) · 150ms") {
+			editGroupLine = line
+			break
+		}
+	}
+	if editGroupLine < 0 {
+		t.Fatalf("missing clickGroup target for inner edit group:\n%s", level1)
+	}
+	if !m.handleTranscriptClick(editGroupLine) {
+		t.Fatal("clicking inner group should expand details")
+	}
+	level2 := xansi.Strip(m.vp.GetContent())
+	if !strings.Contains(level2, "+mu.Lock()") {
+		t.Fatalf("level-2 click should reveal inner tool diff:\n%s", level2)
+	}
+
+	// Click turn header again to roll it all back up cleanly.
+	if !m.handleTranscriptClick(workedLine) {
+		t.Fatal("second click on turn header should collapse turn")
+	}
+	again := xansi.Strip(m.vp.GetContent())
+	if !strings.Contains(again, "✧ Worked for 1.4s") || strings.Contains(again, "Explored 1 file (auth.go)") {
+		t.Fatalf("turn did not collapse cleanly:\n%s", again)
+	}
+}
+
+func TestLightTurnStaysUnrolledAndSupportsDirectClick(t *testing.T) {
+	m, _ := newTestModel(t, "fixture-key")
+	m.width, m.height = 140, 35
+
+	// Only 2 process lines (< 8 threshold) -> must NOT roll up into Worked for...
+	m.appendEntry(entry{kind: entryUser, text: "what is default timeout?", messageID: "u-light"})
+	m.appendEntry(entry{kind: entryThinking, text: "check build.go", meta: "1s"})
+	m.appendEntry(entry{kind: entryTool, title: "read_file", detail: "build.go", text: "const timeout = 30", durationMS: 8})
+	m.appendEntry(entry{kind: entryAssistant, text: "Default timeout is 30s."})
+
+	m.refreshViewport(true)
+	plain := xansi.Strip(m.vp.GetContent())
+	if strings.Contains(plain, "Worked") {
+		t.Fatalf("light turn (< 8 lines) must not roll up:\n%s", plain)
+	}
+	if !strings.Contains(plain, "Explored 1 file (build.go)") {
+		t.Fatalf("expected direct group row:\n%s", plain)
+	}
+
+	// Clicking the Explored row directly expands it.
+	groupLine := -1
+	for line, tgt := range m.lineTargets {
+		if tgt.kind == clickGroup {
+			groupLine = line
+			break
+		}
+	}
+	if groupLine < 0 {
+		t.Fatalf("missing clickGroup target for light turn: %+v", m.lineTargets)
+	}
+	m.handleTranscriptClick(groupLine)
+	expanded := xansi.Strip(m.vp.GetContent())
+	if !strings.Contains(expanded, "const timeout = 30") {
+		t.Fatalf("clicking light-turn group did not expand output:\n%s", expanded)
+	}
+}
