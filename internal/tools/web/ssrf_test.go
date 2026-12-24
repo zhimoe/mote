@@ -5,6 +5,9 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/zhimoe/mote/internal/config"
+	"github.com/zhimoe/mote/internal/tools"
 )
 
 func TestSSRFBlockedIPsAndHosts(t *testing.T) {
@@ -49,5 +52,33 @@ func TestSafeHTTPClientBlocksRedirectToLoopback(t *testing.T) {
 	}
 	if canaryHits != 0 {
 		t.Fatalf("canaryHits = %d, want 0", canaryHits)
+	}
+}
+
+func TestWebSearchAndFetchTaintEgressFlags(t *testing.T) {
+	reg := tools.NewRegistry()
+	Register(reg, config.WebToolsConfig{FetchEnabled: true}, false)
+
+	searchTool, ok := reg.Get("web_search")
+	if !ok {
+		t.Fatal("web_search not registered")
+	}
+	if !searchTool.Tainted() {
+		t.Fatal("web_search must remain tainted")
+	}
+	if et, ok := searchTool.(tools.EgressTool); ok && et.Egress() {
+		t.Fatal("web_search should not be marked as egress to avoid redundant taint_reapproval")
+	}
+
+	fetchTool, ok := reg.Get("web_fetch")
+	if !ok {
+		t.Fatal("web_fetch not registered")
+	}
+	if !fetchTool.Tainted() {
+		t.Fatal("web_fetch must remain tainted")
+	}
+	et, ok := fetchTool.(tools.EgressTool)
+	if !ok || !et.Egress() {
+		t.Fatal("web_fetch must remain marked as egress")
 	}
 }

@@ -257,7 +257,10 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 		Risk:      protocol.RiskRead,
 		Parallel:  true,
 		IsTainted: true,
-		IsEgress:  true,
+		// web_search only contacts the user-configured search provider rather than
+		// arbitrary attacker-chosen URLs, so keep it tainted without triggering
+		// taint_reapproval prompts on follow-up or parallel searches.
+		IsEgress: false,
 		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
 			q, _ := args["query"].(string)
 			if strings.TrimSpace(q) == "" {

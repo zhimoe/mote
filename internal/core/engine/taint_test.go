@@ -357,3 +357,57 @@ func TestMemoryToolReadOnlyAndPlanModeGating(t *testing.T) {
 		t.Fatalf("readOnly=true should allow memory list: %+v", roList)
 	}
 }
+
+func TestWebSearchSkipsTaintReapprovalWhileKeepingTaint(t *testing.T) {
+	e, _ := newTestEngineWithSQLite(t, t.TempDir())
+	registry := tools.NewRegistry()
+	registry.MustRegister(&tools.FuncTool{
+		ToolName:  "web_search",
+		Risk:      protocol.RiskRead,
+		Parallel:  true,
+		IsTainted: true,
+		IsEgress:  false,
+		ExecuteFn: func(_ context.Context, args map[string]any) (string, error) {
+			q, _ := args["query"].(string)
+			return "results for " + q, nil
+		},
+	})
+	registry.MustRegister(&tools.FuncTool{
+		ToolName:  "web_fetch",
+		Risk:      protocol.RiskRead,
+		IsTainted: true,
+		IsEgress:  true,
+		ExecuteFn: func(context.Context, map[string]any) (string, error) { return "fetched", nil },
+	})
+	e.registry = registry
+	e.policy = security.NewPolicyEngine(e.cfg.Workspace, config.PermissionsConfig{Mode: "auto"})
+	if _, err := e.EnsureSession(t.Context(), "taint-search", "taint-search", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	state := &TurnState{ID: "turn-1", Mode: "auto"}
+	ctx := context.WithValue(t.Context(), stateKey{}, state)
+
+	// 1. First web_search succeeds and taints the turn.
+	r1, _ := e.ExecuteToolGate(ctx, "taint-search", "turn-1", protocol.ToolCall{
+		ID: "1", Name: "web_search", Arguments: map[string]any{"query": "first query"},
+	}, false, nil, nil)
+	if r1.IsError || !r1.Tainted || !state.Tainted() || !strings.Contains(r1.Content, "<untrusted-data") {
+		t.Fatalf("first web_search should succeed and taint turn: res=%+v tainted=%v", r1, state.Tainted())
+	}
+
+	// 2. Follow-up web_search with a different query does NOT trigger taint_reapproval.
+	r2, _ := e.ExecuteToolGate(ctx, "taint-search", "turn-1", protocol.ToolCall{
+		ID: "2", Name: "web_search", Arguments: map[string]any{"query": "second query"},
+	}, false, nil, nil)
+	if r2.IsError || !r2.Tainted || !strings.Contains(r2.Content, "results for second query") {
+		t.Fatalf("follow-up web_search should not trigger taint_reapproval: %+v", r2)
+	}
+
+	// 3. Subsequent web_fetch to a new URL MUST still require taint_reapproval.
+	r3, _ := e.ExecuteToolGate(ctx, "taint-search", "turn-1", protocol.ToolCall{
+		ID: "3", Name: "web_fetch", Arguments: map[string]any{"url": "https://example.com"},
+	}, false, nil, nil)
+	if !r3.IsError {
+		t.Fatalf("web_fetch after web_search taint must still require approval: %+v", r3)
+	}
+}
