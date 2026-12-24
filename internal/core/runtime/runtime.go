@@ -117,6 +117,8 @@ type Runtime struct {
 	turnSlots map[string]*turnSlot
 	submitMu  sync.Mutex
 	submitIDs map[string]map[string]submitRecord
+	goalMu    sync.Mutex
+	goals     map[string]*goalRun
 	eventSink func(protocol.Event)
 }
 

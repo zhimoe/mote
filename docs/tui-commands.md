@@ -133,6 +133,8 @@ TUI 支持 Program Status Protocol（OSC 7501，由 Rex 提出），向兼容终
 | `/plan <task>` | 以只读方式生成计划，模型会调用 `update_plan`。 |
 | `/plan approve` | 恢复原权限模式，并启动执行计划的普通 turn（仍走审批）。 |
 | `/plan off` | 退出 plan mode，恢复原权限模式。 |
+| `/goal [--verify "<cmd>"] [--cycles N] [--budget USD] <目标>` | 启动长程多轮自主目标模式：支持自动验收门、Goal Ledger 抗压缩漂移、无进展熔断与预算上限（详细规范见 [goal-and-recovery-spec.md](goal-and-recovery-spec.md)）。 |
+| `/goal status` / `/goal stop` | 查看当前会话目标进度/里程碑/验证状态，或中止活跃目标循环。 |
 | `/review [staged\|path]` | 生成 diff 并启动只读 review turn；不修改文件。 |
 | `/tasks [list\|log <id> [page]\|stop <id>\|run <cmd>]` | 管理当前 session 的 background shell jobs；`run` 先走 policy（deny/ask/allow），需要审批时会弹确认。 |
 | `/tasks tty <命令>` | 启动 Unix 交互终端。 |

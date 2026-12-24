@@ -48,6 +48,8 @@ type TurnInput struct {
 	NoBackground     bool
 	Metadata         map[string]any
 	MaxTurns         int
+	TimeoutSec       int
+	MaxCostUSD       float64
 	Depth            int
 }
 

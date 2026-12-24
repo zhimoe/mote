@@ -185,6 +185,9 @@ func (r *Runtime) refreshSystemPrompt() {
 // recently touched files, running background shells and child agents.
 func (r *Runtime) contextCheckpoint(ctx context.Context, sessionID string) string {
 	var lines []string
+	if ledger := r.GoalLedgerSummary(sessionID); ledger != "" {
+		lines = append(lines, ledger)
+	}
 	if msgList, err := r.Store.ListBranch(ctx, sessionID, ""); err == nil {
 		seen := map[string]bool{}
 		var files []string

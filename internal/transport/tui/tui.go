@@ -775,6 +775,40 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncQueuedCount()
 		return m, waitEvent(m.ctx, m.evCh)
 
+	case goalDoneMsg:
+		stopReason := protocol.StopReason("end_turn")
+		if msg.err != nil || msg.state.Status == runtime.GoalBlocked {
+			stopReason = "error"
+		} else if msg.state.Status == runtime.GoalCancelled {
+			stopReason = "cancelled"
+		}
+		m.progRest = programStatusForTurn(stopReason, msg.err)
+		m.thoughtEntry = -1
+		m.queue = nil
+		m.pendingAsk = nil
+		m.askUI = nil
+		m.pendingApproval = nil
+		m.approvalScroll = 0
+		m.approvalFeedbacking = false
+		m.approvalFullscreen = false
+		m.input.Placeholder = defaultInputPlaceholder
+		m.busy = false
+		m.phase = ""
+		m.phaseDetail = ""
+		m.flushThinking()
+		m.flushStream()
+		m.refreshGitBranch(true)
+		if msg.err != nil && !errors.Is(msg.err, context.Canceled) {
+			m.appendError("Goal failed: " + msg.err.Error())
+		}
+		receipt := usageReceipt(m.turnStarted, msg.state.Usage)
+		if msg.state.Usage.InputTokens+msg.state.Usage.OutputTokens > 0 || msg.state.Usage.CostUSD > 0 {
+			m.appendEntry(entry{kind: entryReceipt, text: fmt.Sprintf("goal %s (%d/%d cycles) · %s", msg.state.Status, msg.state.Cycle, msg.state.MaxCycles, receipt)})
+		}
+		m.refreshViewport(false)
+		m.syncQueuedCount()
+		return m, waitEvent(m.ctx, m.evCh)
+
 	case tickMsg:
 		m.clearExpiredToast(time.Now())
 		if time.Since(m.taskCheck) >= time.Second {
@@ -1152,6 +1186,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "ctrl+c":
 		if m.busy {
+			m.rt.StopGoal(m.sessionID)
 			m.rt.CancelTurn(m.ctx, m.sessionID, "")
 			return m, m.showToast("Cancelled active turn", true)
 		}
@@ -1174,6 +1209,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.showToast(msg, true)
 	case "esc":
 		if m.busy {
+			m.rt.StopGoal(m.sessionID)
 			m.rt.CancelTurn(m.ctx, m.sessionID, "")
 			return m, m.showToast("Cancelled active turn", true)
 		}
@@ -2144,6 +2180,8 @@ func (m *model) handleSlash(line string) (quit bool) {
 		m.cmdLogout(arg)
 	case "/plan":
 		m.cmdPlan(arg)
+	case "/goal":
+		m.cmdGoal(arg)
 	case "/review":
 		m.cmdReview(arg)
 	case "/tasks":
@@ -2651,6 +2689,9 @@ func (m *model) footerLine(width int) string {
 		model += ":" + level
 	}
 	var badges []statusBadge
+	if st, ok := m.rt.GoalStatus(m.sessionID); ok && st.Status == runtime.GoalRunning {
+		badges = append(badges, statusBadge{text: fmt.Sprintf("goal %d/%d", max(1, st.Cycle), st.MaxCycles)})
+	}
 	if m.rt.Shells != nil {
 		runningJobs := 0
 		for _, job := range m.rt.Shells.ListJobs(m.sessionID) {

@@ -128,6 +128,63 @@ func (e *Engine) pruneToolResults(ctx context.Context, sessionID string, history
 	return history
 }
 
+// pruneToolResultsAggressive forcibly replaces older non-error tool outputs
+// (everything prior to the last keepRecentTurns tool-call rounds) with compact
+// spill placeholders. Used as Level 1 of the 413 overflow recovery ladder to
+// reclaim context in milliseconds without spending an LLM compaction call.
+func (e *Engine) pruneToolResultsAggressive(ctx context.Context, sessionID string, history []protocol.Message, keepRecentTurns int) ([]protocol.Message, int) {
+	if keepRecentTurns < 0 {
+		keepRecentTurns = 0
+	}
+	protectFrom := len(history)
+	seenToolTurns := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role == protocol.RoleAssistant && len(history[i].ToolCalls) > 0 {
+			seenToolTurns++
+			protectFrom = i
+			if seenToolTurns >= keepRecentTurns {
+				break
+			}
+		}
+	}
+	rs, _ := e.store.(store.ContextReplacementStore)
+	freedBytes := 0
+	for i := 0; i < protectFrom; i++ {
+		m := &history[i]
+		if m.Role != protocol.RoleTool || m.ToolRes == nil {
+			continue
+		}
+		content := m.ToolRes.Content
+		if strings.HasPrefix(content, "[old tool output omitted:") || len(content) < 200 {
+			continue
+		}
+		placeholder := fmt.Sprintf("[old tool output omitted: message_id=%s original_bytes=%d spill_path=%s]",
+			m.ID, len(content), cmp.Or(m.ToolRes.SpillPath, "(none)"))
+		if len(placeholder) >= len(content) {
+			continue
+		}
+		if rs != nil {
+			if err := rs.SaveContextReplacement(ctx, store.ContextReplacement{
+				SessionID:     sessionID,
+				MessageID:     m.ID,
+				Reason:        "overflow_prune",
+				Replacement:   placeholder,
+				OriginalBytes: len(content),
+				SpillPath:     m.ToolRes.SpillPath,
+				CreatedAt:     time.Now().UTC(),
+			}); err != nil {
+				e.logPersistenceFailure("save_context_replacement", sessionID, "", err)
+			}
+		}
+		freedBytes += len(content) - len(placeholder)
+		res := *m.ToolRes
+		res.Content = placeholder
+		res.Images = nil
+		m.ToolRes = &res
+	}
+	return history, freedBytes
+}
+
 func activeExchange(branch []protocol.Message) []protocol.Message {
 	task, steer, assistant := -1, -1, -1
 	for i := len(branch) - 1; i >= 0; i-- {
@@ -205,6 +262,10 @@ func (e *Engine) Compact(ctx context.Context, sessionID string, send func(protoc
 }
 
 func (e *Engine) compact(ctx context.Context, sessionID string, send func(protocol.EventType, map[string]any), trigger string) (string, error) {
+	return e.compactWithInputLimit(ctx, sessionID, send, trigger, cmp.Or(e.cfg.Agent.CompactInputChars, 48000))
+}
+
+func (e *Engine) compactWithInputLimit(ctx context.Context, sessionID string, send func(protocol.EventType, map[string]any), trigger string, inputLimit int) (string, error) {
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return "", err
@@ -245,7 +306,9 @@ func (e *Engine) compact(ctx context.Context, sessionID string, send func(protoc
 		e.recordCompactFailure(sessionID)
 		return "", errors.New("compaction requires an available LLM provider")
 	}
-	inputLimit := cmp.Or(e.cfg.Agent.CompactInputChars, 48000)
+	if inputLimit <= 0 {
+		inputLimit = 48000
+	}
 	maxTokens := cmp.Or(e.cfg.Agent.CompactMaxTokens, 2048)
 	var budget *TurnBudget
 	state := CurrentTurn(ctx)

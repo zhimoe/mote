@@ -1,0 +1,508 @@
+package runtime
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/zhimoe/mote/internal/core/engine"
+	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/security"
+	"github.com/zhimoe/mote/internal/tools"
+)
+
+// ErrGoalRunning is returned when a second /goal run is started on a session
+// that already has an active goal loop.
+var ErrGoalRunning = errors.New("a goal is already running in this session")
+
+// GoalStatus represents the lifecycle state of a GoalRunner execution.
+type GoalStatus string
+
+const (
+	GoalRunning        GoalStatus = "running"
+	GoalCompleted      GoalStatus = "completed"
+	GoalBlocked        GoalStatus = "blocked"
+	GoalCancelled      GoalStatus = "cancelled"
+	GoalBudgetExceeded GoalStatus = "budget_exceeded"
+	GoalMaxCycles      GoalStatus = "max_cycles"
+)
+
+// GoalSpec configures an outer multi-cycle autonomous goal run.
+type GoalSpec struct {
+	SessionID        string
+	Goal             string
+	VerifyCommand    string
+	MaxCycles        int
+	MaxStepsPerTurn  int
+	MaxCostUSD       float64
+	NoProgressLimit  int
+	VerifyTimeoutSec int
+	ApprovalMode     string
+	AllowedTools     []string
+	ApprovalHook     protocol.ApprovalHook
+	AskHook          protocol.AskHook
+}
+
+// GoalState is the immutable-copy snapshot of a session's active or most recent goal.
+type GoalState struct {
+	ID                string         `json:"id"`
+	SessionID         string         `json:"session_id"`
+	Goal              string         `json:"goal"`
+	VerifyCommand     string         `json:"verify_command,omitempty"`
+	Status            GoalStatus     `json:"status"`
+	Cycle             int            `json:"cycle"`
+	MaxCycles         int            `json:"max_cycles"`
+	TotalSteps        int            `json:"total_steps"`
+	TotalToolCalls    int            `json:"total_tool_calls"`
+	TotalCostUSD      float64        `json:"total_cost_usd"`
+	Usage             protocol.Usage `json:"usage"`
+	Milestones        []string       `json:"milestones,omitempty"`
+	DeadEnds          []string       `json:"dead_ends,omitempty"`
+	LastVerifyOK      bool           `json:"last_verify_ok"`
+	LastVerifySummary string         `json:"last_verify_summary,omitempty"`
+	LastError         string         `json:"last_error,omitempty"`
+	StartedAt         time.Time      `json:"started_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
+	FinishedAt        time.Time      `json:"finished_at,omitempty"`
+}
+
+type goalRun struct {
+	state  GoalState
+	cancel context.CancelFunc
+}
+
+func (g GoalState) clone() GoalState {
+	g.Milestones = slices.Clone(g.Milestones)
+	g.DeadEnds = slices.Clone(g.DeadEnds)
+	return g
+}
+
+// GoalStatus returns the active or most recent GoalState for sessionID.
+func (r *Runtime) GoalStatus(sessionID string) (GoalState, bool) {
+	r.goalMu.Lock()
+	defer r.goalMu.Unlock()
+	run, ok := r.goals[strings.TrimSpace(sessionID)]
+	if !ok || run == nil {
+		return GoalState{}, false
+	}
+	return run.state.clone(), true
+}
+
+// StopGoal cancels an active goal loop (and its active turn) for sessionID.
+func (r *Runtime) StopGoal(sessionID string) bool {
+	sid := strings.TrimSpace(sessionID)
+	r.goalMu.Lock()
+	run, ok := r.goals[sid]
+	var cancel context.CancelFunc
+	if ok && run != nil && run.state.Status == GoalRunning {
+		cancel = run.cancel
+	}
+	r.goalMu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	r.Engine.Cancel(sid)
+	return true
+}
+
+// GoalLedgerSummary renders a compact, compaction-proof ledger block for the
+// session's active goal. It is injected into compaction checkpoints and every
+// cycle's dynamic system prompt so long-running goals never drift.
+func (r *Runtime) GoalLedgerSummary(sessionID string) string {
+	st, ok := r.GoalStatus(sessionID)
+	if !ok || st.Status != GoalRunning {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[Active Goal Ledger]\n")
+	fmt.Fprintf(&b, "- Goal: %s\n", strings.TrimSpace(st.Goal))
+	fmt.Fprintf(&b, "- Progress: cycle %d/%d, %d steps, $%.4f spent\n", st.Cycle, st.MaxCycles, st.TotalSteps, st.TotalCostUSD)
+	if st.VerifyCommand != "" {
+		verdict := "pending"
+		if st.LastVerifySummary != "" {
+			if st.LastVerifyOK {
+				verdict = "passed"
+			} else {
+				verdict = "failed (" + st.LastVerifySummary + ")"
+			}
+		}
+		fmt.Fprintf(&b, "- Verification gate: `%s` (%s)\n", st.VerifyCommand, verdict)
+	}
+	if len(st.Milestones) > 0 {
+		b.WriteString("- Completed milestones: " + strings.Join(st.Milestones, "; ") + "\n")
+	}
+	if len(st.DeadEnds) > 0 {
+		b.WriteString("- Avoid repeating failed attempts: " + strings.Join(st.DeadEnds, "; ") + "\n")
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// RunGoal drives an outer multi-cycle autonomous loop around RunTurn until the
+// goal passes its verification gate (or hits a safety/budget/progress limit).
+func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol.Event)) (GoalState, error) {
+	goalText := strings.TrimSpace(spec.Goal)
+	if goalText == "" {
+		return GoalState{}, errors.New("goal prompt must not be empty")
+	}
+	sid := strings.TrimSpace(spec.SessionID)
+	if sid == "" {
+		sid = uuid.New().String()
+	}
+	maxCycles := cmp.Or(spec.MaxCycles, 8)
+	if maxCycles < 1 {
+		maxCycles = 1
+	}
+	if maxCycles > 30 {
+		maxCycles = 30
+	}
+	maxSteps := cmp.Or(spec.MaxStepsPerTurn, r.Config.Agent.MaxTurns, 50)
+	noProgressLimit := cmp.Or(spec.NoProgressLimit, 2)
+	verifyCmd := strings.TrimSpace(spec.VerifyCommand)
+	verifyTimeout := time.Duration(cmp.Or(spec.VerifyTimeoutSec, 180)) * time.Second
+
+	// Pre-check verify command against security policy before starting work.
+	if verifyCmd != "" && r.Policy != nil {
+		if dec, reason := r.Policy.Evaluate(sid, "run_command", protocol.RiskExec, map[string]any{"command": verifyCmd}); dec == security.DecisionDeny {
+			return GoalState{}, fmt.Errorf("verify command blocked by policy: %s", reason)
+		}
+	}
+
+	goalCtx, cancel := context.WithCancel(ctx)
+	now := time.Now().UTC()
+	run := &goalRun{
+		state: GoalState{
+			ID:            uuid.New().String(),
+			SessionID:     sid,
+			Goal:          goalText,
+			VerifyCommand: verifyCmd,
+			Status:        GoalRunning,
+			MaxCycles:     maxCycles,
+			StartedAt:     now,
+			UpdatedAt:     now,
+		},
+		cancel: cancel,
+	}
+
+	r.goalMu.Lock()
+	if r.goals == nil {
+		r.goals = make(map[string]*goalRun)
+	}
+	if existing := r.goals[sid]; existing != nil && existing.state.Status == GoalRunning {
+		r.goalMu.Unlock()
+		cancel()
+		return GoalState{}, ErrGoalRunning
+	}
+	r.goals[sid] = run
+	r.goalMu.Unlock()
+
+	defer cancel()
+
+	emitNotice := func(msg string) {
+		if emit == nil || strings.TrimSpace(msg) == "" {
+			return
+		}
+		emit(protocol.Event{
+			SessionID: sid,
+			Timestamp: time.Now().UTC(),
+			Type:      protocol.EventNotice,
+			Payload:   map[string]any{"kind": "goal", "message": msg},
+		})
+	}
+
+	updateState := func(fn func(*GoalState)) GoalState {
+		r.goalMu.Lock()
+		defer r.goalMu.Unlock()
+		fn(&run.state)
+		run.state.UpdatedAt = time.Now().UTC()
+		return run.state.clone()
+	}
+
+	finish := func(status GoalStatus, lastErr string) (GoalState, error) {
+		st := updateState(func(s *GoalState) {
+			s.Status = status
+			s.LastError = lastErr
+			s.FinishedAt = time.Now().UTC()
+		})
+		switch status {
+		case GoalCompleted:
+			emitNotice(fmt.Sprintf("Goal completed in %d cycle(s) (%d steps, $%.4f)", st.Cycle, st.TotalSteps, st.TotalCostUSD))
+			return st, nil
+		case GoalCancelled:
+			emitNotice(fmt.Sprintf("Goal cancelled at cycle %d/%d", st.Cycle, st.MaxCycles))
+			return st, context.Canceled
+		default:
+			msg := fmt.Sprintf("Goal stopped (%s) at cycle %d/%d", status, st.Cycle, st.MaxCycles)
+			if lastErr != "" {
+				msg += ": " + lastErr
+			}
+			emitNotice(msg)
+			return st, nil
+		}
+	}
+
+	noProgressCycles := 0
+	prevCompletedSteps := r.completedPlanSteps(goalCtx, sid)
+	var nextPrompt string
+
+	for cycle := 1; cycle <= maxCycles; cycle++ {
+		if goalCtx.Err() != nil {
+			return finish(GoalCancelled, goalCtx.Err().Error())
+		}
+		updateState(func(s *GoalState) { s.Cycle = cycle })
+		emitNotice(fmt.Sprintf("Goal cycle %d/%d starting", cycle, maxCycles))
+
+		prompt := nextPrompt
+		if cycle == 1 {
+			prompt = buildInitialGoalPrompt(goalText, verifyCmd)
+		}
+
+		var remainingBudget float64
+		if spec.MaxCostUSD > 0 {
+			st, _ := r.GoalStatus(sid)
+			remainingBudget = spec.MaxCostUSD - st.TotalCostUSD
+			if remainingBudget <= 0 {
+				return finish(GoalBudgetExceeded, fmt.Sprintf("reached goal budget $%.4f", spec.MaxCostUSD))
+			}
+		}
+
+		ledgerExtra := r.GoalLedgerSummary(sid)
+		if ledgerExtra != "" {
+			ledgerExtra += "\nWork thoroughly and verify every change before finishing this cycle."
+		}
+
+		trace, err := r.RunTurn(goalCtx, engine.TurnInput{
+			SessionID:      sid,
+			Prompt:         prompt,
+			ApprovalMode:   spec.ApprovalMode,
+			AllowedTools:   spec.AllowedTools,
+			ApprovalHook:   spec.ApprovalHook,
+			AskHook:        spec.AskHook,
+			ExpandMentions: cycle == 1,
+			MaxTurns:       maxSteps,
+			TimeoutSec:     900,
+			MaxCostUSD:     remainingBudget,
+			SystemExtra:    ledgerExtra,
+		}, emit)
+
+		mutated := traceHadMutation(trace)
+		completedSteps := r.completedPlanSteps(goalCtx, sid)
+		planAdvanced := completedSteps > prevCompletedSteps
+		prevCompletedSteps = completedSteps
+		if mutated || planAdvanced {
+			noProgressCycles = 0
+		} else {
+			noProgressCycles++
+		}
+
+		st := updateState(func(s *GoalState) {
+			s.TotalSteps += trace.Steps
+			s.TotalToolCalls += trace.ToolCalls
+			s.Usage.Add(trace.Usage)
+			s.TotalCostUSD += trace.Usage.CostUSD
+			if mutated {
+				s.Milestones = appendBounded(s.Milestones, fmt.Sprintf("cycle %d: edited workspace (%d tools)", cycle, trace.ToolCalls), 12)
+			}
+		})
+
+		if goalCtx.Err() != nil || trace.StopReason == "cancelled" {
+			return finish(GoalCancelled, cmp.Or(trace.Error, "cancelled"))
+		}
+		if trace.StopReason == "cost_limit" || (spec.MaxCostUSD > 0 && st.TotalCostUSD >= spec.MaxCostUSD) {
+			return finish(GoalBudgetExceeded, fmt.Sprintf("spent $%.4f", st.TotalCostUSD))
+		}
+		if err != nil {
+			updateState(func(s *GoalState) {
+				s.DeadEnds = appendBounded(s.DeadEnds, fmt.Sprintf("cycle %d error: %s", cycle, compactLine(err.Error(), 120)), 6)
+			})
+			if noProgressCycles >= noProgressLimit {
+				return finish(GoalBlocked, err.Error())
+			}
+			nextPrompt = fmt.Sprintf("Previous cycle encountered an error: %s\nRecover from the error and continue toward the goal: %s", compactLine(err.Error(), 400), goalText)
+			continue
+		}
+		if trace.StopReason == "loop_detected" {
+			updateState(func(s *GoalState) {
+				s.DeadEnds = appendBounded(s.DeadEnds, fmt.Sprintf("cycle %d: stopped due to repeated loop without progress", cycle), 6)
+			})
+			if noProgressCycles >= noProgressLimit {
+				return finish(GoalBlocked, "repeated tool loop without progress")
+			}
+			nextPrompt = fmt.Sprintf("The previous cycle stopped due to a repeated loop without progress. Take a step back, re-read the relevant files and errors from scratch, and pursue a different approach to complete the goal: %s", goalText)
+			continue
+		}
+
+		pendingPlan := r.pendingPlanTitles(goalCtx, sid)
+
+		// Verification Gate: run verify command if configured.
+		if verifyCmd != "" {
+			emitNotice(fmt.Sprintf("Goal cycle %d/%d verifying: %s", cycle, maxCycles, verifyCmd))
+			vOK, vOut := r.runGoalVerify(goalCtx, sid, verifyCmd, verifyTimeout)
+			summaryLine := compactLine(vOut, 160)
+			updateState(func(s *GoalState) {
+				s.LastVerifyOK = vOK
+				s.LastVerifySummary = summaryLine
+				if vOK {
+					s.Milestones = appendBounded(s.Milestones, fmt.Sprintf("cycle %d: verification passed", cycle), 12)
+				} else {
+					s.DeadEnds = appendBounded(s.DeadEnds, fmt.Sprintf("cycle %d verify failed: %s", cycle, compactLine(vOut, 120)), 6)
+				}
+			})
+			if vOK && len(pendingPlan) == 0 {
+				return finish(GoalCompleted, "")
+			}
+			if !vOK {
+				if noProgressCycles >= noProgressLimit {
+					return finish(GoalBlocked, "verification failed with no workspace progress: "+summaryLine)
+				}
+				nextPrompt = fmt.Sprintf(
+					"Verification command `%s` FAILED after cycle %d.\nOutput:\n%s\n\nFix the failures and continue toward the goal: %s",
+					verifyCmd, cycle, tailText(vOut, 3000), goalText,
+				)
+				continue
+			}
+			// Verification passed, but plan still has pending items.
+			nextPrompt = fmt.Sprintf(
+				"Verification `%s` passed, but remaining plan steps are still incomplete: %s.\nFinish the remaining steps or update the plan if they are complete.",
+				verifyCmd, strings.Join(pendingPlan, "; "),
+			)
+			continue
+		}
+
+		// No verify command: complete when the model naturally finishes with no pending plan steps.
+		if trace.StopReason == "end_turn" && len(pendingPlan) == 0 {
+			return finish(GoalCompleted, "")
+		}
+		if noProgressCycles >= noProgressLimit {
+			return finish(GoalBlocked, "no workspace or plan progress across consecutive cycles")
+		}
+		if len(pendingPlan) > 0 {
+			nextPrompt = fmt.Sprintf(
+				"Continue working on the goal. Remaining incomplete plan steps: %s.\nUpdate plan step statuses as you finish them and verify your changes.",
+				strings.Join(pendingPlan, "; "),
+			)
+		} else {
+			nextPrompt = fmt.Sprintf(
+				"The previous cycle ended with stop_reason=%s before completing the goal. Continue cleanly from where you left off: %s",
+				trace.StopReason, goalText,
+			)
+		}
+	}
+
+	return finish(GoalMaxCycles, fmt.Sprintf("reached max cycles (%d)", maxCycles))
+}
+
+func buildInitialGoalPrompt(goal, verifyCmd string) string {
+	var b strings.Builder
+	b.WriteString(goal)
+	b.WriteString("\n\n[Goal Mode Instructions]\n")
+	b.WriteString("- Use update_plan to track concrete milestones and keep statuses accurate as you progress.\n")
+	b.WriteString("- Make minimal, verified changes and do not stop until the full goal is achieved.\n")
+	if verifyCmd != "" {
+		fmt.Fprintf(&b, "- Completion requires passing the verification gate: `%s`.\n", verifyCmd)
+	}
+	return b.String()
+}
+
+func (r *Runtime) runGoalVerify(ctx context.Context, sessionID, command string, timeout time.Duration) (bool, string) {
+	if r.Policy != nil {
+		if dec, reason := r.Policy.Evaluate(sessionID, "run_command", protocol.RiskExec, map[string]any{"command": command}); dec == security.DecisionDeny {
+			return false, "blocked by policy: " + reason
+		}
+	}
+	t, ok := r.Registry.Get("run_command")
+	if !ok {
+		return false, "run_command tool is not available"
+	}
+	vCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	vCtx = tools.WithScope(vCtx, sessionID, nil)
+	out, err := t.Execute(vCtx, map[string]any{
+		"command":         command,
+		"timeout_seconds": int(timeout.Seconds()),
+	})
+	if err != nil {
+		if strings.TrimSpace(out) != "" {
+			return false, out + "\n" + err.Error()
+		}
+		return false, err.Error()
+	}
+	return true, out
+}
+
+func (r *Runtime) pendingPlanTitles(ctx context.Context, sessionID string) []string {
+	sess, err := r.Store.GetSession(ctx, sessionID)
+	if err != nil || len(sess.Settings.PlanItems) == 0 {
+		return nil
+	}
+	var pending []string
+	for _, item := range sess.Settings.PlanItems {
+		switch strings.ToLower(strings.TrimSpace(item.Status)) {
+		case "completed", "done", "skipped", "failed":
+		default:
+			if title := strings.TrimSpace(item.Title); title != "" {
+				pending = append(pending, title)
+			}
+		}
+	}
+	return pending
+}
+
+func (r *Runtime) completedPlanSteps(ctx context.Context, sessionID string) int {
+	sess, err := r.Store.GetSession(ctx, sessionID)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, item := range sess.Settings.PlanItems {
+		switch strings.ToLower(strings.TrimSpace(item.Status)) {
+		case "completed", "done":
+			n++
+		}
+	}
+	return n
+}
+
+func traceHadMutation(trace protocol.TurnTrace) bool {
+	for _, t := range trace.Tools {
+		if t.Status != "ok" {
+			continue
+		}
+		switch t.ToolName {
+		case "write_file", "edit_file", "apply_patch", "delete_file", "move_file", "git_commit":
+			return true
+		}
+	}
+	return false
+}
+
+func appendBounded(list []string, item string, maxLen int) []string {
+	if strings.TrimSpace(item) == "" {
+		return list
+	}
+	list = append(list, item)
+	if len(list) > maxLen {
+		list = list[len(list)-maxLen:]
+	}
+	return list
+}
+
+func compactLine(s string, maxChars int) string {
+	flat := strings.Join(strings.Fields(s), " ")
+	if len(flat) <= maxChars {
+		return flat
+	}
+	return flat[:max(0, maxChars-1)] + "…"
+}
+
+func tailText(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	return "…(truncated)\n" + s[len(s)-maxBytes:]
+}

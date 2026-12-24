@@ -107,7 +107,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		stablePrompt = strings.ReplaceAll(stablePrompt, e.cfg.Workspace, in.ToolWorkspace)
 		sysDynamic = strings.ReplaceAll(sysDynamic, e.cfg.Workspace, in.ToolWorkspace)
 	}
-	timeoutSec := cmp.Or(e.cfg.Agent.TurnTimeoutSec, 600)
+	timeoutSec := cmp.Or(in.TimeoutSec, e.cfg.Agent.TurnTimeoutSec, 600)
 	scopedCtx := tools.WithScope(ctx, sessID, in.AllowedTools)
 	scopedCtx = tools.WithInteractiveAsk(scopedCtx, in.AskHook != nil)
 	scopedCtx = tools.WithFileStateCache(scopedCtx, e.FileState(sessID))
@@ -208,7 +208,11 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	} else if shared, ok := ctx.Value(budgetKey{}).(*TurnBudget); ok {
 		state.budget = shared
 	} else {
-		state.budget = newTurnBudget(e.cfg.Agent.MaxCostUSD, cmp.Or(e.cfg.Agent.MaxParallelAgents, 4))
+		maxCost := e.cfg.Agent.MaxCostUSD
+		if in.MaxCostUSD > 0 {
+			maxCost = in.MaxCostUSD
+		}
+		state.budget = newTurnBudget(maxCost, cmp.Or(e.cfg.Agent.MaxParallelAgents, 4))
 	}
 	turnCtx = context.WithValue(turnCtx, stateKey{}, state)
 	if state.Mode == "plan" || in.AskHook != nil || (emit != nil && !in.NoBackground) {
@@ -283,9 +287,13 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	var correction []protocol.Message
 	var toolCorrection []protocol.Message
 	var continuation []protocol.Message
+	var loopNudge []protocol.Message
 	invalidToolRetries := 0
 	maxTurns := cmp.Or(in.MaxTurns, e.cfg.Agent.MaxTurns, 50)
 	var recent [][32]byte
+	errFingerprints := map[string]int{}
+	hotEdits := map[string]int{}
+	semanticNudgeSent := false
 	var previousInput int
 	tokenScale := 1.0
 	continuations := 0
@@ -314,7 +322,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		trace.PrefixDigest = fmt.Sprintf("%x", h.Sum(nil))
 	}
 
-	retriedOverflow := false
+	overflowStage := 0
 	for step := 1; step <= maxTurns; step++ {
 		trace.Steps = step
 		if turnCtx.Err() != nil {
@@ -396,6 +404,8 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			msgs = append(msgs, toolCorrection...)
 		} else if len(continuation) > 0 {
 			msgs = append(msgs, continuation...)
+		} else if len(loopNudge) > 0 {
+			msgs = append(msgs, loopNudge...)
 		}
 		req := llm.Request{
 			OutputSchema:    in.OutputSchema,
@@ -484,34 +494,82 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 				}
 			}
 			// Recover from malformed/truncated streamed tool arguments without killing the turn.
-			if toolErr, ok := errors.AsType[*llm.InvalidToolArgsError](err); ok && invalidToolRetries < 2 && !state.Exhausted() && turnCtx.Err() == nil {
+			if toolErr, ok := errors.AsType[*llm.InvalidToolArgsError](err); ok && invalidToolRetries < 3 && !state.Exhausted() && turnCtx.Err() == nil {
 				invalidToolRetries++
-				recordTransition(step, "invalid_tool_args_retry", toolErr.Error(), true)
-				toolCorrection = []protocol.Message{{
-					Role:    protocol.RoleUser,
-					Content: fmt.Sprintf("Your previous tool call failed JSON argument decoding (%s). Re-issue the tool call with a valid JSON object for arguments, or respond directly if you are done.", toolErr.Error()),
-				}}
+				if isTruncatedToolArgsErr(toolErr) {
+					if !boostApplied && e.cfg.Agent.MaxOutputTokensBoost > 0 && hasProfile && prof.MaxTokens > 0 {
+						boostApplied = true
+						requestMaxTokensBoost = min(e.cfg.Agent.MaxOutputTokensBoost, 32768)
+					}
+					recordTransition(step, "truncated_tool_args_retry", toolErr.Error(), true)
+					toolCorrection = []protocol.Message{{
+						Role:    protocol.RoleUser,
+						Content: fmt.Sprintf("Your previous tool call arguments were truncated before completing valid JSON (%s). Re-issue the change in smaller chunks (for example edit_file/apply_patch or split writes) instead of emitting a single huge tool call.", toolErr.Error()),
+					}}
+				} else {
+					recordTransition(step, "invalid_tool_args_retry", toolErr.Error(), true)
+					toolCorrection = []protocol.Message{{
+						Role:    protocol.RoleUser,
+						Content: fmt.Sprintf("Your previous tool call failed JSON argument decoding (%s). Re-issue the tool call with a valid JSON object for arguments, or respond directly if you are done.", toolErr.Error()),
+					}}
+				}
 				step--
 				continue
 			}
-			// On context overflow, attempt emergency compaction once and retry step.
-			if apiErr, ok := errors.AsType[*llm.APIError](err); ok && !retriedOverflow && apiErr.Kind == llm.ErrKindContextOverflow {
-				retriedOverflow = true
-				newHead, cErr := e.compact(turnCtx, sess.ID, send, "overflow")
-				if cErr == nil {
-					recordTransition(step, "overflow_compact_retry", "compacted after context overflow", true)
-					if newHead != "" && newHead != headID {
-						headID = newHead
+			// 3-level progressive context overflow recovery ladder:
+			//   L1: zero-LLM-cost aggressive tool output pruning
+			//   L2: standard structured compaction
+			//   L3: halved-input fallback compaction if L2 itself overflows
+			if apiErr, ok := errors.AsType[*llm.APIError](err); ok && overflowStage < 3 && apiErr.Kind == llm.ErrKindContextOverflow {
+				if overflowStage == 0 {
+					overflowStage = 1
+					if _, freed := e.pruneToolResultsAggressive(turnCtx, sess.ID, history, 2); freed > 0 {
+						recordTransition(step, "overflow_prune_retry", fmt.Sprintf("aggressively pruned %d bytes of older tool outputs after context overflow", freed), true)
 						previousInput = 0
 						tokenScale = 1.0
 						step--
 						continue
 					}
-				} else {
-					recordTransition(step, "compact_failed", cErr.Error(), true)
-					if e.compactFailureCount(sess.ID) >= maxCompactFailures {
-						recordTransition(step, "compact_limit_reached", cErr.Error(), true)
-						return e.finishTurn(turnCtx, trace, send, fmt.Errorf("context compaction failed %d times: %w", maxCompactFailures, cErr))
+				}
+				if overflowStage <= 1 {
+					overflowStage = 2
+					newHead, cErr := e.compact(turnCtx, sess.ID, send, "overflow")
+					if cErr == nil {
+						recordTransition(step, "overflow_compact_retry", "compacted after context overflow", true)
+						if newHead != "" && newHead != headID {
+							headID = newHead
+							previousInput = 0
+							tokenScale = 1.0
+							step--
+							continue
+						}
+					} else {
+						recordTransition(step, "compact_failed", cErr.Error(), true)
+						if e.compactFailureCount(sess.ID) >= maxCompactFailures {
+							recordTransition(step, "compact_limit_reached", cErr.Error(), true)
+							return e.finishTurn(turnCtx, trace, send, fmt.Errorf("context compaction failed %d times: %w", maxCompactFailures, cErr))
+						}
+						// L3: if the summarizer itself hit context overflow, retry once with halved input budget.
+						if sumAPI, ok := errors.AsType[*llm.APIError](cErr); ok && (sumAPI.Kind == llm.ErrKindContextOverflow || sumAPI.Kind == llm.ErrKindBadRequest) {
+							overflowStage = 3
+							halved := max(8000, cmp.Or(e.cfg.Agent.CompactInputChars, 48000)/2)
+							if hHead, hErr := e.compactWithInputLimit(turnCtx, sess.ID, send, "overflow_halved", halved); hErr == nil {
+								recordTransition(step, "overflow_compact_halved_retry", fmt.Sprintf("compacted with halved transcript limit (%d chars)", halved), true)
+								if hHead != "" && hHead != headID {
+									headID = hHead
+									previousInput = 0
+									tokenScale = 1.0
+									step--
+									continue
+								}
+							} else {
+								recordTransition(step, "compact_failed", hErr.Error(), true)
+								if e.compactFailureCount(sess.ID) >= maxCompactFailures {
+									recordTransition(step, "compact_limit_reached", hErr.Error(), true)
+									return e.finishTurn(turnCtx, trace, send, fmt.Errorf("context compaction failed %d times: %w", maxCompactFailures, hErr))
+								}
+							}
+						}
 					}
 				}
 			}
@@ -528,6 +586,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		}
 		toolCorrection = nil
 		continuation = nil
+		loopNudge = nil
 
 		previousInput = resp.Usage.InputTokens
 		if resp.Usage.InputTokens > 0 && estimate > 0 {
@@ -677,6 +736,41 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 				}
 			}
 			loopStopped = loopStopped || repeats >= 4
+
+			// Semantic oscillation guard: detect repeated error fingerprints or
+			// repeated edits to the same file without any passing check.
+			if tr.IsError {
+				if fp := errorFingerprint(tr.Name, tr.Content); fp != "" {
+					errFingerprints[fp]++
+					if errFingerprints[fp] >= 5 {
+						loopStopped = true
+					} else if errFingerprints[fp] >= 3 && !semanticNudgeSent {
+						semanticNudgeSent = true
+						recordTransition(step, "semantic_loop_nudge", fmt.Sprintf("repeated error pattern in %s (%d times)", tr.Name, errFingerprints[fp]), true)
+						loopNudge = []protocol.Message{{
+							Role:    protocol.RoleUser,
+							Content: "<system-reminder>You have hit the same error pattern multiple times in a row. Stop repeating minor variations: re-read the relevant code and full error output carefully, reconsider your root-cause hypothesis, or try a different strategy.</system-reminder>",
+						}}
+					}
+				}
+			} else {
+				switch tr.Name {
+				case "run_command", "bash", "shell":
+					clear(hotEdits)
+				case "edit_file", "write_file", "apply_patch":
+					if p, ok := resp.ToolCalls[i].Arguments["path"].(string); ok && strings.TrimSpace(p) != "" {
+						hotEdits[p]++
+						if hotEdits[p] >= 5 && !semanticNudgeSent {
+							semanticNudgeSent = true
+							recordTransition(step, "semantic_loop_nudge", fmt.Sprintf("repeated edits to %s without a passing verification command", p), true)
+							loopNudge = []protocol.Message{{
+								Role:    protocol.RoleUser,
+								Content: fmt.Sprintf("<system-reminder>You have edited %s %d times without a passing verification run. Pause, inspect the file holistically, and verify before making further edits.</system-reminder>", p, hotEdits[p]),
+							}}
+						}
+					}
+				}
+			}
 		}
 		if state.Exhausted() {
 			trace.StopReason = "cost_limit"
@@ -789,6 +883,36 @@ func (e *Engine) finishTurn(ctx context.Context, trace protocol.TurnTrace, send 
 		send(protocol.EventDone, donePayload)
 	}
 	return trace, err
+}
+
+func isTruncatedToolArgsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var parts []string
+	parts = append(parts, err.Error())
+	if toolErr, ok := errors.AsType[*llm.InvalidToolArgsError](err); ok && toolErr.Err != nil {
+		parts = append(parts, toolErr.Err.Error())
+	}
+	msg := strings.ToLower(strings.Join(parts, " "))
+	return strings.Contains(msg, "unexpected eof") ||
+		strings.Contains(msg, "unterminated") ||
+		strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "truncated")
+}
+
+func errorFingerprint(toolName, content string) string {
+	for line := range strings.SplitSeq(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if len(line) > 120 {
+			line = line[:120]
+		}
+		return strings.ToLower(strings.TrimSpace(toolName)) + "|" + strings.ToLower(line)
+	}
+	return ""
 }
 
 // runtimePromptBlock tells the model which provider, model, and approval/sandbox

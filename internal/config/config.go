@@ -423,6 +423,7 @@ func Default() Config {
 			CompactInputChars:      48000,
 			CompactMaxFailures:     3,
 			MaxOutputContinuations: 2,
+			MaxOutputTokensBoost:   8192,
 			MaxToolOutputBytes:     30720,
 			MaxSubagentDepth:       2,
 			MaxParallelAgents:      4,
