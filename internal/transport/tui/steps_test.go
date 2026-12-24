@@ -57,7 +57,7 @@ func TestThinkingActivitySummary(t *testing.T) {
 	m.noteToolFailure()
 	raw := strings.Join(m.entries[0].render(m.contentWidth(), true), "\n")
 	plain := xansi.Strip(raw)
-	if !strings.Contains(plain, "▸ Thought for ") ||
+	if !strings.Contains(plain, "✧ Thought for ") ||
 		!strings.Contains(plain, "searched for 5 patterns, read 6 files, listed 1 directory, ran 4 shell commands · 1 failed") {
 		t.Fatalf("thinking summary = %q", plain)
 	}
@@ -67,7 +67,7 @@ func TestThinkingActivitySummary(t *testing.T) {
 	m.entries[0].expanded = true
 	m.entries[0].invalidate()
 	expanded := xansi.Strip(strings.Join(m.entries[0].render(m.contentWidth(), true), "\n"))
-	if !strings.Contains(expanded, "inspecting auth refresh flow") || !strings.Contains(expanded, "Ctrl+O to collapse") {
+	if !strings.Contains(expanded, "✦ Thought for ") || !strings.Contains(expanded, "inspecting auth refresh flow") || !strings.Contains(expanded, "Ctrl+O to collapse") {
 		t.Fatalf("expanded thought = %q", expanded)
 	}
 }

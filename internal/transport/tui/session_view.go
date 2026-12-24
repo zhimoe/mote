@@ -58,16 +58,28 @@ func (m *model) applySession(sess protocol.Session, msgs []protocol.Message) {
 			if strings.TrimSpace(msg.Content) != "" {
 				m.entries = append(m.entries, entry{kind: entryAssistant, text: msg.Content, messageID: msg.ID})
 			}
+			batchID := ""
+			if len(msg.ToolCalls) > 1 {
+				batchID = msg.ID
+			}
 			for _, call := range msg.ToolCalls {
 				if lastThinking >= 0 && lastThinking < len(m.entries) && m.entries[lastThinking].kind == entryThinking {
 					m.entries[lastThinking].activity.addTool(call.Name)
 					m.entries[lastThinking].invalidate()
 				}
+				var patchFiles []string
+				if strings.EqualFold(strings.TrimSpace(call.Name), "apply_patch") {
+					if patch, ok := call.Arguments["patch"].(string); ok {
+						patchFiles = patchTargets(patch)
+					}
+				}
 				m.entries = append(m.entries, entry{
-					kind:      entryTool,
-					title:     call.Name,
-					detail:    summarizeToolArgs(call.Name, call.Arguments),
-					messageID: msg.ID,
+					kind:       entryTool,
+					title:      call.Name,
+					detail:     summarizeToolArgs(call.Name, call.Arguments),
+					batchID:    batchID,
+					patchFiles: patchFiles,
+					messageID:  msg.ID,
 				})
 				if call.ID != "" {
 					m.toolEntries[call.ID] = len(m.entries) - 1

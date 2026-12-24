@@ -123,7 +123,7 @@ TUI 支持 Program Status Protocol（OSC 7501，由 Rex 提出），向兼容终
 
 交互式 TUI 中 `update_plan` 默认可用（无需进入 `/plan` 或 `tool_search`）：模型会在输入框上方实时维护最多 12 步的任务清单（`●` 进行中、`○` 待办、`✓` 完成、`✗` 失败、`⊘` 跳过），显示 `N/M steps`、失败/跳过计数和当前活动焦点；全部进入终态后自动隐藏。超过 7 步时显示 `⋮ N earlier` / `⋮ N more` 窗口。
 
-思考行折叠时显示耗时、随后的工具活动摘要和思考预览，例如 `▸ Thought for 4s, searched for 2 patterns, read 2 files · 1 failed · Let me inspect…`；连续的同类型工具调用会合并为一行活动摘要（`✓ Explored 1 file, 1 search (main.go, main)`、`✓ Ran 2 commands (go test ./..., go build ./...)`、`✓ Edited 2 files (…)`），运行中显示 `Running command…` 和实时输出尾部，失败的工具单独以红色显示。`Ctrl+O` 展开或折叠最近一条思考或工具活动组，展开内容以左侧竖线作为块级输出显示（包括 Markdown 代码高亮和 diff 底色）；`/expand all`、`/expand collapse` 批量切换。恢复历史会话时同样按消息重建思考摘要、工具分组和耗时。`/plan` 与 `update_plan` 的计划草稿流程保持不变。
+思考行折叠时显示耗时、随后的工具活动摘要和思考预览，例如 `✧ Thought for 4s, searched for 2 patterns, read 2 files, checked 1 web source · 1 failed · Let me inspect…`（展开时图标切换为实心 `✦`）；连续的同类型工具调用按语义分类合并为一行活动摘要（`✓ Explored 1 file, 1 search (main.go, main)`、`✓ Ran 2 commands (go test ./..., go build ./...)`、`✓ Edited 2 files (…)`、`✓ Fetched 2 pages (go.dev, …)`、`✓ Checked git (status, diff)`、`✓ Queried github 2 times (…)`），元工具（如 `tool_search`）静默吸收不打断分组；并行调用显示 `(done/total done)` 进度与墙钟耗时，运行中命令展示实时输出尾部与长耗时心跳，失败项保持在组内并以红色组头 + `⎿` 内联错误行呈现；多子代理并行调用以树形列表展示进度与状态。`Ctrl+O` 展开或折叠最近一条思考或工具活动组，展开内容以左侧竖线作为块级输出显示（包括 Markdown 代码高亮和 diff 底色）；`/expand all`、`/expand collapse` 批量切换。恢复历史会话时同样按消息重建思考摘要、工具分组和耗时。详细设计规范见 [tui-activity-spec.md](tui-activity-spec.md)。`/plan` 与 `update_plan` 的计划草稿流程保持不变。
 
 ## 计划、审查、任务、子代理
 

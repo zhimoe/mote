@@ -17,7 +17,7 @@ func TestConsecutiveToolsRenderAsGroup(t *testing.T) {
 	m.refreshViewport(true)
 
 	collapsed := xansi.Strip(m.vp.GetContent())
-	for _, want := range []string{"Explored 2 files, 1 search", "(a.go, b.go)", "25ms", "Ctrl+O to expand"} {
+	for _, want := range []string{"Explored 2 files, 1 search", "(a.go, b.go +1)", "25ms", "Ctrl+O to expand"} {
 		if !strings.Contains(collapsed, want) {
 			t.Fatalf("collapsed group missing %q:\n%s", want, collapsed)
 		}
@@ -109,5 +109,103 @@ func TestCyclePermissionModeOnlyAutoAndYolo(t *testing.T) {
 	m.cyclePermissionMode()
 	if got := rt.Policy.SessionMode(m.sessionID); got != "yolo" {
 		t.Fatalf("mode after rejected invalid mode = %q, want yolo", got)
+	}
+}
+
+func TestWebGitMcpAndSilentMetaGrouping(t *testing.T) {
+	m, _ := newTestModel(t, "fixture-key")
+	m.width, m.height = 140, 40
+
+	// SilentMeta (tool_search) bridges consecutive Explore calls without splitting.
+	m.appendEntry(entry{kind: entryTool, title: "read_file", detail: "a.go", text: "package a", durationMS: 10})
+	m.appendEntry(entry{kind: entryTool, title: "tool_search", detail: "web_fetch", text: "found web_fetch", durationMS: 5})
+	m.appendEntry(entry{kind: entryTool, title: "read_file", detail: "b.go", text: "package b", durationMS: 12})
+
+	// Web fetch group with one failure inline (group stays intact).
+	m.appendEntry(entry{kind: entryTool, title: "web_fetch", detail: "https://go.dev/doc/effective_go", text: "ok", batchID: "b1", durationMS: 120})
+	m.appendEntry(entry{kind: entryTool, title: "web_fetch", detail: "https://pkg.go.dev/net/http", text: "ok", batchID: "b1", durationMS: 300})
+	m.appendEntry(entry{kind: entryTool, title: "web_fetch", detail: "https://private.local/secret", text: "blocked by egress policy", isError: true, batchID: "b1", durationMS: 40})
+
+	// Git read-only group followed by outcome-first standalone commit.
+	m.appendEntry(entry{kind: entryTool, title: "git_status", detail: "", text: "M a.go", durationMS: 8})
+	m.appendEntry(entry{kind: entryTool, title: "git_diff", detail: "", text: "+line", durationMS: 12})
+	m.appendEntry(entry{kind: entryTool, title: "git_commit", detail: "feat: polish tui", text: "[main abc1234]", durationMS: 30})
+
+	// MCP grouped by server name.
+	m.appendEntry(entry{kind: entryTool, title: "mcp__github__list_prs", detail: "", text: "[]", durationMS: 80})
+	m.appendEntry(entry{kind: entryTool, title: "mcp__github__get_issue", detail: "", text: "{}", durationMS: 70})
+
+	// Standalone skill tool (single icon, no stacked double glyph).
+	m.appendEntry(entry{kind: entryTool, title: "load_skill", detail: "use-modern-go", text: "loaded", durationMS: 5})
+
+	m.refreshViewport(true)
+	content := xansi.Strip(m.vp.GetContent())
+
+	for _, want := range []string{
+		"Explored 2 files (a.go, b.go) · 22ms",
+		"✗ Fetched 3 pages (go.dev/…/effective_go, pkg.go.dev/…/http +1) · 1 failed · 300ms",
+		"⎿ ✗ web_fetch (private.local/secret): blocked by egress policy",
+		"✓ Checked git (status, diff) · 20ms",
+		"✓ Committed · feat: polish tui",
+		"✓ Queried github 2 times (list_prs, get_issue) · 150ms",
+		"✓ Loaded skill · use-modern-go",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("transcript missing %q:\n%s", want, content)
+		}
+	}
+	if strings.Contains(content, "tool_search") {
+		t.Fatalf("SilentMeta tool_search should be hidden when collapsed:\n%s", content)
+	}
+	if strings.Contains(content, "◈") || strings.Contains(content, "✓ ✦") {
+		t.Fatalf("should not render double icons or ambiguous width glyphs:\n%s", content)
+	}
+}
+
+func TestParallelRunningProgressAndSubagentTree(t *testing.T) {
+	m, _ := newTestModel(t, "fixture-key")
+	m.width, m.height = 140, 40
+
+	// Parallel running web fetches (1/3 done).
+	m.appendEntry(entry{kind: entryTool, title: "web_fetch", detail: "https://a.example.com", running: false, durationMS: 100})
+	m.appendEntry(entry{kind: entryTool, title: "web_fetch", detail: "https://b.example.com", running: true})
+	m.appendEntry(entry{kind: entryTool, title: "web_fetch", detail: "https://c.example.com", running: true})
+
+	// Parallel subagent tree (1 done, 1 running).
+	m.appendEntry(entry{kind: entryTool, title: "spawn_agent", detail: "Explorer (Inspect router)", text: "found 3 routes", meta: "400ms", durationMS: 400, batchID: "ag1"})
+	m.appendEntry(entry{kind: entryTool, title: "spawn_agent", detail: "Reviewer (Audit egress)", text: "Reading 2 files…", running: true, batchID: "ag1"})
+
+	m.refreshViewport(true)
+	content := xansi.Strip(m.vp.GetContent())
+
+	for _, want := range []string{
+		"Fetching 3 pages (1/3 done) (b.example.com, c.example.com)",
+		"Running 2 subagents (1/2 done)",
+		"├─ ✓ Explorer (Inspect router) · 400ms · Done",
+		"└─ ◌ Reviewer (Audit egress)",
+		"⎿ Reading 2 files…",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("parallel/subagent view missing %q:\n%s", want, content)
+		}
+	}
+	if strings.Contains(content, "◈") {
+		t.Fatalf("subagent tree must not use ambiguous glyph ◈:\n%s", content)
+	}
+}
+
+func TestThoughtActivityIncludesWebGitMcpAgents(t *testing.T) {
+	var counts activityCounts
+	counts.addTool("tool_search")
+	counts.addTool("update_plan")
+	counts.addTool("web_fetch")
+	counts.addTool("web_search")
+	counts.addTool("git_status")
+	counts.addTool("mcp__github__list_prs")
+	counts.addTool("spawn_agent")
+	got := counts.summary()
+	want := "checked 2 web sources, checked git, queried 1 MCP tool, ran 1 subagent"
+	if got != want {
+		t.Fatalf("activity summary = %q, want %q", got, want)
 	}
 }

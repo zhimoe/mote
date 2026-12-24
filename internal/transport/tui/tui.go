@@ -107,6 +107,8 @@ type model struct {
 	initDraft      *runtime.InstructionDraft
 	contextTokens  int
 	toolEntries    map[string]int
+	toolBatchID    string
+	toolBatchSeq   int
 	thoughtEntry   int
 	watchedTasks   map[string]bool
 	taskCheck      time.Time
@@ -854,8 +856,10 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		m.phase = "Thinking"
 		m.phaseDetail = ""
 		m.thoughtStarted = time.Time{}
+		m.toolBatchID = ""
 	case protocol.EventThinkingDelta:
 		if s, ok := ev.Payload["text"].(string); ok && s != "" {
+			m.toolBatchID = ""
 			if m.thoughtStarted.IsZero() {
 				m.thoughtStarted = time.Now()
 			}
@@ -865,6 +869,7 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		}
 	case protocol.EventTextDelta:
 		if s, ok := ev.Payload["text"].(string); ok && s != "" {
+			m.toolBatchID = ""
 			m.flushThinking()
 			m.streamBuf.WriteString(s)
 			m.phase = "Generating"
@@ -889,13 +894,26 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 			m.refreshViewport(false)
 			return waitEvent(m.ctx, m.evCh)
 		}
+		if m.toolBatchID == "" {
+			m.toolBatchSeq++
+			m.toolBatchID = fmt.Sprintf("b%d", m.toolBatchSeq)
+		}
+		var patchFiles []string
+		if strings.EqualFold(strings.TrimSpace(name), "apply_patch") {
+			if patch, ok := args["patch"].(string); ok {
+				patchFiles = patchTargets(patch)
+			}
+		}
 		m.noteToolActivity(name)
 		m.entries = append(m.entries, entry{
-			kind:     entryTool,
-			title:    cmp.Or(name, "tool"),
-			detail:   summarizeToolArgs(name, args),
-			running:  true,
-			expanded: m.prefs.ExpandToolOutput,
+			kind:       entryTool,
+			title:      cmp.Or(name, "tool"),
+			detail:     summarizeToolArgs(name, args),
+			batchID:    m.toolBatchID,
+			startedAt:  time.Now(),
+			patchFiles: patchFiles,
+			running:    true,
+			expanded:   m.prefs.ExpandToolOutput,
 		})
 		if callID != "" {
 			m.toolEntries[callID] = len(m.entries) - 1
@@ -930,6 +948,7 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		e := &m.entries[idx]
 		e.title = cmp.Or(name, e.title)
 		e.running = false
+		e.finishedAt = time.Now()
 		e.isError = isErr
 		e.expanded = e.expanded || m.prefs.ExpandToolOutput
 		e.text = content
@@ -940,6 +959,9 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		e.durationMS = int64(duration)
 		e.invalidate()
 		delete(m.toolEntries, callID)
+		if len(m.toolEntries) == 0 {
+			m.toolBatchID = ""
+		}
 		m.phase = "Thinking"
 		m.phaseDetail = ""
 		m.refreshViewport(false)
@@ -1893,6 +1915,51 @@ func summarizeToolArgs(name string, args map[string]any) string {
 			default:
 				return fmt.Sprintf("%d files", len(paths))
 			}
+		}
+	case "browser":
+		action := str("action")
+		target := str("url", "selector", "ref", "text", "path")
+		if action != "" && target != "" {
+			if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+				target = shortenWebURL(target)
+			}
+			return truncateCells(action+" "+target, 90)
+		}
+		if action != "" {
+			return action
+		}
+	case "spawn_agent", "task":
+		profile := str("profile", "role", "agent_profile")
+		desc := str("title", "description", "task")
+		if profile != "" && desc != "" {
+			return truncateCells(profile+" ("+desc+")", 90)
+		}
+		if desc != "" {
+			return desc
+		}
+		if profile != "" {
+			return profile
+		}
+	case "wait_agent", "send_agent", "cancel_agent", "agent_changes", "merge_agent", "answer_agent":
+		if id := str("agent_id", "id"); id != "" {
+			return "#" + shortID(id)
+		}
+	case "load_skill", "use_skill":
+		if v := str("name", "skill"); v != "" {
+			return v
+		}
+	case "memory":
+		action := str("action")
+		text := str("text", "id")
+		if action != "" && text != "" {
+			return truncateCells(action+": "+text, 90)
+		}
+		if action != "" {
+			return action
+		}
+	case "git_commit":
+		if v := str("message"); v != "" {
+			return v
 		}
 	}
 	for _, key := range []string{"command", "path", "file_path", "pattern", "query", "url", "task", "description"} {

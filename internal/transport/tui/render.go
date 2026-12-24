@@ -2,9 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +42,11 @@ type entry struct {
 	title      string
 	detail     string
 	meta       string
+	batchID    string
 	durationMS int64
+	startedAt  time.Time
+	finishedAt time.Time
+	patchFiles []string
 	messageID  string
 	lines      []string
 	isError    bool
@@ -519,11 +525,11 @@ func (e *entry) renderLines(width int, showThoughts bool) []string {
 			}
 			label += fmt.Sprintf(" (%d %s)", lineCount, noun)
 		}
-		arrow := "▸"
+		icon := "✧"
 		if e.expanded {
-			arrow = "▾"
+			icon = "✦"
 		}
-		base := "  " + thoughtStyle.Render(arrow+" "+label)
+		base := "  " + thoughtStyle.Render(icon+" "+label)
 		if e.expanded {
 			out := []string{appendHint(base, "Ctrl+O to collapse", width)}
 			out = append(out, blockLines(e.text, width, 2, mutedStyle, borderStyle, false, 120)...)
@@ -595,42 +601,104 @@ func renderUserMessage(text string, width int) []string {
 type toolCategory int
 
 const (
-	toolOther toolCategory = iota
+	toolStandalone toolCategory = iota
 	toolExplore
 	toolCommand
 	toolEdit
+	toolWeb
+	toolGit
+	toolMcp
+	toolAgent
+	toolSilentMeta
 )
 
 func toolCategoryOf(name string) toolCategory {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "read_file", "read", "grep", "glob", "list_dir", "list_directory", "find":
+	n := strings.ToLower(strings.TrimSpace(name))
+	if isSilentMetaTool(n) {
+		return toolSilentMeta
+	}
+	if isWebTool(n) {
+		return toolWeb
+	}
+	if isGitReadTool(n) {
+		return toolGit
+	}
+	switch toolKindOf(n) {
+	case toolKindRead, toolKindSearch:
 		return toolExplore
-	case "run_command", "bash", "write_stdin", "bash_output", "kill_shell", "shell":
+	case toolKindExec:
 		return toolCommand
-	case "write_file", "edit_file", "apply_patch", "delete_file", "move_file", "write", "edit":
+	case toolKindEdit:
 		return toolEdit
+	case toolKindMcp:
+		return toolMcp
+	case toolKindTask:
+		return toolAgent
 	default:
-		return toolOther
+		return toolStandalone
+	}
+}
+
+func isMergeableToolCat(cat toolCategory) bool {
+	switch cat {
+	case toolExplore, toolCommand, toolEdit, toolWeb, toolGit, toolMcp:
+		return true
+	default:
+		return false
 	}
 }
 
 func isGroupableTool(e *entry) bool {
-	return e.kind == entryTool && !e.isError && toolCategoryOf(e.title) != toolOther
+	if e.kind != entryTool {
+		return false
+	}
+	cat := toolCategoryOf(e.title)
+	return isMergeableToolCat(cat) || cat == toolAgent
 }
 
-// toolGroupRun returns the contiguous run of same-category tools around idx.
+func sameToolGroupMember(anchor *entry, candidate *entry) bool {
+	if candidate.kind != entryTool {
+		return false
+	}
+	cat := toolCategoryOf(candidate.title)
+	if cat == toolSilentMeta {
+		return true
+	}
+	anchorCat := toolCategoryOf(anchor.title)
+	if cat != anchorCat {
+		return false
+	}
+	if anchorCat == toolAgent {
+		// Group consecutive subagent spawns/tasks into a single tree, while
+		// keeping distinct coordination verbs (wait_agent, merge_agent, ...)
+		// on their own clear rows.
+		return isSubagentSpawnTool(anchor.title) && isSubagentSpawnTool(candidate.title)
+	}
+	return isMergeableToolCat(anchorCat)
+}
+
+// toolGroupRun returns the contiguous run of same-category tools around idx,
+// silently bridging over SilentMeta tools (such as tool_search).
 func toolGroupRun(entries []entry, idx int) (int, int) {
 	if idx < 0 || idx >= len(entries) || !isGroupableTool(&entries[idx]) {
 		return idx, idx
 	}
-	cat := toolCategoryOf(entries[idx].title)
+	anchor := &entries[idx]
 	start := idx
-	for start > 0 && isGroupableTool(&entries[start-1]) && toolCategoryOf(entries[start-1].title) == cat {
+	for start > 0 && sameToolGroupMember(anchor, &entries[start-1]) {
 		start--
 	}
+	// Do not swallow leading silent meta entries into this run.
+	for start < idx && toolCategoryOf(entries[start].title) == toolSilentMeta {
+		start++
+	}
 	end := idx + 1
-	for end < len(entries) && isGroupableTool(&entries[end]) && toolCategoryOf(entries[end].title) == cat {
+	for end < len(entries) && sameToolGroupMember(anchor, &entries[end]) {
 		end++
+	}
+	// Trim trailing silent meta entries that are not bridging to another member.
+	for end > idx+1 && toolCategoryOf(entries[end-1].title) == toolSilentMeta {
+		end--
 	}
 	return start, end
 }
@@ -654,10 +722,17 @@ func toolGroupExpanded(entries []entry) bool {
 }
 
 // renderEntries renders the transcript, grouping consecutive tool calls of the
-// same kind into compact niya-style activity rows that expand on demand.
+// same semantic category into compact activity rows that expand on demand.
 func renderEntries(entries []entry, width int, showThoughts bool) []string {
 	var out []string
 	for i := 0; i < len(entries); {
+		if entries[i].kind == entryTool && toolCategoryOf(entries[i].title) == toolSilentMeta {
+			if entries[i].expanded {
+				out = append(out, entries[i].render(width, showThoughts)...)
+			}
+			i++
+			continue
+		}
 		if isGroupableTool(&entries[i]) {
 			_, end := toolGroupRun(entries, i)
 			group := make([]*entry, 0, end-i)
@@ -693,86 +768,355 @@ func counted(n int, singular, plural string) string {
 }
 
 func groupDurationMS(group []*entry) int64 {
-	var total int64
+	var minStart, maxEnd time.Time
+	allStamped := false
+	hasVisible := false
 	for _, e := range group {
-		total += e.durationMS
+		if toolCategoryOf(e.title) == toolSilentMeta {
+			continue
+		}
+		if !hasVisible {
+			hasVisible = true
+			allStamped = true
+		}
+		if e.startedAt.IsZero() || e.finishedAt.IsZero() || e.finishedAt.Before(e.startedAt) {
+			allStamped = false
+			break
+		}
+		if minStart.IsZero() || e.startedAt.Before(minStart) {
+			minStart = e.startedAt
+		}
+		if e.finishedAt.After(maxEnd) {
+			maxEnd = e.finishedAt
+		}
+	}
+	if hasVisible && allStamped && !minStart.IsZero() {
+		if ms := maxEnd.Sub(minStart).Milliseconds(); ms > 0 {
+			return ms
+		}
+	}
+	// Fallback when wall-clock timestamps are unavailable (e.g. history replay):
+	// take max within each parallel batch, summed across distinct batches.
+	var total int64
+	batchMax := map[string]int64{}
+	var batchOrder []string
+	for _, e := range group {
+		if toolCategoryOf(e.title) == toolSilentMeta {
+			continue
+		}
+		if e.batchID == "" {
+			total += e.durationMS
+			continue
+		}
+		if prev, ok := batchMax[e.batchID]; !ok {
+			batchMax[e.batchID] = e.durationMS
+			batchOrder = append(batchOrder, e.batchID)
+		} else if e.durationMS > prev {
+			batchMax[e.batchID] = e.durationMS
+		}
+	}
+	for _, id := range batchOrder {
+		total += batchMax[id]
 	}
 	return total
 }
 
-func toolGroupSummary(group []*entry, cat toolCategory, running bool) string {
-	if running {
-		label := "Running tool…"
-		preview := ""
-		for _, e := range group {
-			if e.running && strings.TrimSpace(e.detail) != "" {
-				preview = oneLine(e.detail)
-				break
+func shortenWebURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return truncateCells(oneLine(s), 44)
+	}
+	host := u.Host
+	p := strings.Trim(u.Path, "/")
+	if p == "" {
+		return host
+	}
+	parts := strings.Split(p, "/")
+	tail := parts[len(parts)-1]
+	if len(parts) > 1 {
+		tail = "…/" + tail
+	}
+	return truncateCells(host+"/"+tail, 44)
+}
+
+func mcpServerAndTool(name string) (server, tool string) {
+	n := strings.TrimSpace(name)
+	if rest, ok := strings.CutPrefix(n, "mcp__"); ok {
+		if s, t, found := strings.Cut(rest, "__"); found && s != "" {
+			return s, t
+		}
+		return "MCP", rest
+	}
+	if rest, ok := strings.CutPrefix(n, "mcp_"); ok {
+		return "MCP", rest
+	}
+	return "MCP", n
+}
+
+func formatPreviews(previews []string, total int) string {
+	if len(previews) == 0 {
+		return ""
+	}
+	joined := strings.Join(previews, ", ")
+	if extra := total - len(previews); extra > 0 {
+		joined += fmt.Sprintf(" +%d", extra)
+	}
+	return "(" + joined + ")"
+}
+
+func firstNonEmptyLine(s string) string {
+	for line := range strings.SplitSeq(sanitizeOutput(s), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			return oneLine(line)
+		}
+	}
+	return ""
+}
+
+func runningCommandHeartbeat(group []*entry) string {
+	var slowest time.Duration
+	var lines int
+	for _, e := range group {
+		if !e.running || e.startedAt.IsZero() {
+			continue
+		}
+		d := time.Since(e.startedAt)
+		if d > slowest {
+			slowest = d
+			if strings.TrimSpace(e.text) != "" {
+				lines = strings.Count(strings.TrimRight(e.text, "\n"), "\n") + 1
 			}
 		}
+	}
+	if slowest < 2*time.Second {
+		return ""
+	}
+	dur := formatDuration(slowest)
+	if lines > 0 {
+		return fmt.Sprintf(" (%s · %s)", dur, counted(lines, "line", "lines"))
+	}
+	return fmt.Sprintf(" (%s)", dur)
+}
+
+func toolGroupSummary(group []*entry, cat toolCategory, running bool) string {
+	visible := make([]*entry, 0, len(group))
+	for _, e := range group {
+		if toolCategoryOf(e.title) != toolSilentMeta {
+			visible = append(visible, e)
+		}
+	}
+	if running {
+		doneCount := 0
+		var activePreviews []string
+		addActive := func(s string) {
+			s = truncateCells(oneLine(s), 40)
+			if s == "" || len(activePreviews) >= 2 || slices.Contains(activePreviews, s) {
+				return
+			}
+			activePreviews = append(activePreviews, s)
+		}
+		for _, e := range visible {
+			if !e.running {
+				doneCount++
+				continue
+			}
+			detail := oneLine(e.detail)
+			if cat == toolWeb && strings.EqualFold(e.title, "web_fetch") {
+				detail = shortenWebURL(detail)
+			}
+			addActive(detail)
+		}
+		total := len(visible)
+		label := "Running tool…"
 		switch cat {
 		case toolExplore:
-			label = "Exploring…"
+			if total >= 2 {
+				label = fmt.Sprintf("Exploring %s", counted(total, "item", "items"))
+			} else {
+				label = "Exploring…"
+			}
 		case toolCommand:
-			label = "Running command…"
+			if total >= 2 {
+				label = fmt.Sprintf("Running %s", counted(total, "command", "commands"))
+			} else {
+				label = "Running command…"
+			}
 		case toolEdit:
-			label = "Editing files…"
+			if total >= 2 {
+				label = fmt.Sprintf("Editing %s", counted(total, "file", "files"))
+			} else {
+				label = "Editing files…"
+			}
+		case toolWeb:
+			fetches, searches, browsers := 0, 0, 0
+			for _, e := range visible {
+				switch strings.ToLower(strings.TrimSpace(e.title)) {
+				case "web_fetch":
+					fetches++
+				case "web_search":
+					searches++
+				case "browser":
+					browsers++
+				}
+			}
+			switch {
+			case fetches > 0 && searches == 0 && browsers == 0:
+				if fetches >= 2 {
+					label = fmt.Sprintf("Fetching %s", counted(fetches, "page", "pages"))
+				} else {
+					label = "Fetching page…"
+				}
+			case searches > 0 && fetches == 0 && browsers == 0:
+				if searches >= 2 {
+					label = fmt.Sprintf("Searching web (%d queries)", searches)
+				} else {
+					label = "Searching web…"
+				}
+			default:
+				label = "Browsing web…"
+			}
+		case toolGit:
+			label = "Checking git…"
+		case toolMcp:
+			srv, _ := mcpServerAndTool(visible[0].title)
+			label = "Querying " + srv + "…"
+		}
+		if total >= 2 && doneCount > 0 {
+			label += fmt.Sprintf(" (%d/%d done)", doneCount, total)
+		} else if total >= 2 && !strings.HasSuffix(label, "…") {
+			label += "…"
 		}
 		row := brandStyle.Render("◌") + " " + toolStyle.Render(label)
-		if preview != "" {
-			row += mutedStyle.Render(" (" + truncateCells(preview, 48) + ")")
+		if len(activePreviews) > 0 {
+			remaining := max(0, (total-doneCount)-len(activePreviews))
+			previewText := strings.Join(activePreviews, ", ")
+			if remaining > 0 {
+				previewText += fmt.Sprintf(" +%d", remaining)
+			}
+			row += mutedStyle.Render(" (" + previewText + ")")
+		}
+		if cat == toolCommand {
+			if hb := runningCommandHeartbeat(visible); hb != "" {
+				row += dimStyle.Render(hb)
+			}
 		}
 		return row
 	}
+
+	failedCount := 0
 	files := map[string]struct{}{}
 	unknownFiles := 0
 	searches, listings, commands := 0, 0, 0
+	fetches, webSearches, browserActions := 0, 0, 0
+	var gitActions []string
+	var mcpServers []string
+	mcpCalls := 0
 	var previews []string
+	totalTargets := 0
 	addPreview := func(s string) {
 		s = truncateCells(oneLine(s), 44)
-		if s == "" || len(previews) >= 2 {
+		if s == "" || len(previews) >= 2 || slices.Contains(previews, s) {
 			return
-		}
-		for _, p := range previews {
-			if p == s {
-				return
-			}
 		}
 		previews = append(previews, s)
 	}
-	for _, e := range group {
+	for _, e := range visible {
+		if e.isError {
+			failedCount++
+		}
 		name := strings.ToLower(strings.TrimSpace(e.title))
 		detail := oneLine(e.detail)
-		switch name {
-		case "grep":
-			searches++
-			addPreview(detail)
-		case "glob", "find", "list_dir", "list_directory":
-			listings++
-			addPreview(detail)
-		case "read_file", "read", "write_file", "edit_file", "delete_file", "move_file", "apply_patch", "write", "edit":
-			if detail == "" {
-				unknownFiles++
-			} else if _, ok := files[detail]; !ok {
-				files[detail] = struct{}{}
-				path := detail
-				if idx := strings.Index(path, " → "); idx >= 0 {
-					path = path[:idx]
+		switch cat {
+		case toolExplore, toolEdit:
+			switch name {
+			case "grep":
+				searches++
+				totalTargets++
+				addPreview(detail)
+			case "glob", "find", "list_dir", "list_directory", "ls":
+				listings++
+				totalTargets++
+				addPreview(detail)
+			default:
+				if len(e.patchFiles) > 0 {
+					for _, pf := range e.patchFiles {
+						if _, ok := files[pf]; !ok {
+							files[pf] = struct{}{}
+							totalTargets++
+							addPreview(filepath.Base(filepath.FromSlash(pf)))
+						}
+					}
+				} else if detail == "" {
+					unknownFiles++
+					totalTargets++
+				} else if _, ok := files[detail]; !ok {
+					files[detail] = struct{}{}
+					totalTargets++
+					path := detail
+					if before, _, found := strings.Cut(path, " → "); found {
+						path = before
+					}
+					addPreview(filepath.Base(filepath.FromSlash(path)))
 				}
-				addPreview(filepath.Base(filepath.FromSlash(path)))
 			}
-		case "run_command", "bash", "write_stdin", "bash_output", "kill_shell", "shell":
+		case toolCommand:
 			commands++
+			totalTargets++
 			addPreview(detail)
+		case toolWeb:
+			totalTargets++
+			switch name {
+			case "web_fetch":
+				fetches++
+				addPreview(shortenWebURL(detail))
+			case "web_search":
+				webSearches++
+				if detail != "" && !strings.HasPrefix(detail, `"`) {
+					addPreview(`"` + truncateCells(detail, 38) + `"`)
+				} else {
+					addPreview(detail)
+				}
+			case "browser":
+				browserActions++
+				addPreview(detail)
+			}
+		case toolGit:
+			totalTargets++
+			short := strings.TrimPrefix(name, "git_")
+			if !slices.Contains(gitActions, short) {
+				gitActions = append(gitActions, short)
+			}
+			addPreview(short)
+		case toolMcp:
+			mcpCalls++
+			totalTargets++
+			srv, shortTool := mcpServerAndTool(e.title)
+			if !slices.Contains(mcpServers, srv) {
+				mcpServers = append(mcpServers, srv)
+			}
+			addPreview(shortTool)
 		}
 	}
-	fileCount := len(files) + unknownFiles
+
+	var label string
 	var parts []string
-	if cat == toolCommand {
+	switch cat {
+	case toolCommand:
+		label = "Ran"
 		if commands > 0 {
 			parts = append(parts, counted(commands, "command", "commands"))
 		}
-	} else {
+	case toolExplore, toolEdit:
+		label = "Explored"
+		if cat == toolEdit {
+			label = "Edited"
+		}
+		fileCount := len(files) + unknownFiles
 		if fileCount > 0 {
 			parts = append(parts, counted(fileCount, "file", "files"))
 		}
@@ -782,20 +1126,57 @@ func toolGroupSummary(group []*entry, cat toolCategory, running bool) string {
 		if listings > 0 {
 			parts = append(parts, counted(listings, "listing", "listings"))
 		}
+	case toolWeb:
+		switch {
+		case fetches > 0 && webSearches == 0 && browserActions == 0:
+			label = "Fetched"
+			parts = append(parts, counted(fetches, "page", "pages"))
+		case webSearches > 0 && fetches == 0 && browserActions == 0:
+			label = "Searched web"
+			if webSearches > 1 {
+				parts = append(parts, counted(webSearches, "time", "times"))
+			}
+		case browserActions > 0 && fetches == 0 && webSearches == 0:
+			label = "Browsed"
+			parts = append(parts, counted(browserActions, "action", "actions"))
+		default:
+			label = "Browsed web"
+			if webSearches > 0 {
+				parts = append(parts, counted(webSearches, "search", "searches"))
+			}
+			if fetches > 0 {
+				parts = append(parts, counted(fetches, "page", "pages"))
+			}
+			if browserActions > 0 {
+				parts = append(parts, counted(browserActions, "action", "actions"))
+			}
+		}
+	case toolGit:
+		label = "Checked git"
+	case toolMcp:
+		label = "Queried " + strings.Join(mcpServers, ", ")
+		if mcpCalls > 1 {
+			parts = append(parts, counted(mcpCalls, "time", "times"))
+		}
 	}
-	label := "Explored"
-	switch cat {
-	case toolCommand:
-		label = "Ran"
-	case toolEdit:
-		label = "Edited"
+
+	glyph, glyphStyle := "✓", successStyle
+	if failedCount > 0 {
+		glyph, glyphStyle = "✗", errorStyle
 	}
-	row := successStyle.Render("✓") + " " + toolStyle.Render(label)
+	row := glyphStyle.Render(glyph) + " " + toolStyle.Render(label)
 	if len(parts) > 0 {
-		row += " " + textStyle.Render(strings.Join(parts, ", "))
+		sep := " "
+		if cat == toolWeb && label == "Browsed web" {
+			sep = " · "
+		}
+		row += sep + textStyle.Render(strings.Join(parts, ", "))
 	}
-	if len(previews) > 0 {
-		row += mutedStyle.Render(" (" + strings.Join(previews, ", ") + ")")
+	if p := formatPreviews(previews, totalTargets); p != "" {
+		row += " " + mutedStyle.Render(p)
+	}
+	if failedCount > 0 {
+		row += dimStyle.Render(" · ") + errorStyle.Render(fmt.Sprintf("%d failed", failedCount))
 	}
 	if total := groupDurationMS(group); total > 0 {
 		row += dimStyle.Render(" · " + formatDuration(time.Duration(total)*time.Millisecond))
@@ -803,11 +1184,213 @@ func toolGroupSummary(group []*entry, cat toolCategory, running bool) string {
 	return row
 }
 
+func renderAgentGroup(group []*entry, width int) []string {
+	visible := make([]*entry, 0, len(group))
+	for _, e := range group {
+		if toolCategoryOf(e.title) != toolSilentMeta {
+			visible = append(visible, e)
+		}
+	}
+	if len(visible) == 0 {
+		return nil
+	}
+	anyRunning, expandable, expanded := false, false, false
+	doneCount, failedCount := 0, 0
+	for _, e := range visible {
+		if e.running {
+			anyRunning = true
+		} else {
+			doneCount++
+		}
+		if e.isError {
+			failedCount++
+		}
+		if canCollapse(e) {
+			expandable = true
+		}
+		if e.expanded {
+			expanded = true
+		}
+	}
+
+	// Single subagent or single coordination call (wait_agent, merge_agent, ...).
+	if len(visible) == 1 {
+		e := visible[0]
+		icon, iconStyle := toolEntryIcon(e)
+		label := agentSingleLabel(e)
+		row := "  " + iconStyle.Render(icon) + " " + toolStyle.Render(label)
+		if e.detail != "" {
+			row += mutedStyle.Render(" · " + truncateCells(oneLine(e.detail), 60))
+		}
+		if e.meta != "" {
+			row += dimStyle.Render(" · " + e.meta)
+		}
+		if expandable {
+			hint := "Ctrl+O to expand"
+			if expanded {
+				hint = "Ctrl+O to collapse"
+			}
+			row = appendHint(row, hint, width)
+		} else {
+			row = fitLine(row, width)
+		}
+		out := []string{row}
+		if expanded {
+			if strings.TrimSpace(e.text) != "" {
+				out = append(out, outputLines(e.text, width, e.isError, 120)...)
+			}
+			return out
+		}
+		if e.running && strings.TrimSpace(e.text) != "" {
+			if line := firstNonEmptyLine(e.text); line != "" {
+				out = append(out, fitLine("    "+dimStyle.Render("⎿ ")+mutedStyle.Render(truncateCells(line, max(12, width-8))), width))
+			}
+		} else if e.isError && strings.TrimSpace(e.text) != "" {
+			if line := firstNonEmptyLine(e.text); line != "" {
+				out = append(out, fitLine("    "+dimStyle.Render("⎿ ")+errorStyle.Render(truncateCells(line, max(12, width-8))), width))
+			}
+		}
+		return out
+	}
+
+	// Parallel / consecutive subagent spawns rendered as a compact tree.
+	var header string
+	if anyRunning {
+		label := fmt.Sprintf("Running %s", counted(len(visible), "subagent", "subagents"))
+		if doneCount > 0 {
+			label += fmt.Sprintf(" (%d/%d done)", doneCount, len(visible))
+		} else {
+			label += "…"
+		}
+		header = "  " + brandStyle.Render("◌") + " " + toolStyle.Render(label)
+	} else {
+		glyph, glyphStyle := "✓", successStyle
+		if failedCount > 0 {
+			glyph, glyphStyle = "✗", errorStyle
+		}
+		label := fmt.Sprintf("%s finished", counted(len(visible), "subagent", "subagents"))
+		header = "  " + glyphStyle.Render(glyph) + " " + toolStyle.Render(label)
+		if failedCount > 0 {
+			header += dimStyle.Render(" · ") + errorStyle.Render(fmt.Sprintf("%d failed", failedCount))
+		}
+		if total := groupDurationMS(group); total > 0 {
+			header += dimStyle.Render(" · " + formatDuration(time.Duration(total)*time.Millisecond))
+		}
+	}
+	if expandable {
+		hint := "Ctrl+O to expand"
+		if expanded {
+			hint = "Ctrl+O to collapse"
+		}
+		header = appendHint(header, hint, width)
+	} else {
+		header = fitLine(header, width)
+	}
+	out := []string{header}
+	if expanded {
+		for _, e := range group {
+			out = append(out, renderToolGroupItem(e, width)...)
+		}
+		return out
+	}
+	for i, e := range visible {
+		isLast := i == len(visible)-1
+		branch := "├─ "
+		cont := "│  ⎿ "
+		if isLast {
+			branch = "└─ "
+			cont = "   ⎿ "
+		}
+		icon, iconStyle := toolEntryIcon(e)
+		name := oneLine(e.detail)
+		if name == "" {
+			name = oneLine(e.title)
+		}
+		line := "    " + dimStyle.Render(branch) + iconStyle.Render(icon) + " " + textStyle.Render(truncateCells(name, max(12, width-24)))
+		if e.meta != "" {
+			line += dimStyle.Render(" · " + e.meta)
+		}
+		if !e.running && !e.isError {
+			line += dimStyle.Render(" · Done")
+		}
+		out = append(out, fitLine(line, width))
+		if e.running {
+			status := firstNonEmptyLine(e.text)
+			if status == "" {
+				status = "Running…"
+			}
+			out = append(out, fitLine("    "+dimStyle.Render(cont)+mutedStyle.Render(truncateCells(status, max(12, width-12))), width))
+		} else if e.isError {
+			errLine := firstNonEmptyLine(e.text)
+			if errLine == "" {
+				errLine = "Failed"
+			}
+			out = append(out, fitLine("    "+dimStyle.Render(cont)+errorStyle.Render(truncateCells(errLine, max(12, width-12))), width))
+		}
+	}
+	return out
+}
+
+func agentSingleLabel(e *entry) string {
+	n := strings.ToLower(strings.TrimSpace(e.title))
+	switch n {
+	case "spawn_agent", "task":
+		if e.running {
+			return "Subagent"
+		}
+		return "Spawned subagent"
+	case "wait_agent":
+		if e.running {
+			return "Waiting for agent…"
+		}
+		return "Waited for agent"
+	case "send_agent":
+		return "Sent follow-up"
+	case "cancel_agent":
+		return "Cancelled agent"
+	case "agent_changes":
+		return "Inspected agent changes"
+	case "merge_agent":
+		return "Merged agent changes"
+	case "list_agents":
+		return "Listed agents"
+	case "answer_agent":
+		return "Answered agent"
+	default:
+		return oneLine(e.title)
+	}
+}
+
+func standaloneToolTitle(e *entry) string {
+	switch strings.ToLower(strings.TrimSpace(e.title)) {
+	case "load_skill", "use_skill":
+		return "Loaded skill"
+	case "read_skill_resource":
+		return "Read skill resource"
+	case "git_commit":
+		if e.running {
+			return "Committing changes…"
+		}
+		return "Committed"
+	case "memory":
+		return "Memory"
+	case "ask_question", "ask_user":
+		return "Asked user"
+	case "publish_artifact":
+		return "Published artifact"
+	default:
+		return oneLine(e.title)
+	}
+}
+
 func renderToolGroup(group []*entry, width int) []string {
 	if len(group) == 0 {
 		return nil
 	}
 	cat := toolCategoryOf(group[0].title)
+	if cat == toolAgent {
+		return renderAgentGroup(group, width)
+	}
 	anyRunning, expandable, expanded := false, false, false
 	for _, e := range group {
 		if e.running {
@@ -843,6 +1426,24 @@ func renderToolGroup(group []*entry, width int) []string {
 			out = append(out, tailBlockLines(e.text, width, 4, 4)...)
 		}
 	}
+	// Surface failed items inline without tearing apart the collapsed group.
+	for _, e := range group {
+		if !e.running && e.isError {
+			label := oneLine(e.title)
+			if detail := oneLine(e.detail); detail != "" {
+				if cat == toolWeb && strings.EqualFold(e.title, "web_fetch") {
+					detail = shortenWebURL(detail)
+				}
+				label += " (" + truncateCells(detail, 32) + ")"
+			}
+			errMsg := firstNonEmptyLine(e.text)
+			if errMsg == "" {
+				errMsg = "failed"
+			}
+			line := "    " + dimStyle.Render("⎿ ") + errorStyle.Render("✗ "+label+": ") + errorStyle.Render(truncateCells(errMsg, max(12, width-lipgloss.Width(label)-12)))
+			out = append(out, fitLine(line, width))
+		}
+	}
 	return out
 }
 
@@ -864,7 +1465,11 @@ func renderToolGroupItem(e *entry, width int) []string {
 
 func renderToolEntry(e *entry, width int) []string {
 	icon, iconStyle := toolEntryIcon(e)
-	row := "  " + iconStyle.Render(icon) + " " + toolStyle.Render(oneLine(e.title))
+	title := oneLine(e.title)
+	if toolCategoryOf(e.title) == toolStandalone {
+		title = standaloneToolTitle(e)
+	}
+	row := "  " + iconStyle.Render(icon) + " " + toolStyle.Render(title)
 	if e.detail != "" {
 		row += mutedStyle.Render(" · " + oneLine(e.detail))
 	}
