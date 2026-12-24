@@ -12,20 +12,175 @@ import (
 )
 
 func TestEnvironmentPreservesToolchainVars(t *testing.T) {
-	for _, key := range []string{"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOTMPDIR", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN", "AGENT_BROWSER_EXECUTABLE_PATH"} {
+	keys := []string{
+		"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOTMPDIR",
+		"GOPROXY", "GONOPROXY", "GONOSUMDB", "GOPRIVATE", "GOSUMDB",
+		"RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
+		"AGENT_BROWSER_EXECUTABLE_PATH",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+	}
+	for _, key := range keys {
 		t.Setenv(key, "keep-"+key)
 	}
 	env := Environment()
 	got := map[string]string{}
 	for _, entry := range env {
-		if i := strings.IndexByte(entry, '='); i >= 0 {
-			got[entry[:i]] = entry[i+1:]
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			got[k] = v
 		}
 	}
-	for _, key := range []string{"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOTMPDIR", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN", "AGENT_BROWSER_EXECUTABLE_PATH"} {
+	for _, key := range keys {
 		if got[key] != "keep-"+key {
 			t.Fatalf("Environment() missing preserved %s=%q (got %q)", key, "keep-"+key, got[key])
 		}
+	}
+}
+
+func TestCommandProxyEnvRespectsNoNetwork(t *testing.T) {
+	for _, key := range proxyEnvKeys {
+		t.Setenv(key, "http://127.0.0.1:7890")
+	}
+	t.Setenv("GOPROXY", "https://proxy.golang.org,direct")
+
+	ws := t.TempDir()
+	sbNet := New(ws, config.SandboxConfig{Mode: "workspace-write", NoNetwork: false})
+	sbNet.detectFn = func() Status {
+		return Status{OS: "linux", Backend: "bwrap", Available: true, Mode: "workspace-write"}
+	}
+	cmdNet, err := sbNet.Command(t.Context(), "true")
+	if err != nil {
+		t.Fatalf("Command(NoNetwork=false): %v", err)
+	}
+	for _, key := range proxyEnvKeys {
+		if got := envLookup(cmdNet.Env, key); got != "http://127.0.0.1:7890" {
+			t.Fatalf("NoNetwork=false missing %s, got %q", key, got)
+		}
+	}
+	if got := envLookup(cmdNet.Env, "GOPROXY"); got != "https://proxy.golang.org,direct" {
+		t.Fatalf("NoNetwork=false missing GOPROXY, got %q", got)
+	}
+
+	sbOffline := New(ws, config.SandboxConfig{Mode: "workspace-write", NoNetwork: true})
+	sbOffline.detectFn = sbNet.detectFn
+	cmdOffline, err := sbOffline.Command(t.Context(), "true")
+	if err != nil {
+		t.Fatalf("Command(NoNetwork=true): %v", err)
+	}
+	for _, key := range proxyEnvKeys {
+		if got := envLookup(cmdOffline.Env, key); got != "" {
+			t.Fatalf("NoNetwork=true leaked proxy var %s=%q", key, got)
+		}
+	}
+}
+
+func TestWorkspaceWriteRedirectsUnwritableTmpAndGoCache(t *testing.T) {
+	ws := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "runtime", "cache")
+	outsideTmp := t.TempDir()
+	outsideGoCache := filepath.Join(t.TempDir(), "go-build-host")
+	t.Setenv("TMPDIR", outsideTmp)
+	t.Setenv("GOTMPDIR", "")
+	t.Setenv("GOCACHE", outsideGoCache)
+
+	// 1. macOS Seatbelt workspace-write redirects unwritable TMPDIR/GOTMPDIR/GOCACHE to runtime cache.
+	sb := New(ws, config.SandboxConfig{Mode: "workspace-write"})
+	sb.detectFn = func() Status {
+		return Status{OS: "darwin", Backend: "seatbelt", Available: true, Mode: "workspace-write"}
+	}
+	sb.SetRuntimeEnv(nil, nil, []string{cacheDir}, nil)
+	// Cloning with extra writable dirs must preserve runtimeCacheDir.
+	sb = sb.WithWritableDirs(filepath.Join(t.TempDir(), "extra"))
+
+	cmd, err := sb.Command(t.Context(), "true")
+	if err != nil {
+		t.Fatalf("seatbelt Command: %v", err)
+	}
+	wantTmp := filepath.Join(cacheDir, "tmp")
+	wantGoCache := filepath.Join(cacheDir, "go-build")
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
+		if got := envLookup(cmd.Env, key); got != wantTmp {
+			t.Fatalf("seatbelt %s = %q, want %q", key, got, wantTmp)
+		}
+	}
+	if got := envLookup(cmd.Env, "GOCACHE"); got != wantGoCache {
+		t.Fatalf("seatbelt GOCACHE = %q, want %q", got, wantGoCache)
+	}
+	for _, dir := range []string{wantTmp, wantGoCache} {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Fatalf("expected runtime cache subdir %s to exist: %v", dir, err)
+		}
+	}
+
+	// 2. Host TMPDIR/GOCACHE already inside workspace is preserved.
+	wsTmp := filepath.Join(ws, ".tmp")
+	wsGoCache := filepath.Join(ws, ".gocache")
+	t.Setenv("TMPDIR", wsTmp)
+	t.Setenv("GOTMPDIR", wsTmp)
+	t.Setenv("GOCACHE", wsGoCache)
+	cmdKeep, err := sb.Command(t.Context(), "true")
+	if err != nil {
+		t.Fatalf("seatbelt Command (workspace paths): %v", err)
+	}
+	if got := envLookup(cmdKeep.Env, "TMPDIR"); got != wsTmp {
+		t.Fatalf("workspace TMPDIR overwritten: got %q, want %q", got, wsTmp)
+	}
+	if got := envLookup(cmdKeep.Env, "GOCACHE"); got != wsGoCache {
+		t.Fatalf("workspace GOCACHE overwritten: got %q, want %q", got, wsGoCache)
+	}
+
+	// 3. read-only and off modes do not redirect TMPDIR/GOCACHE into runtimeCacheDir.
+	t.Setenv("TMPDIR", outsideTmp)
+	t.Setenv("GOTMPDIR", "")
+	t.Setenv("GOCACHE", outsideGoCache)
+	for _, mode := range []string{"read-only", "off"} {
+		sbMode := New(ws, config.SandboxConfig{Mode: mode})
+		sbMode.detectFn = func() Status {
+			return Status{OS: "darwin", Backend: "seatbelt", Available: true, Mode: mode}
+		}
+		sbMode.SetRuntimeEnv(nil, nil, []string{cacheDir}, nil)
+		c, err := sbMode.Command(t.Context(), "true")
+		if err != nil {
+			t.Fatalf("Command(mode=%s): %v", mode, err)
+		}
+		if got := envLookup(c.Env, "TMPDIR"); got != outsideTmp {
+			t.Fatalf("mode=%s altered TMPDIR: got %q, want %q", mode, got, outsideTmp)
+		}
+		if got := envLookup(c.Env, "GOCACHE"); got != outsideGoCache {
+			t.Fatalf("mode=%s altered GOCACHE: got %q, want %q", mode, got, outsideGoCache)
+		}
+	}
+
+	// 4. Linux bwrap redirects unwritable TMPDIR/GOTMPDIR to /tmp and GOCACHE to runtime cache.
+	sbBwrap := New(ws, config.SandboxConfig{Mode: "workspace-write"})
+	sbBwrap.detectFn = func() Status {
+		return Status{OS: "linux", Backend: "bwrap", Available: true, Mode: "workspace-write"}
+	}
+	sbBwrap.SetRuntimeEnv(nil, nil, []string{cacheDir}, nil)
+	cmdBwrap, err := sbBwrap.Command(t.Context(), "true")
+	if err != nil {
+		t.Fatalf("bwrap Command: %v", err)
+	}
+	if got := envLookup(cmdBwrap.Env, "TMPDIR"); got != "/tmp" {
+		t.Fatalf("bwrap TMPDIR = %q, want /tmp", got)
+	}
+	if got := envLookup(cmdBwrap.Env, "GOTMPDIR"); got != "/tmp" {
+		t.Fatalf("bwrap GOTMPDIR = %q, want /tmp", got)
+	}
+	if got := envLookup(cmdBwrap.Env, "GOCACHE"); got != wantGoCache {
+		t.Fatalf("bwrap GOCACHE = %q, want %q", got, wantGoCache)
+	}
+}
+
+func TestSeatbeltProfileAllowsPTYInWorkspaceWriteOnly(t *testing.T) {
+	sb := New(t.TempDir(), config.SandboxConfig{Mode: "workspace-write"})
+	ww := sb.buildSeatbeltProfile("workspace-write")
+	if !strings.Contains(ww, `(allow file-write* (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`) {
+		t.Fatalf("workspace-write seatbelt profile missing PTY allow rule:\n%s", ww)
+	}
+	ro := sb.buildSeatbeltProfile("read-only")
+	if strings.Contains(ro, "/dev/ptmx") {
+		t.Fatalf("read-only seatbelt profile should not allow /dev/ptmx:\n%s", ro)
 	}
 }
 

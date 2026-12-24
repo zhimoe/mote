@@ -35,6 +35,7 @@ type Sandbox struct {
 	readOnlyDirs      []string
 	extraReadOnlyDirs []string
 	writableDirs      []string
+	runtimeCacheDir   string
 	waitEnv           func(context.Context)
 }
 
@@ -44,9 +45,23 @@ func (s *Sandbox) SetRuntimeEnv(extraEnv, readOnlyDirs, writableDirs []string, w
 	if s == nil {
 		return
 	}
-	s.extraEnv = append([]string(nil), extraEnv...)
-	s.readOnlyDirs = append(append([]string(nil), readOnlyDirs...), s.extraReadOnlyDirs...)
-	s.writableDirs = append([]string(nil), writableDirs...)
+	s.extraEnv = slices.Clone(extraEnv)
+	s.readOnlyDirs = append(slices.Clone(readOnlyDirs), s.extraReadOnlyDirs...)
+	s.writableDirs = nil
+	s.runtimeCacheDir = ""
+	for _, dir := range writableDirs {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(d); err == nil {
+			d = abs
+		}
+		s.writableDirs = append(s.writableDirs, d)
+		if s.runtimeCacheDir == "" {
+			s.runtimeCacheDir = d
+		}
+	}
 	s.waitEnv = wait
 }
 
@@ -88,10 +103,11 @@ func (s *Sandbox) WithWritableDirs(dirs ...string) *Sandbox {
 		Cfg:               s.Cfg,
 		Workspace:         s.Workspace,
 		detectFn:          s.detectFn,
-		extraEnv:          append([]string(nil), s.extraEnv...),
-		readOnlyDirs:      append([]string(nil), s.readOnlyDirs...),
-		extraReadOnlyDirs: append([]string(nil), s.extraReadOnlyDirs...),
-		writableDirs:      append([]string(nil), s.writableDirs...),
+		extraEnv:          slices.Clone(s.extraEnv),
+		readOnlyDirs:      slices.Clone(s.readOnlyDirs),
+		extraReadOnlyDirs: slices.Clone(s.extraReadOnlyDirs),
+		writableDirs:      slices.Clone(s.writableDirs),
+		runtimeCacheDir:   s.runtimeCacheDir,
 		waitEnv:           s.waitEnv,
 	}
 	for _, dir := range dirs {
@@ -209,14 +225,35 @@ func (s *Sandbox) Command(ctx context.Context, name string, args ...string) (*ex
 	if s == nil {
 		s = &Sandbox{}
 	}
+	baseEnv := MergeEnvironment(environment(!s.Cfg.NoNetwork), s.extraEnv)
+	mode := strings.TrimSpace(s.Cfg.Mode)
+	var extraCacheEnv []string
+	if mode == "workspace-write" {
+		if st := s.Detect(); st.Available && (st.Backend == "seatbelt" || st.Backend == "bwrap") {
+			extraCacheEnv = s.prepareWorkspaceWriteEnv(st.Backend, mode, baseEnv)
+		}
+	}
 	cmd, err := s.command(ctx, name, args...)
 	if err == nil {
-		cmd.Env = MergeEnvironment(Environment(), s.extraEnv)
+		if len(extraCacheEnv) > 0 {
+			cmd.Env = MergeEnvironment(baseEnv, extraCacheEnv)
+		} else {
+			cmd.Env = baseEnv
+		}
 	}
 	return cmd, err
 }
 
+var proxyEnvKeys = []string{
+	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+}
+
 func Environment() []string {
+	return environment(true)
+}
+
+func environment(allowNetwork bool) []string {
 	env := []string{}
 	keys := []string{
 		"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP",
@@ -224,10 +261,14 @@ func Environment() []string {
 		"LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "ProgramData",
 		"HOMEDRIVE", "HOMEPATH", "PSModulePath",
 		"GOPATH", "GOCACHE", "GOMODCACHE", "GOROOT", "GOTMPDIR",
+		"GOPROXY", "GONOPROXY", "GONOSUMDB", "GOPRIVATE", "GOSUMDB",
 		"RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
 		"AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROFILE", "AGENT_BROWSER_CDP",
 		"AGENT_BROWSER_AUTO_CONNECT", "AGENT_BROWSER_PIN_TAB", "AGENT_BROWSER_HEADED",
 		"AGENT_BROWSER_NO_VERSION_CHECK",
+	}
+	if allowNetwork {
+		keys = append(keys, proxyEnvKeys...)
 	}
 	for _, k := range keys {
 		if v, ok := os.LookupEnv(k); ok {
@@ -235,6 +276,120 @@ func Environment() []string {
 		}
 	}
 	return env
+}
+
+func (s *Sandbox) prepareWorkspaceWriteEnv(backend, mode string, baseEnv []string) []string {
+	var overrides []string
+	tmpDir := ""
+	switch backend {
+	case "seatbelt":
+		if s.runtimeCacheDir != "" {
+			cand := filepath.Join(s.runtimeCacheDir, "tmp")
+			if os.MkdirAll(cand, 0o700) == nil {
+				tmpDir = cand
+			}
+		}
+	case "bwrap":
+		// bwrap mounts a fresh writable tmpfs at /tmp.
+		tmpDir = "/tmp"
+	}
+	if tmpDir != "" {
+		if !s.isWritablePath(backend, mode, envLookup(baseEnv, "TMPDIR")) {
+			overrides = append(overrides, "TMPDIR="+tmpDir, "TMP="+tmpDir, "TEMP="+tmpDir)
+		}
+		if !s.isWritablePath(backend, mode, envLookup(baseEnv, "GOTMPDIR")) {
+			overrides = append(overrides, "GOTMPDIR="+tmpDir)
+		}
+	}
+	if s.runtimeCacheDir != "" {
+		goCacheDir := filepath.Join(s.runtimeCacheDir, "go-build")
+		if os.MkdirAll(goCacheDir, 0o700) == nil && !s.isWritablePath(backend, mode, envLookup(baseEnv, "GOCACHE")) {
+			overrides = append(overrides, "GOCACHE="+goCacheDir)
+		}
+	}
+	return overrides
+}
+
+func envLookup(env []string, key string) string {
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			if strings.EqualFold(k, key) {
+				return v
+			}
+		} else if k == key {
+			return v
+		}
+	}
+	return ""
+}
+
+func (s *Sandbox) isWritablePath(backend, mode, candidate string) bool {
+	if mode != "workspace-write" || strings.TrimSpace(candidate) == "" {
+		return false
+	}
+	cand := resolveSymlinksBestEffort(candidate)
+	if cand == "" {
+		return false
+	}
+	var roots []string
+	if s.Workspace != "" {
+		roots = append(roots, s.Workspace)
+	}
+	roots = append(roots, s.Cfg.WriteRoots...)
+	roots = append(roots, s.writableDirs...)
+	if backend == "bwrap" {
+		roots = append(roots, "/tmp")
+	}
+	for _, r := range roots {
+		root := resolveSymlinksBestEffort(r)
+		if isSubpath(root, cand) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveSymlinksBestEffort(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(config.ExpandHome(p))
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			slices.Reverse(tail)
+			return filepath.Join(append([]string{real}, tail...)...)
+		}
+	}
+}
+
+func isSubpath(root, cand string) bool {
+	if root == "" || cand == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, cand)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }
 
 func (s *Sandbox) command(ctx context.Context, name string, args ...string) (*exec.Cmd, error) {
@@ -350,6 +505,7 @@ func (s *Sandbox) buildSeatbeltProfile(mode string) string {
 	b.WriteString("(deny file-write*)\n")
 	b.WriteString("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))\n")
 	if mode == "workspace-write" {
+		b.WriteString("(allow file-write* (literal \"/dev/ptmx\") (regex #\"^/dev/ttys[0-9]+$\"))\n")
 		if s.Workspace != "" {
 			fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", s.Workspace)
 			if realWS, err := filepath.EvalSymlinks(s.Workspace); err == nil && realWS != s.Workspace {

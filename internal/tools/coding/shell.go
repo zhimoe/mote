@@ -489,7 +489,7 @@ func shellRecoveryHint(exitCode int, output string) string {
 	if exitCode == 127 || strings.Contains(output, "command not found") {
 		return "[hint: command not found (exit 127). The binary is missing from PATH; use an available alternative tool instead of retrying it.]"
 	}
-	if strings.Contains(output, "Operation not permitted") || strings.Contains(output, "Read-only file system") {
+	if strings.Contains(strings.ToLower(output), "operation not permitted") || strings.Contains(output, "Read-only file system") {
 		return "[hint: sandbox denied the operation. Keep temporary files inside the workspace (not /tmp), and use web_fetch/web_search for network access if shell networking is restricted.]"
 	}
 	if strings.Contains(output, "HTTP/1.1 401") || strings.Contains(output, "HTTP/1.1 403") ||

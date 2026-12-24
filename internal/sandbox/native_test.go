@@ -86,3 +86,41 @@ func TestNativeBoundary(t *testing.T) {
 	run("cat inside", true)
 	run("echo no > inside", false)
 }
+
+func TestNativeWorkspaceWriteTmpAndGoCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no native OS sandbox on windows")
+	}
+	ws := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "runtime", "cache")
+	outside := filepath.Join(t.TempDir(), "outside")
+	t.Setenv("TMPDIR", filepath.Dir(outside))
+	t.Setenv("GOCACHE", "")
+	t.Setenv("GOTMPDIR", "")
+
+	s := New(ws, config.Default().Sandbox)
+	if !s.Detect().Available && os.Getenv("MOTE_REQUIRE_NATIVE") == "" {
+		t.Skip("backend unavailable")
+	}
+	s.SetRuntimeEnv(nil, nil, []string{cacheDir}, nil)
+
+	cmd, err := s.Command(t.Context(), "/bin/sh", "-c",
+		`f="$(mktemp "$TMPDIR/mote-sb-XXXXXX")" && echo ok > "$f" && rm -f "$f" && echo ok > "$GOCACHE/probe" && rm -f "$GOCACHE/probe"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Dir = ws
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("expected TMPDIR and GOCACHE writable under workspace-write sandbox: %v (%s)", err, out)
+	}
+
+	// Writing to the host outside dir remains blocked.
+	denyCmd, err := s.Command(t.Context(), "/bin/sh", "-c", `echo no > "$1"`, "sh", outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denyCmd.Dir = ws
+	if out, err := denyCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected write to outside host dir to fail: %s", out)
+	}
+}
