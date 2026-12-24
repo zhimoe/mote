@@ -391,12 +391,20 @@ func (m *model) computeMenu() (menuKind, []menuItem) {
 		trimmed := strings.TrimSpace(value)
 		if strings.HasPrefix(value, "/") && !strings.ContainsAny(value, " \t") {
 			query := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
-			var out []menuItem
+			var exact, prefix []menuItem
 			for _, cmd := range m.availableCommands() {
-				if strings.HasPrefix(strings.ToLower(cmd.name), query) {
-					out = append(out, menuItem{label: commandLabel(cmd), value: cmd.name, desc: cmd.desc})
+				name := strings.ToLower(cmd.name)
+				if !strings.HasPrefix(name, query) {
+					continue
+				}
+				item := menuItem{label: commandLabel(cmd), value: cmd.name, desc: cmd.desc}
+				if name == query {
+					exact = append(exact, item)
+				} else {
+					prefix = append(prefix, item)
 				}
 			}
+			out := append(exact, prefix...)
 			if len(out) > 0 {
 				return menuSlash, out
 			}
@@ -428,6 +436,7 @@ func (m *model) updateAutocomplete() {
 	value := m.input.Value()
 	if value != m.lastInput {
 		m.autoClosed = false
+		m.autoIndex = 0
 		m.lastInput = value
 	}
 	_, items := m.menuItems()
@@ -1356,9 +1365,11 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.busy {
 			if !strings.Contains(text, "\n") && strings.HasPrefix(text, "/") {
 				switch strings.ToLower(strings.Fields(text)[0]) {
-				case "/context", "/help", "/init":
+				case "/context", "/help", "/init", "/mode", "/status", "/goal":
 					m.handleSlash(text)
-					return m, nil
+					cmd := m.nextCmd
+					m.nextCmd = nil
+					return m, cmd
 				}
 			}
 			if !strings.Contains(text, "\n") && (text == "/agents" || strings.HasPrefix(text, "/agents ")) {

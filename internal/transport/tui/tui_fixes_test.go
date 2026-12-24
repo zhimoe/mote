@@ -91,6 +91,48 @@ func TestEnterAcceptsAutocompleteAndSubdirSpaceQuoting(t *testing.T) {
 		t.Fatalf("Enter on /mod = %q, want %q", got, "/model ")
 	}
 
+	// Exact slash command /mode must beat prefix match /model on Tab and Enter.
+	m.input.SetValue("/mode")
+	m.updateAutocomplete()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if got := m.input.Value(); got != "/mode " {
+		t.Fatalf("Tab on /mode = %q, want %q", got, "/mode ")
+	}
+	_, origModel := rt.Engine.SessionModel(m.sessionID)
+	m.input.SetValue("/mode yolo")
+	m.updateAutocomplete()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := rt.Policy.SessionMode(m.sessionID); got != "yolo" {
+		t.Fatalf("after /mode yolo, mode = %q, want yolo", got)
+	}
+	if _, gotModel := rt.Engine.SessionModel(m.sessionID); gotModel != origModel {
+		t.Fatalf("model changed unexpectedly from %q to %q", origModel, gotModel)
+	}
+
+	// Enter on bare /mode executes /mode rather than completing to /model.
+	m.input.SetValue("/mode")
+	m.updateAutocomplete()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := m.input.Value(); got != "" {
+		t.Fatalf("Enter on /mode left input = %q, want empty (executed)", got)
+	}
+	if len(m.entries) == 0 || !strings.Contains(m.entries[len(m.entries)-1].text, "Current mode: yolo") {
+		t.Fatalf("Enter on /mode did not display current mode: %+v", m.entries)
+	}
+
+	// /mode works while busy instead of being sent as a steer prompt.
+	m.busy = true
+	m.input.SetValue("/mode auto")
+	m.updateAutocomplete()
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := rt.Policy.SessionMode(m.sessionID); got != "auto" {
+		t.Fatalf("busy /mode auto set mode = %q, want auto", got)
+	}
+	if cmd == nil {
+		t.Fatal("busy /mode auto should return toast cmd")
+	}
+	m.busy = false
+
 	// Subdirectory file with spaces must quote the entire path (@"src/my file.txt" ).
 	m.input.SetValue("open @src/my")
 	m.updateAutocomplete()
