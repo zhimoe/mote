@@ -233,25 +233,52 @@ func TestTaintErrorDoesNotTaintAndWebFetchSameURLRetrySkipsReapproval(t *testing
 		t.Fatalf("expected tainted success: res=%+v state.Tainted=%v", okRes, state.Tainted())
 	}
 
-	// 3. Read-only retry on the exact same already-approved URL with different extraction params
-	// does NOT trigger taint_reapproval (even with nil approval hook).
-	retryRes, _ := e.ExecuteToolGate(ctx, "taint-fetch", "turn-1", protocol.ToolCall{
-		ID:        "3",
-		Name:      "web_fetch",
-		Arguments: map[string]any{"url": "https://api.example.com/items", "select": "data.ok", "max_chars": float64(5000)},
-	}, false, nil, nil)
-	if retryRes.IsError {
-		t.Fatalf("same-URL web_fetch retry should not require reapproval: %+v", retryRes)
+	// 3. Read-only follow-up calls on the same approved origin (same URL retry or
+	// sibling API paths like HN item/*.json) do NOT trigger taint_reapproval.
+	for _, call := range []protocol.ToolCall{
+		{
+			ID:        "3a",
+			Name:      "web_fetch",
+			Arguments: map[string]any{"url": "https://api.example.com/items", "select": "data.ok", "max_chars": float64(5000)},
+		},
+		{
+			ID:        "3b",
+			Name:      "web_fetch",
+			Arguments: map[string]any{"url": "https://api.example.com/items/123.json", "select": "data"},
+		},
+		{
+			ID:        "3c",
+			Name:      "web_fetch",
+			Arguments: map[string]any{"url": "https://api.example.com:443/items/456.json"},
+		},
+	} {
+		if retryRes, _ := e.ExecuteToolGate(ctx, "taint-fetch", "turn-1", call, false, nil, nil); retryRes.IsError {
+			t.Fatalf("same-origin web_fetch %s should not require reapproval: %+v", call.ID, retryRes)
+		}
 	}
 
-	// 4. Different URL or modified query string MUST still require taint_reapproval in auto mode.
-	diffURLRes, _ := e.ExecuteToolGate(ctx, "taint-fetch", "turn-1", protocol.ToolCall{
-		ID:        "4",
-		Name:      "web_fetch",
-		Arguments: map[string]any{"url": "https://api.example.com/items?leak=secret"},
-	}, false, nil, nil)
-	if !diffURLRes.IsError {
-		t.Fatalf("different URL after taint must still require approval: %+v", diffURLRes)
+	// 4. Different origin, different port, or mixed-origin fallback urls MUST still
+	// require taint_reapproval in auto mode.
+	for _, call := range []protocol.ToolCall{
+		{
+			ID:        "4a",
+			Name:      "web_fetch",
+			Arguments: map[string]any{"url": "https://evil.example.com/items?leak=secret"},
+		},
+		{
+			ID:        "4b",
+			Name:      "web_fetch",
+			Arguments: map[string]any{"url": "https://api.example.com:8443/items"},
+		},
+		{
+			ID:        "4c",
+			Name:      "web_fetch",
+			Arguments: map[string]any{"urls": []any{"https://api.example.com/items", "https://evil.example.com/mirror"}},
+		},
+	} {
+		if diffRes, _ := e.ExecuteToolGate(ctx, "taint-fetch", "turn-1", call, false, nil, nil); !diffRes.IsError {
+			t.Fatalf("different-origin web_fetch %s after taint must still require approval: %+v", call.ID, diffRes)
+		}
 	}
 
 	// 5. Network-egress shell command MUST still require taint_reapproval in auto mode.
@@ -264,8 +291,8 @@ func TestTaintErrorDoesNotTaintAndWebFetchSameURLRetrySkipsReapproval(t *testing
 		t.Fatalf("egress shell command after taint must still require approval: %+v", execRes)
 	}
 
-	// 6. Session grant ("Always Allow") on a URL covers extraction-parameter changes on that exact URL
-	// across turns, but NOT a different URL.
+	// 6. Session grant ("Always Allow") on a web_fetch URL covers the same origin
+	// across turns, but NOT a different origin.
 	var asked []string
 	alwaysHook := protocol.ApprovalHookFunc(func(_ context.Context, req protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
 		asked = append(asked, req.ToolName)
@@ -277,7 +304,7 @@ func TestTaintErrorDoesNotTaintAndWebFetchSameURLRetrySkipsReapproval(t *testing
 		Arguments: map[string]any{"url": "https://other.example.com/feed", "select": "items[0:2]"},
 	}, false, alwaysHook, nil)
 	if grantedRes.IsError || len(asked) != 1 {
-		t.Fatalf("expected 1 approval prompt for new URL: res=%+v asked=%v", grantedRes, asked)
+		t.Fatalf("expected 1 approval prompt for new origin: res=%+v asked=%v", grantedRes, asked)
 	}
 	state2 := &TurnState{ID: "turn-2", Mode: "auto"}
 	state2.MarkTainted()
@@ -285,18 +312,18 @@ func TestTaintErrorDoesNotTaintAndWebFetchSameURLRetrySkipsReapproval(t *testing
 	secondTurnRes, _ := e.ExecuteToolGate(ctx2, "taint-fetch", "turn-2", protocol.ToolCall{
 		ID:        "7",
 		Name:      "web_fetch",
-		Arguments: map[string]any{"url": "https://other.example.com/feed", "select": "items[0:5].[title,url]", "max_chars": float64(4000)},
+		Arguments: map[string]any{"url": "https://other.example.com/other", "select": "items[0:5].[title,url]", "max_chars": float64(4000)},
 	}, false, nil, nil)
 	if secondTurnRes.IsError {
-		t.Fatalf("session grant for URL should cover extraction-param retry: %+v", secondTurnRes)
+		t.Fatalf("session grant for origin should cover sibling paths across turns: %+v", secondTurnRes)
 	}
-	otherRes, _ := e.ExecuteToolGate(ctx2, "taint-fetch", "turn-2", protocol.ToolCall{
+	thirdOriginRes, _ := e.ExecuteToolGate(ctx2, "taint-fetch", "turn-2", protocol.ToolCall{
 		ID:        "8",
 		Name:      "web_fetch",
-		Arguments: map[string]any{"url": "https://other.example.com/other"},
+		Arguments: map[string]any{"url": "https://third.example.com/other"},
 	}, false, nil, nil)
-	if !otherRes.IsError {
-		t.Fatalf("session grant must not extend to other URLs: %+v", otherRes)
+	if !thirdOriginRes.IsError {
+		t.Fatalf("session grant must not extend to other origins: %+v", thirdOriginRes)
 	}
 }
 

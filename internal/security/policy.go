@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"fmt"
+	"net"
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -98,7 +100,24 @@ func (p *PolicyEngine) SetMode(mode string) error {
 func (p *PolicyEngine) GrantSession(sessionID, toolName string, args map[string]any) {
 	sessionID = strings.TrimSpace(sessionID)
 	toolName = strings.TrimSpace(toolName)
-	if sessionID == "" || toolName == "" || grantKey(toolName, args) == "" {
+	if sessionID == "" || toolName == "" {
+		return
+	}
+	if toolName == "web_fetch" {
+		if origins, ok := WebFetchOrigins(args); ok {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.sessionGrants[sessionID] == nil {
+				p.sessionGrants[sessionID] = make(map[string]bool)
+			}
+			for _, origin := range origins {
+				p.sessionGrants[sessionID]["web_fetch:origin:"+origin] = true
+			}
+			return
+		}
+	}
+	key := grantKey(toolName, args)
+	if key == "" {
 		return
 	}
 	p.mu.Lock()
@@ -106,10 +125,10 @@ func (p *PolicyEngine) GrantSession(sessionID, toolName string, args map[string]
 	if p.sessionGrants[sessionID] == nil {
 		p.sessionGrants[sessionID] = make(map[string]bool)
 	}
-	p.sessionGrants[sessionID][grantKey(toolName, args)] = true
+	p.sessionGrants[sessionID][key] = true
 }
 
-// HasSessionGrant reports whether the exact tool call was persistently approved in this session.
+// HasSessionGrant reports whether the tool call is covered by a persistent approval in this session.
 func (p *PolicyEngine) HasSessionGrant(sessionID, toolName string, args map[string]any) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -121,7 +140,21 @@ func (p *PolicyEngine) hasSessionGrant(sessionID, toolName string, args map[stri
 	if sessionID == "" {
 		return false
 	}
-	return p.sessionGrants[sessionID][grantKey(toolName, args)]
+	grants := p.sessionGrants[sessionID]
+	if len(grants) == 0 {
+		return false
+	}
+	if toolName == "web_fetch" {
+		if origins, ok := WebFetchOrigins(args); ok {
+			for _, origin := range origins {
+				if !grants["web_fetch:origin:"+origin] {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return grants[grantKey(toolName, args)]
 }
 
 func grantKey(name string, args map[string]any) string {
@@ -133,23 +166,59 @@ func grantKey(name string, args map[string]any) string {
 			return "browser:action:" + strings.TrimSpace(action)
 		}
 	}
-	// Scope web_fetch session grants to the exact target URL(s) so changing
-	// extraction parameters (select, max_chars, response_type) on an already
-	// granted URL does not re-prompt, while any different URL still requires
-	// fresh approval.
-	if name == "web_fetch" {
-		if urls := extractWebFetchURLs(args); len(urls) > 0 {
-			b, err := json.Marshal(urls)
-			if err == nil {
-				return fmt.Sprintf("web_fetch:urls:%x", sha256.Sum256(b))
-			}
-		}
-	}
 	b, err := json.Marshal(args, json.Deterministic(true))
 	if err != nil {
 		return ""
 	}
 	return fmt.Sprintf("%s:%x", name, sha256.Sum256(b))
+}
+
+// WebFetchOrigin normalizes an HTTP(S) URL to its canonical scheme://host[:port]
+// origin (dropping default ports 80/443 and trailing hostname dots).
+func WebFetchOrigin(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port), true
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]", true
+	}
+	return scheme + "://" + host, true
+}
+
+// WebFetchOrigins returns the sorted unique canonical origins for all URLs in
+// web_fetch arguments. It returns ok=false when no URLs are present or any URL
+// does not have a valid HTTP(S) origin.
+func WebFetchOrigins(args map[string]any) ([]string, bool) {
+	urls := extractWebFetchURLs(args)
+	if len(urls) == 0 {
+		return nil, false
+	}
+	origins := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		origin, ok := WebFetchOrigin(raw)
+		if !ok {
+			return nil, false
+		}
+		origins = append(origins, origin)
+	}
+	slices.Sort(origins)
+	return slices.Compact(origins), true
 }
 
 func extractWebFetchURLs(args map[string]any) []string {

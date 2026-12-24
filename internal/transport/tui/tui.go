@@ -1068,13 +1068,19 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.layout()
 			m.appendNotice("Approved tool execution")
 		case "a":
+			req := m.pendingApproval.req
 			m.approvalScroll = 0
 			m.approvalFullscreen = false
 			m.pendingApproval.reply <- protocol.ApprovalDecision{Approved: true, AlwaysAllow: true}
 			m.pendingApproval = nil
+			drained := m.grantAndDrainQueuedApprovals(req)
 			m.nextPrompt()
 			m.layout()
-			m.appendNotice("Approved (identical arguments this session)")
+			notice := approvalAlwaysNotice(req)
+			if drained > 0 {
+				notice += fmt.Sprintf(" (+%d queued approved)", drained)
+			}
+			m.appendNotice(notice)
 		case "n", "esc":
 			m.approvalScroll = 0
 			m.approvalFullscreen = false
@@ -2344,7 +2350,11 @@ func (m *model) baseStatusLine(width int) string {
 		if m.approvalFeedbacking {
 			return fitLine("  "+brandStyle.Render("? ")+textStyle.Render("Type denial feedback below")+mutedStyle.Render(" · Enter send · Esc back"), width)
 		}
-		return fitLine("  "+errorStyle.Render("Approval required")+mutedStyle.Render(" · y allow · a always · n/Esc deny · f feedback · v full · ↑/↓ scroll"), width)
+		label := "Approval required"
+		if queued := m.queuedApprovalCount(); queued > 0 {
+			label = fmt.Sprintf("Approval required (1/%d)", queued+1)
+		}
+		return fitLine("  "+errorStyle.Render(label)+mutedStyle.Render(" · y allow · a always · n/Esc deny · f feedback · v full · ↑/↓ scroll"), width)
 	}
 	if m.askUI != nil {
 		q := truncateCells(oneLine(m.askUI.current().Question), max(10, width-32))
@@ -2575,6 +2585,9 @@ func (m *model) approvalModal(width int) []string {
 	detailBlock := strings.Join(styled, "\n")
 
 	headerText := cmp.Or(req.Summary, "Approval required · "+req.ToolName+" ("+req.RiskLevel+")")
+	if queued := m.queuedApprovalCount(); queued > 0 {
+		headerText += fmt.Sprintf("  [1/%d · +%d queued]", queued+1, queued)
+	}
 	header := strings.Join(wrapCells(headerText, inner), "\n")
 	var reasonParts []string
 	if req.Reason != "" {
@@ -2598,11 +2611,83 @@ func (m *model) approvalModal(width int) []string {
 	if m.approvalFullscreen {
 		fullKey = "[v] Exit fullscreen"
 	}
-	actions := strings.Join(wrapCells("[y] Allow once   [a] Always (same args)   [n] Deny   [f] Deny with feedback   "+fullKey, inner), "\n")
+	alwaysLabel := approvalAlwaysActionLabel(req)
+	actions := strings.Join(wrapCells("[y] Allow once   "+alwaysLabel+"   [n] Deny   [f] Deny with feedback   "+fullKey, inner), "\n")
 	content := errorStyle.Render(header) + reasonLine + "\n\n" +
 		detailBlock + "\n\n" +
 		textStyle.Render(actions)
 	panel := panelStyle.Width(panelWidth).Render(content)
 	placed := lipgloss.Place(width, m.bodyHeight(), lipgloss.Center, lipgloss.Center, panel)
 	return strings.Split(placed, "\n")
+}
+
+func (m *model) queuedApprovalCount() int {
+	n := 0
+	for _, item := range m.queue {
+		if _, ok := item.(approvalPromptMsg); ok {
+			n++
+		}
+	}
+	return n
+}
+
+func canSessionGrantCoverApproval(stage string) bool {
+	switch stage {
+	case "ask_rule", "sensitive_path", "sensitive_command":
+		return false
+	default:
+		return true
+	}
+}
+
+func (m *model) grantAndDrainQueuedApprovals(req protocol.ApprovalRequest) int {
+	if m.rt == nil || m.rt.Policy == nil || !canSessionGrantCoverApproval(req.Provenance.Stage) {
+		return 0
+	}
+	m.rt.Policy.GrantSession(m.sessionID, req.ToolName, req.Args)
+	if len(m.queue) == 0 {
+		return 0
+	}
+	remaining := m.queue[:0]
+	drained := 0
+	for _, item := range m.queue {
+		if q, ok := item.(approvalPromptMsg); ok &&
+			canSessionGrantCoverApproval(q.req.Provenance.Stage) &&
+			m.rt.Policy.HasSessionGrant(m.sessionID, q.req.ToolName, q.req.Args) {
+			q.reply <- protocol.ApprovalDecision{Approved: true, AlwaysAllow: true}
+			drained++
+			continue
+		}
+		remaining = append(remaining, item)
+	}
+	m.queue = remaining
+	return drained
+}
+
+func approvalAlwaysActionLabel(req protocol.ApprovalRequest) string {
+	switch req.ToolName {
+	case "web_fetch":
+		if _, ok := security.WebFetchOrigins(req.Args); ok {
+			return "[a] Always (this origin)"
+		}
+	case "browser":
+		if action, ok := req.Args["action"].(string); ok && strings.TrimSpace(action) != "" {
+			return "[a] Always (this action)"
+		}
+	}
+	return "[a] Always (same args)"
+}
+
+func approvalAlwaysNotice(req protocol.ApprovalRequest) string {
+	switch req.ToolName {
+	case "web_fetch":
+		if origins, ok := security.WebFetchOrigins(req.Args); ok {
+			return "Approved origin for session: " + strings.Join(origins, ", ")
+		}
+	case "browser":
+		if action, ok := req.Args["action"].(string); ok && strings.TrimSpace(action) != "" {
+			return "Approved browser:" + strings.TrimSpace(action) + " for session"
+		}
+	}
+	return "Approved (identical arguments this session)"
 }

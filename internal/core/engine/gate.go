@@ -348,10 +348,10 @@ func (e *Engine) ExecuteToolGate(
 }
 
 // isApprovedReadOnlyWebFetchRetry reports whether a web_fetch call targets only
-// exact URL(s) already approved in this turn (for example, re-running select or
-// max_chars against a locally cached response), so extraction-parameter retries
-// do not trigger redundant taint_reapproval prompts. Any new or modified URL
-// still requires fresh approval.
+// HTTP(S) origin(s) already approved in this turn (for example, follow-up API
+// item fetches on the same site or re-running select/max_chars), so same-origin
+// read-only fetches do not trigger redundant taint_reapproval prompts. Any new
+// origin still requires fresh approval.
 func isApprovedReadOnlyWebFetchRetry(toolName string, args map[string]any, state *TurnState) bool {
 	if toolName != "web_fetch" || state == nil {
 		return false

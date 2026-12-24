@@ -8,6 +8,7 @@ import (
 
 	"github.com/zhimoe/mote/internal/llm"
 	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/security"
 )
 
 type ModelChoice struct {
@@ -94,9 +95,10 @@ func (s *TurnState) MarkTainted() {
 // Tainted reports whether untrusted tool output has entered this turn.
 func (s *TurnState) Tainted() bool { return s != nil && s.tainted.Load() }
 
-// RecordApprovedFetchURLs remembers exact URLs already approved for read-only
-// web_fetch in this turn so follow-up extraction retries on the same URL do not
-// trigger redundant taint re-approval.
+// RecordApprovedFetchURLs remembers canonical HTTP(S) origins already approved
+// for read-only web_fetch in this turn so follow-up fetches to the same origin
+// (e.g. paginated API items or extraction retries) do not trigger redundant
+// taint re-approval while requests to new origins still prompt.
 func (s *TurnState) RecordApprovedFetchURLs(urls []string) {
 	if s == nil || len(urls) == 0 {
 		return
@@ -107,14 +109,14 @@ func (s *TurnState) RecordApprovedFetchURLs(urls []string) {
 		s.approvedFetchURLs = make(map[string]bool, len(urls))
 	}
 	for _, u := range urls {
-		if trimmed := strings.TrimSpace(u); trimmed != "" {
-			s.approvedFetchURLs[trimmed] = true
+		if origin, ok := security.WebFetchOrigin(u); ok {
+			s.approvedFetchURLs[origin] = true
 		}
 	}
 }
 
-// HasApprovedFetchURLs reports whether every non-empty URL in urls was already
-// approved for read-only web_fetch in this turn.
+// HasApprovedFetchURLs reports whether every non-empty URL in urls belongs to
+// a canonical HTTP(S) origin already approved for read-only web_fetch in this turn.
 func (s *TurnState) HasApprovedFetchURLs(urls []string) bool {
 	if s == nil || len(urls) == 0 {
 		return false
@@ -130,7 +132,8 @@ func (s *TurnState) HasApprovedFetchURLs(urls []string) bool {
 		if trimmed == "" {
 			continue
 		}
-		if !s.approvedFetchURLs[trimmed] {
+		origin, ok := security.WebFetchOrigin(trimmed)
+		if !ok || !s.approvedFetchURLs[origin] {
 			return false
 		}
 		matched++
