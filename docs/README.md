@@ -1,6 +1,6 @@
 # Mote 文档
 
-首次运行请从[构建与登录](../README.md#quick-start)开始。在仓库根目录运行 `./bin/mote` 进入终端，或运行 `./bin/mote serve` 启动内嵌 Web。下文用 `mote` 表示已加入 PATH 的可执行文件。当前文档对应 **Mote 2.2.0**。
+首次运行请从[构建与登录](../README.md#quick-start)开始。在仓库根目录运行 `./bin/mote` 进入终端，或运行 `./bin/mote serve` 启动内嵌 Web。下文用 `mote` 表示已加入 PATH 的可执行文件。当前文档对应 **Mote 2.4.0**。
 
 ## 按任务查找
 

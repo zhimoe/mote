@@ -1,6 +1,6 @@
 # Go、Python 与 TypeScript SDK
 
-Mote 提供四类嵌入方式：Go 进程内嵌入、Python 同步与异步 HTTP/子进程客户端、TypeScript HTTP/子进程/网关客户端，以及面向多租户部署的网关客户端。它们共享同一份事件、审批与错误契约；SDK 版本随 Mote 发布同步（当前 `2.2.0`，由 `scripts/release.sh` 与 Mote 版本一起更新）。
+Mote 提供四类嵌入方式：Go 进程内嵌入、Python 同步与异步 HTTP/子进程客户端、TypeScript HTTP/子进程/网关客户端，以及面向多租户部署的网关客户端。它们共享同一份事件、审批与错误契约；SDK 版本随 Mote 发布同步（当前 `2.4.0`，由 `scripts/release.sh` 与 Mote 版本一起更新）。
 
 | 传输 | Python | TypeScript | 适用场景 |
 |---|---|---|---|

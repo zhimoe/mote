@@ -2,7 +2,7 @@
 
 Python client for [Mote](../../README.md): local `mote serve`, `mote rpc`
 subprocess embedding, and the multi-tenant `mote-gateway` control plane.
-The SDK version is released in lockstep with Mote (currently `2.2.0`).
+The SDK version is released in lockstep with Mote (currently `2.4.0`).
 
 ```sh
 python -m pip install ./sdk/python
