@@ -53,7 +53,7 @@
 | `--print-ready` | 监听成功后向 stdout 输出单行 JSON：`type=ready`、`protocol_version`、`version`、`url`、`workspace`、`pid`；仅自动生成令牌时附加 `token`，之后 stdout 静默。普通启动日志不打印令牌。 |
 | `--exit-on-stdin-close` | stdin 读到 EOF 时优雅关闭，便于宿主管理子进程。 |
 
-完整 HTTP 路由、认证与文件契约见 [Web API](web-api.md)。扩展管理使用 `mote mcp [status]`、`mote mcp login|logout SERVER`、`mote skills` 和 `mote plugins`；远程 MCP 授权见[配置说明](configuration.md#远程-mcp-oauth)。
+完整 HTTP 路由、认证与文件契约见 [Web API](web-api.md)。扩展与持久化浏览器管理使用 `mote mcp [status]`、`mote mcp login|logout SERVER`、`mote skills`、`mote plugins` 和 `mote browser status|login [URL]|preview [PAGE_ID]|stop|clear PROFILE_PATH`；远程 MCP 授权与浏览器配置见[配置说明](configuration.md#远程-mcp-oauth)与[执行环境与验收](configuration.md#执行环境与验收)。
 
 ## 审查与回退
 

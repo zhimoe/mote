@@ -17,7 +17,7 @@
 - [x] G4 DOCX、PPTX 和 PNG 图表生成；Python 回归覆盖 20 MiB 样本在根目录与模拟上传目录求和一致（[test_documents.py](../examples/office/test_documents.py)），Go 回归覆盖 20 MiB HTTP 上传、发布与重启后下载摘要一致（[large_file_test.go](../internal/transport/httpapi/large_file_test.go)）。见[分析示例](../examples/office/analysis.md)。
 - [x] G5 进程组取消/超时、长命令取消、浏览器取消与遗留目录清理、输出事件每通道 64 KiB 截断和 `tool_output_delta` 脱敏均有回归；见 [proc 测试](../internal/proc/proc_test.go)、[终端测试](../internal/tools/coding/terminal_test.go)、[流式输出预算](../internal/tools/coding/stream_test.go)、[浏览器清理](../internal/tools/browser/delivery_test.go) 与 [输出脱敏](../internal/core/engine/output_redaction_test.go)。
 - [ ] G6 用可选检索 MCP 检查项目资料的权限与来源。Windows 原生无沙箱模式由现有平台行为和 CI 覆盖；原生 OS 沙箱明确不做。
-- [ ] P1 浏览器。并行会话隔离、取消/超时进程组清理、截图与下载的审批和 Web 产物交付已验证；人工接管浏览器仍待实现。
+- [x] P1 浏览器。并行会话隔离、持久 Chrome Profile（`--restore`）、跨 Runtime 任务标签页隔离、原生 `observe="auto"` 与 SOP 录制、取消/超时进程组清理、截图与下载的审批和 Web 产物交付，以及本地交互式人工接管 `action="handoff"` 均已交付并有回归（[Profile 与接管测试](../internal/tools/browser/profile_test.go)）；远端无头部署的外部接管会话由部署方按需提供。
 - [x] P1 远程 MCP。按工作区保存 OAuth 凭据，`mote mcp login/logout/status` 管理；模拟授权服务验证受保护资源与授权服务器发现（含 `WWW-Authenticate` 回退）、动态客户端注册、PKCE S256、资源绑定、过期/401 续期和撤销。参见 [配置说明](configuration.md#远程-mcp-oauth) 与 [MCP OAuth 回归](../internal/mcp/oauth_test.go)。
 
 ## 独立 Web 平台
@@ -47,7 +47,7 @@
 - [ ] **P1 M7** TUI 控制器分层与键位表。无 Bubble Tea 依赖的 reducer、键位注册表与模态优先级；M7a 未随 P0 完成，留待 P1。
 - [ ] **P1 M8** 子代理指挥中心与批量委派。统一工作台、`spawn_agent` 批量形式、worktree 元数据跨重启与可选停滞提醒；不自动合并。
 - [ ] **P2 M9** Planner / Executor 双角色模型（按需立项）。
-- [ ] **P2 M10** 显式记忆（按需立项）。先做显式写入、两级作用域、严格预算与可审阅 / 删除，不做自动抽取。
+- [ ] **P2 M10** 显式记忆。个人级显式记忆已交付（`internal/memory` 持久化至 `~/.config/mote/memories.json`，提供 `memory` 增查删工具、按重要度注入 `<personal_memory>`、30 条 / 4 KiB 预算与凭据自动拦截，配套 `search_sessions` 检索本工作区历史会话，回归见[个人记忆测试](../internal/memory/memory_test.go)）；项目级作用域记忆按需立项，不做自动抽取。
 
 ## 明确不做（非目标）
 

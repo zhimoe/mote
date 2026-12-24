@@ -15,7 +15,7 @@ go build -o bin/mote ./cmd/mote
 ./bin/mote
 ```
 
-The current directory becomes the workspace. For a first task, enter `Summarize @README.md`. Use `/plan <task>` for a read-only plan, `/plan approve` to start work, and `/changes` to inspect edits. Use `/resume` to reopen a session.
+The current directory becomes the workspace. For a first task, enter `Summarize @README.md`. Use `/plan <task>` for a read-only plan, `/plan approve` to start work, `/goal --verify "go test ./..." <goal>` for autonomous multi-cycle refactoring with a verification gate, and `/changes` to inspect edits. Use `/resume` to reopen a session.
 
 On TUI, headless and `serve` startup Mote prepares a shared Python/Node runtime environment under the data directory (`runtime/`, preinstalled with PDF, Office, data and plotting libraries) and materializes the built-in `pdf`, `docx`, `xlsx` and `pptx` skills. Bundled helpers such as `rg` and `fd` are picked up from `MOTE_TOOLS_DIR`. Set `MOTE_DISABLE_RUNTIME_ENV=1` to skip provisioning; see [configuration](docs/configuration.md#运行参数) for paths, verification and sandbox mounts.
 
@@ -25,8 +25,9 @@ Shell, Git, browser and stdio MCP commands use an OS sandbox on macOS (Seatbelt)
 
 | Task | Start here |
 |---|---|
-| Work interactively | [TUI commands](docs/tui-commands.md) cover attachments, approvals, interactive terminals, rewind and the bottom status line. |
-| Automate a task | [CLI guide](docs/cli.md) covers text, JSON, JSONL and schema validation. |
+| Work interactively | [TUI commands](docs/tui-commands.md) cover attachments, approvals, interactive terminals, rewind, `/goal`, activity roll-up and the bottom status line. |
+| Run long-horizon autonomous goals | [Goal & recovery spec](docs/goal-and-recovery-spec.md) covers `/goal` verification gates, compaction-proof goal ledgers and progressive context recovery. |
+| Automate a task | [CLI guide](docs/cli.md) covers text, JSON, JSONL, schema validation and `mote browser` profile commands. |
 | Process PDF, Office or data files | [Built-in document skills and shared runtime](docs/configuration.md#运行参数) cover PDF, DOCX, XLSX, PPTX, Python/Node environments and bundled `rg`/`fd`. |
 | Delegate a change | [Subagents](docs/agents.md) explains worktrees, budgets and explicit merges. |
 | Connect an editor | Run `./bin/mote acp` for ACP or `./bin/mote rpc` for JSON-RPC over stdio. |

@@ -43,7 +43,7 @@ TUI 底部使用统一的一行状态栏，左侧显示会话身份与运行状�
 ● auto · deepseek-flash:high · …/code/mote (main) · 2 bg · 1 sub     ctx 12% · ↑12k ↓3.4k tok
 ```
 
-- 左侧依次为审批模式（`auto` 品牌色、`yolo` 警告色、`plan` 信息色）、模型与推理强度、缩短后的工作区路径（完整布局最多 28 列、紧凑布局 16 列，必要时缩短为 `…/上级/目录` 或 `…/目录`）、当前 Git 分支，以及可选徽标：运行中的后台任务 `N bg`、运行中的子代理 `N sub`、等待回答的 `N agent?`（警告色）。
+- 左侧依次为审批模式（`auto` 品牌色、`yolo` 警告色、`plan` 信息色）、模型与推理强度、缩短后的工作区路径（完整布局最多 28 列、紧凑布局 16 列，必要时缩短为 `…/上级/目录` 或 `…/目录`）、当前 Git 分支，以及可选徽标：活跃目标循环 `goal X/Y`、运行中的后台任务 `N bg`、运行中的子代理 `N sub`、等待回答的 `N agent?`（警告色）。
 - 右侧在有模型上下文窗口时显示 `ctx N%`（70% 起警告色、90% 起错误色），并显示本轮会话累计输入 / 输出 token（紧凑记法，如 `↑12k ↓3.4k tok`）。页脚不再重复品牌，也不显示费用；累计用量、成本与缓存命中用 `/status` 查看。
 - 状态栏始终保持单行不换行，窄终端按固定顺序降级：先移除提示文本（宿主提供时），再缩短路径并移除分支，随后移除徽标与 token 用量，仅保留模式与模型；最终仍超宽时按显示宽度截断。
 - 回归见 [状态栏测试](../internal/transport/tui/statusline_test.go)。
@@ -65,6 +65,7 @@ TUI 底部使用统一的一行状态栏，左侧显示会话身份与运行状�
 | `Ctrl+P` / `Ctrl+N` | 上一条 / 下一条输入历史 |
 | `Ctrl+R` | 搜索持久输入历史 |
 | `Ctrl+G` | 使用 `$VISUAL` / `$EDITOR` 编辑当前草稿 |
+| 鼠标左键点击 | 展开 / 折叠思考行、工具活动组或重轮次总览行（支持 L1 → L2 两级钻取） |
 | 鼠标拖拽 | 选择并复制 transcript 文本 |
 | `@path` | 附加工作区文件；`Tab` 补全路径 |
 | `!command` | 运行本地 shell 命令 |
@@ -74,6 +75,7 @@ TUI 底部使用统一的一行状态栏，左侧显示会话身份与运行状�
 | 命令 | 说明 |
 |---|---|
 | `/status` | 工作区、git 分支、session、provider/model、mode、sandbox、trust、tools、usage 与缓存命中（有缓存 token 时）。 |
+| `/context` | 按指令、工具定义、对话和工具结果估算下一轮输入 token 用量与窗口占比。 |
 | `/session` | 当前 session 的 ID、标题、时间、消息数、usage。 |
 | `/name <title>` | 重命名当前 session。 |
 | `/new` | 新建 session；不删除旧 session。 |
@@ -123,7 +125,9 @@ TUI 支持 Program Status Protocol（OSC 7501，由 Rex 提出），向兼容终
 
 交互式 TUI 中 `update_plan` 默认可用（无需进入 `/plan` 或 `tool_search`）：模型会在输入框上方实时维护最多 12 步的任务清单（`●` 进行中、`○` 待办、`✓` 完成、`✗` 失败、`⊘` 跳过），显示 `N/M steps`、失败/跳过计数和当前活动焦点；全部进入终态后自动隐藏。超过 7 步时显示 `⋮ N earlier` / `⋮ N more` 窗口。
 
-思考行折叠时显示耗时、随后的工具活动摘要和思考预览，例如 `✧ Thought for 4s, searched for 2 patterns, read 2 files, checked 1 web source · 1 failed · Let me inspect…`（展开时图标切换为实心 `✦`）；连续的同类型工具调用按语义分类合并为一行活动摘要（`✓ Explored 1 file, 1 search (main.go, main)`、`✓ Ran 2 commands (go test ./..., go build ./...)`、`✓ Edited 2 files (…)`、`✓ Fetched 2 pages (go.dev, …)`、`✓ Checked git (status, diff)`、`✓ Queried github 2 times (…)`），元工具（如 `tool_search`）静默吸收不打断分组；并行调用显示 `(done/total done)` 进度与墙钟耗时，运行中命令展示实时输出尾部与长耗时心跳，失败项保持在组内并以红色组头 + `⎿` 内联错误行呈现；多子代理并行调用以树形列表展示进度与状态。`Ctrl+O` 展开或折叠最近一条思考或工具活动组，展开内容以左侧竖线作为块级输出显示（包括 Markdown 代码高亮和 diff 底色）；`/expand all`、`/expand collapse` 批量切换。恢复历史会话时同样按消息重建思考摘要、工具分组和耗时。详细设计规范见 [tui-activity-spec.md](tui-activity-spec.md)。`/plan` 与 `update_plan` 的计划草稿流程保持不变。
+思考行折叠时显示耗时、随后的工具活动摘要和思考预览，例如 `✧ Thought for 4s, searched for 2 patterns, read 2 files, checked 1 web source · 1 failed · Let me inspect…`（展开时图标切换为实心 `✦`）；连续的同类型工具调用按语义分类合并为一行活动摘要（`✓ Explored 1 file, 1 search (main.go, main)`、`✓ Ran 2 commands (go test ./..., go build ./...)`、`✓ Edited 2 files (…)`、`✓ Fetched 2 pages (go.dev, …)`、`✓ Checked git (status, diff)`、`✓ Queried github 2 times (…)`），元工具（如 `tool_search`）静默吸收不打断分组；并行调用显示 `(done/total done)` 进度与墙钟耗时，运行中命令展示实时输出尾部与长耗时心跳，失败项保持在组内并以红色组头 + `⎿` 内联错误行呈现；多子代理并行调用以树形列表展示进度与状态。
+
+已完成的复杂轮次（折叠过程行 `≥ 8` 行）会自动收起为一条紧凑总览行（例如 `✧ Worked for 1m 24s · 3 files edited, 4 commands, 8 explored`），展开后变为蓝色实心 `✦ Worked for …` 并列出中间所有思考与工具阶段（Level 1），再点击其中任一阶段行可进一步展开该阶段的完整输出或 diff（Level 2），再次点击总览行一键收起；轻轮次（`< 8` 行）不自动收起，可直接点击任意思考行或工具组展开详情。`Ctrl+O` 展开或折叠最近一处可展开的轮次总览、思考或工具活动组，展开内容以左侧竖线作为块级输出显示（包括 Markdown 代码高亮和 diff 底色）；`/expand all`、`/expand collapse` 批量切换。恢复历史会话时同样按消息重建思考摘要、工具分组和耗时。详细设计规范见 [tui-activity-spec.md](tui-activity-spec.md)。`/plan` 与 `update_plan` 的计划草稿流程保持不变。
 
 ## 计划、审查、任务、子代理
 

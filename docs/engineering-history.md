@@ -2,6 +2,14 @@
 
 这里保留原工程清单的编号、验证范围和测试入口。不同日期的结论以当时的版本为准。后续任务见[开发路线图](runtime-roadmap.md)。
 
+## 2.4.0 自主目标、上下文韧性与 TUI 活动体系（2026-12-24）
+
+- [x] **`/goal` 自主目标外循环与上下文韧性**。新增 `runtime.GoalRunner` 与 TUI `/goal [--verify "<cmd>"] [--cycles N] [--budget USD] <goal>`（及 `status` / `stop` 与状态栏 `goal X/Y` 徽标），支持独立验收门、跨压缩持久化 `[Active Goal Ledger]` 注入、无进展熔断与预算上限；引擎升级三级渐进 413 溢出恢复（`overflow_prune_retry` → `overflow_compact_retry` → `overflow_compact_halved_retry`）、截断工具参数自愈（`truncated_tool_args_retry`，默认 `agent.max_output_tokens_boost=8192`）与语义震荡/死循环守卫（`semantic_loop_nudge`）。规范见[目标与恢复规范](goal-and-recovery-spec.md)，回归见[引擎目标恢复测试](../internal/core/engine/goal_recovery_test.go)、[运行时目标测试](../internal/core/runtime/goal_test.go)与[TUI 目标测试](../internal/transport/tui/goal_test.go)。
+- [x] **TUI 活动分组与重轮次两级收起**。统一思考图标为单列安全字符 `✧` / `✦`，收敛 9 类语义工具分组（Explore / Edit / Command / Web / Git / Mcp / Agent / Standalone / SilentMeta）、并行 `(done/total done)` 进度与墙钟耗时、子代理并行树、单行单图标规范，以及已完成重轮次（`≥ 8` 折叠过程行）自动收起为 `✧ Worked for …` 并支持 L1 阶段列表 → L2 工具输出/diff 两级鼠标点击钻取。规范见[TUI 活动规范](tui-activity-spec.md)，回归见[TUI 活动渲染测试](../internal/transport/tui/transcript_render_test.go)。
+- [x] **安全污点细化、`FileStateCache` 与 KV 缓存稳定化**。默认收紧 `permissions.allow_private_net=false`；新增按会话维护的 `FileStateCache`（强制先读后改与外部并发修改检测）；`web_fetch` 审批按来源 origin 作用域持久化并自动排空同源排队审批；`web_search` 与只读 `browser` 动作免重复污点弹窗同时保持输出污点；`web_fetch` 启用轮次级并发缓存；稳定系统前缀与工具排序以保持 KV 缓存命中。回归见[文件系统缓存测试](../internal/tools/coding/fs_test.go)与[引擎污点测试](../internal/core/engine/taint_test.go)。
+- [x] **持久化 Chrome、人工接管与跨会话个人记忆**。`browser` 支持持久 Chrome Profile（`--restore`）、跨 Runtime 任务标签页隔离、原生 `observe="auto"` 与 SOP 录制、交互式 `action="handoff"` 人工接管，以及 `mote browser` 管理子命令；新增 `internal/memory`（`~/.config/mote/memories.json`，30 条 / 4 KiB 预算与凭据自动拦截）与 `search_sessions` 历史会话检索；支持 `disabled_skills` 配置禁用指定技能；独立多租户云端平台代码迁出内核仓至 `mote-cloud`。回归见[浏览器 Profile 测试](../internal/tools/browser/profile_test.go)与[个人记忆测试](../internal/memory/memory_test.go)。
+- 验证与发布：`go test -race ./...`、`./scripts/check-fast.sh` 与 Go/Python/TS SDK 回归通过；2026-12-24 发布 Mote v2.4.0（随后合入 `/goal` 与三级渐进恢复）。
+
 ## 2.2.0 运行时与体验交付（2026-12-20）
 
 - [x] **共享 Python/Node 运行环境**。`internal/runtimeenv` 在数据目录后台准备共享 Python 虚拟环境（优先 `uv venv`，否则 `python3 -m venv`；预装 `pypdf`、`pdfplumber`、`python-docx`、`openpyxl`、`python-pptx`、`reportlab`、`Pillow`、`requests`、`httpx`、`pandas`、`numpy`、`matplotlib`）与 Node npm 前缀（`docx`、`pptxgenjs`、`xlsx`）；使用进程锁与 30 分钟失败退避，安装后与缓存命中均以 `-I` 隔离解释器加 `find_spec` 校验依赖，Node 仅在宿主具备 `node` 与 `npm` 且包清单存在时标记就绪。Shell 子进程注入 `PATH` / `NODE_PATH` / `MOTE_RUNTIME_ENV` / `MOTE_PYTHON` 与缓存目录，沙箱只读挂载环境目录、仅 `runtime/cache` 可写，并支持 `MOTE_TOOLS_DIR` 内置工具目录；`serve`、TUI 与 headless 自动启动准备，`rpc` / `acp` 不主动触发。回归见[运行环境测试](../internal/runtimeenv/runtimeenv_test.go)与[沙箱环境测试](../internal/sandbox/runtime_env_test.go)。
