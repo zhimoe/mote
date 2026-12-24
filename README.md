@@ -1,12 +1,38 @@
-# Mote
+<div align="center">
+  <a href="https://mote.zhi.moe">
+    <img src="assets/logo.svg" width="84" height="84" alt="Mote Logo">
+  </a>
+  <h1>Mote</h1>
+  <p>
+    <strong>Single-binary Go agent runtime for terminal coding and hosted web/cloud applications.</strong>
+  </p>
+  <p>
+    <a href="https://mote.zhi.moe"><strong>mote.zhi.moe</strong></a>
+    &nbsp;·&nbsp;
+    <a href="#quick-start">Quick Start</a>
+    &nbsp;·&nbsp;
+    <a href="docs/architecture.md">Architecture</a>
+    &nbsp;·&nbsp;
+    <a href="docs/web-api.md">API &amp; SDKs</a>
+    &nbsp;·&nbsp;
+    <a href="AGENTS.md">Agent Guide</a>
+  </p>
+</div>
 
-Mote is a Go agent runtime for terminal coding and web applications. Use it to edit a repository, review a delegated change, or analyze files in a browser. The terminal, server, editor integrations and SDKs share the same tools, approval rules and session engine.
+---
 
-[Documentation · 中文文档](docs/README.md) · [Configuration](docs/configuration.md) · [HTTP API](docs/web-api.md) · [Roadmap](docs/runtime-roadmap.md)
+Mote runs your terminal TUI, headless scripts, editor integrations (ACP), subprocess JSON-RPC, embedded Web Terminal, and hosted HTTP/SSE/WS workers on one shared Go engine, tool registry, approval policy, and SQLite session store.
 
-## Quick start
+## Highlights
 
-Build from the repository root with Go 1.27 or later. Mote supports DeepSeek, OpenAI, Anthropic and OpenAI-compatible endpoints.
+- **One kernel, every surface**: interactive TUI (`mote`), headless scripts (`mote -p`), HTTP/SSE/WS server (`mote serve`), bidirectional JSON-RPC (`mote rpc`), ACP (`mote acp`), and official Go / Python / TypeScript SDKs.
+- **Built for long-horizon coding**: `/goal` autonomous outer loop with verification gates and compaction-proof Goal Ledger, 3-level progressive 413 context recovery, truncated tool-arg self-healing, semantic loop guard, and `FileStateCache` read-before-edit checks.
+- **Defense-in-depth security**: OS sandboxing on macOS (Seatbelt) and Linux (`bwrap` + `prlimit`), hard `.git` metadata deny boundary across all modes, taint-aware approvals, origin-scoped `web_fetch` grants, and file snapshots with hunk-level `/changes` & `/rewind`.
+- **Rich built-in runtime**: persistent Chrome automation (`agent-browser` + interactive `handoff`), managed Python/Node document environment (`pdf`/`docx`/`xlsx`/`pptx`), cross-session personal memory, MoeJS JS/TS plugins & `codemode`, and remote MCP with OAuth 2.1.
+
+## Quick Start
+
+Requires Go 1.27+. Supports DeepSeek, OpenAI, Anthropic, and OpenAI-compatible endpoints.
 
 ```sh
 go build -o bin/mote ./cmd/mote
@@ -15,44 +41,58 @@ go build -o bin/mote ./cmd/mote
 ./bin/mote
 ```
 
-The current directory becomes the workspace. For a first task, enter `Summarize @README.md`. Use `/plan <task>` for a read-only plan, `/plan approve` to start work, `/goal --verify "go test ./..." <goal>` for autonomous multi-cycle refactoring with a verification gate, and `/changes` to inspect edits. Use `/resume` to reopen a session.
-
-On TUI, headless and `serve` startup Mote prepares a shared Python/Node runtime environment under the data directory (`runtime/`, preinstalled with PDF, Office, data and plotting libraries) and materializes the built-in `pdf`, `docx`, `xlsx` and `pptx` skills. Bundled helpers such as `rg` and `fd` are picked up from `MOTE_TOOLS_DIR`. Set `MOTE_DISABLE_RUNTIME_ENV=1` to skip provisioning; see [configuration](docs/configuration.md#运行参数) for paths, verification and sandbox mounts.
-
-Shell, Git, browser and stdio MCP commands use an OS sandbox on macOS (Seatbelt) and Linux (bubblewrap and prlimit). Windows has no native OS sandbox and none is planned; native Windows relies on the application policy and approvals, and `no_network=true` is rejected. Use WSL2 or a container when OS-level isolation is required. Check [sandbox requirements](docs/configuration.md#执行环境与验收) before enabling tools.
-
-## Choose an entry point
-
-| Task | Start here |
-|---|---|
-| Work interactively | [TUI commands](docs/tui-commands.md) cover attachments, approvals, interactive terminals, rewind, `/goal`, activity roll-up and the bottom status line. |
-| Run long-horizon autonomous goals | [Goal & recovery spec](docs/goal-and-recovery-spec.md) covers `/goal` verification gates, compaction-proof goal ledgers and progressive context recovery. |
-| Automate a task | [CLI guide](docs/cli.md) covers text, JSON, JSONL, schema validation and `mote browser` profile commands. |
-| Process PDF, Office or data files | [Built-in document skills and shared runtime](docs/configuration.md#运行参数) cover PDF, DOCX, XLSX, PPTX, Python/Node environments and bundled `rg`/`fd`. |
-| Delegate a change | [Subagents](docs/agents.md) explains worktrees, budgets and explicit merges. |
-| Connect an editor | Run `./bin/mote acp` for ACP or `./bin/mote rpc` for JSON-RPC over stdio. |
-| Embed Mote | Use the [Go, Python and TypeScript SDKs](docs/sdk.md) or the [HTTP API](docs/web-api.md) with SSE or WebSocket. |
-| Add tools | Write a [JS/TS plugin](docs/plugins.md), use [Codemode](docs/codemode.md), or connect an [MCP server](examples/office/analysis.md). |
-
-## Run a script
+### Everyday Workflows
 
 ```sh
-./bin/mote -p "Summarize @README.md" --output-format json
-./bin/mote -p "List the main packages" --output-format stream-json
-```
+# Interactive TUI (use /help, /plan, /changes, /rewind, /resume)
+./bin/mote
+./bin/mote "Summarize @README.md"
 
-One-shot commands support synchronous delegation. In the TUI, writable background agents start from committed `HEAD` in a detached worktree at a Git root. Review with `/agents diff <id>` before merging. Shell and external tool effects are outside file rewind coverage.
+# Long-horizon autonomous goal inside TUI
+# /goal --verify "go test ./..." Refactor auth middleware
 
-## Start Web Terminal
+# Headless scripting (text, json, stream-json, --output-schema)
+./bin/mote -p "List the main packages" --output-format json
 
-```sh
+# Hosted API & embedded Web Terminal (http://127.0.0.1:4096)
 ./bin/mote serve --port 4096
 ```
 
-Open [localhost](http://127.0.0.1:4096). To build the standalone server, run `go build -o bin/mote-server ./cmd/mote-server`.
+## Entry Points
 
-**Use one instance per trusted workspace.** Sessions share files and credentials. A service token grants access to all sessions on that instance. Keep secrets outside the workspace. For uploads and downloads, configure a fixed `MOTE_SERVE_TOKEN` and start with `--files`. See the [file API](docs/web-api.md#文件与月结报告) and [CSV, XLSX and PDF example](examples/office/analysis.md). For multiple tenants, put the independent [gateway](docs/gateway.md) in front of per-workspace workers; do not share one `mote serve` instance across untrusted users.
+| Surface | Command / Package | Use Case |
+|---|---|---|
+| Interactive TUI | `./bin/mote` | Daily coding, diffs, `/plan`, `/goal`, background tasks & worktree subagents |
+| Headless CLI | `./bin/mote -p "..."` | CI jobs, automation scripts, structured JSON Schema outputs |
+| Hosted API & Web UI | `./bin/mote serve` (`cmd/mote-server`) | Single-workspace HTTP/SSE/WS server, file uploads/artifacts, Web Terminal |
+| Subprocess & Editor | `./bin/mote rpc` · `./bin/mote acp` | Embedded JSON-RPC 2.0 agents and editor ACP integration |
+| External SDKs & Cloud | `pkg/mote` · [Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) · `cmd/mote-gateway` | Integrating Mote into apps or multi-tenant cloud platforms |
 
-## Development
+> **Security boundaries**: One `mote serve` instance serves **one trusted workspace** (multi-tenancy belongs in `cmd/mote-gateway` or an external control plane). Windows has no native OS sandbox (explicit non-goal; use WSL2 or a container when OS isolation is required).
 
-Review the [architecture](docs/architecture.md) and [configuration example](config.example.json). Cross-agent evaluation (mote / niya / pi) lives in the separate `agent-eval` repository. Run `go test ./...` for the Go suite and `./scripts/check-fast.sh` for format, dependency, protocol, documentation and SDK checks. The [documentation index](docs/README.md) links to verification steps, planned work and historical results. Cut a release with `./scripts/release.sh X.Y.Z`; it bumps the shared version, runs tests, builds macOS arm64, Linux amd64 and Windows amd64 binaries, pushes the tag and publishes the GitHub release.
+## Documentation
+
+| Document | Scope |
+|---|---|
+| [AGENTS.md](AGENTS.md) | Engineering guide for AI agents & contributors: commands, layering rules, non-goals |
+| [docs/pitfalls.md](docs/pitfalls.md) | Hard-won pitfalls and security/sandbox/LLM/SQLite/gateway/TUI invariants |
+| [docs/architecture.md](docs/architecture.md) | Module layers, dependency rules, event envelope contract |
+| [docs/web-api.md](docs/web-api.md) | External integration contract (`mote serve`, HTTP/SSE/WS, files, probes, RPC/ACP, SDKs, `mote-gateway`) |
+| [docs/tui-activity-spec.md](docs/tui-activity-spec.md) | TUI thinking/tool grouping, glyph width rules, two-level click roll-up |
+| [docs/goal-and-recovery-spec.md](docs/goal-and-recovery-spec.md) | `/goal` autonomous loop, Goal Ledger, 3-level 413 recovery, semantic loop guard |
+| [config.example.json](config.example.json) | Complete configuration schema & defaults |
+
+## Verification & Releases
+
+```sh
+./scripts/check-fast.sh
+go test -race ./...
+```
+
+Cut a release with `./scripts/release.sh X.Y.Z` (syncs Go/Python/TS versions, runs test suites, builds macOS arm64 / Linux amd64 / Windows amd64 binaries with `SHA256SUMS`, tags, and publishes the GitHub release).
+
+---
+
+<p align="center">
+  <a href="https://mote.zhi.moe">mote.zhi.moe</a>
+</p>

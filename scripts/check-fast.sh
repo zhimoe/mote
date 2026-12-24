@@ -6,7 +6,7 @@ files=$(git ls-files -z -- '*.go' | xargs -0 gofmt -l)
 if [[ -n "$files" ]]; then printf '%s\n' "$files"; exit 1; fi
 go test ./internal/architecture ./internal/protocol
 python3 -B -m unittest discover -s scripts
-for doc in README.md docs/*.md docs/plans/*.md docs/research/*.md; do
+for doc in README.md AGENTS.md docs/*.md; do
   python3 -B scripts/verify-refs.py "$doc"
 done
 ruff check sdk/python
