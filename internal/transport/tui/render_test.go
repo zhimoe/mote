@@ -158,6 +158,38 @@ func TestBannerNoKeyWarning(t *testing.T) {
 	}
 }
 
+func TestBannerHidesAfterUserMessageAndReturnsOnClear(t *testing.T) {
+	m, _ := newTestModel(t, "fixture-key")
+	before := xansi.Strip(m.View().Content)
+	if !strings.Contains(before, "◆ mote") || !strings.Contains(before, "Shortcuts") {
+		t.Fatalf("expected startup banner before first message:\n%s", before)
+	}
+
+	// Notices before sending a prompt keep the banner visible.
+	m.appendNotice("Switched theme")
+	withNotice := xansi.Strip(m.View().Content)
+	if !strings.Contains(withNotice, "◆ mote") {
+		t.Fatalf("expected banner to remain visible before user sends a message:\n%s", withNotice)
+	}
+
+	// Sending a user message automatically hides the startup banner.
+	m.addUserMessage("hello mote")
+	after := xansi.Strip(m.View().Content)
+	if strings.Contains(after, "◆ mote") || strings.Contains(after, "Shortcuts") {
+		t.Fatalf("expected banner to disappear after user message:\n%s", after)
+	}
+	if !strings.Contains(after, "❯ hello mote") {
+		t.Fatalf("user message missing after banner hide:\n%s", after)
+	}
+
+	// /clear resets the empty session view so the banner appears again.
+	m.handleSlash("/clear")
+	cleared := xansi.Strip(m.View().Content)
+	if !strings.Contains(cleared, "◆ mote") {
+		t.Fatalf("expected banner to reappear after /clear:\n%s", cleared)
+	}
+}
+
 func TestAutocompleteFiltersAndCompletes(t *testing.T) {
 	m, _ := newTestModel(t, "fixture-key")
 	m.input.SetValue("/lo")

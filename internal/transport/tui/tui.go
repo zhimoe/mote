@@ -153,7 +153,7 @@ type model struct {
 	disabledTools    map[string]bool
 
 	queue               []tea.Msg
-	queuedFollowUps     int
+	queuedItems         []protocol.QueuedPrompt
 	shellCancel         context.CancelFunc
 	pendingApproval     *approvalPromptMsg
 	approvalScroll      int
@@ -356,8 +356,8 @@ func (m *model) imageRows() int {
 }
 
 func (m *model) dockHeight() int {
-	// status + step checklist + attachment + input (top/bottom empty padding rows + textarea rows) + footer, plus autocomplete menu
-	return 2 + m.stepChecklistHeight() + m.imageRows() + max(1, m.input.Height()) + 2 + m.autoRows()
+	// status + step checklist + queued messages + attachment + input (top/bottom rules + textarea rows) + footer, plus autocomplete menu
+	return 2 + m.stepChecklistHeight() + m.queuedMessageHeight() + m.imageRows() + max(1, m.input.Height()) + 2 + m.autoRows()
 }
 
 func (m *model) layout() {
@@ -472,13 +472,25 @@ func (m *model) invalidateEntries() {
 	}
 }
 
+func (m *model) showBanner() bool {
+	if m.busy || m.streamBuf.Len() > 0 || m.thinkBuf.Len() > 0 {
+		return false
+	}
+	for i := range m.entries {
+		switch m.entries[i].kind {
+		case entryUser, entryAssistant, entryThinking, entryTool:
+			return false
+		}
+	}
+	return true
+}
+
 func (m *model) refreshViewport(forceBottom bool) {
 	if m.rt == nil {
 		return
 	}
 	m.trimEntries()
 	width := m.contentWidth()
-	m.ensureBanner(width)
 	atBottom := forceBottom || m.vp.AtBottom()
 
 	var b strings.Builder
@@ -490,8 +502,12 @@ func (m *model) refreshViewport(forceBottom bool) {
 			lineCount++
 		}
 	}
-	writeLines(m.banner)
-	bannerOffset := lineCount
+	bannerOffset := 0
+	if m.showBanner() {
+		m.ensureBanner(width)
+		writeLines(m.banner)
+		bannerOffset = lineCount
+	}
 	entryLines, entryTargets := renderEntriesWithTargets(m.entries, width, m.rt.Config.ShowThoughts, m.expandedTurns)
 	writeLines(entryLines)
 	m.lineTargets = make(map[int]clickTarget, len(entryTargets))
@@ -652,9 +668,14 @@ func (m *model) cancelAsync() tea.Cmd {
 }
 
 func (m *model) addUserMessage(text string) {
+	m.addUserMessageWithID(text, "")
+}
+
+func (m *model) addUserMessageWithID(text, messageID string) {
 	m.selection = nil
 	m.thoughtEntry = -1
-	m.entries = append(m.entries, entry{kind: entryUser, text: text})
+	m.nextEntryID++
+	m.entries = append(m.entries, entry{id: m.nextEntryID, kind: entryUser, text: text, messageID: messageID})
 	m.refreshViewport(true)
 }
 
@@ -772,16 +793,20 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.refreshViewport(false)
 		if msg.err == nil && msg.trace.StopReason != "cancelled" && m.rt != nil {
-			if next, ok, qErr := m.rt.PopFollowUp(m.ctx, m.sessionID); qErr == nil && ok {
-				m.syncQueuedCount()
-				m.addUserMessage(next.Text)
+			if next, ok := m.popNextQueuedTurn(); ok {
+				m.syncQueued()
+				displayText := next.Text
+				if displayText == "" && len(next.Images) > 0 {
+					displayText = "[image attached]"
+				}
+				m.addUserMessage(displayText)
 				return m, tea.Batch(waitEvent(m.ctx, m.evCh), m.startTurnWithOptions(next.Text, turnOptions{
 					Images:         next.Images,
 					ExpandMentions: true,
 				}))
 			}
 		}
-		m.syncQueuedCount()
+		m.syncQueued()
 		return m, waitEvent(m.ctx, m.evCh)
 
 	case goalDoneMsg:
@@ -815,7 +840,7 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendEntry(entry{kind: entryReceipt, text: fmt.Sprintf("goal %s (%d/%d cycles) · %s", msg.state.Status, msg.state.Cycle, msg.state.MaxCycles, receipt)})
 		}
 		m.refreshViewport(false)
-		m.syncQueuedCount()
+		m.syncQueued()
 		return m, waitEvent(m.ctx, m.evCh)
 
 	case tickMsg:
@@ -885,6 +910,7 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.shellCancel != nil || (m.pendingApproval != nil && !m.approvalFeedbacking) || (m.askUI != nil && !m.askUI.otherMode) {
 			return m, nil
 		}
+		msg.Content = normalizePastedText(msg.Content)
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		m.historyIdx = len(m.history)
@@ -1062,8 +1088,17 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		if items, ok := ev.Payload["items"].([]protocol.PlanItem); ok {
 			m.handlePlanUpdate(items)
 		}
+	case protocol.EventSteerInjected:
+		m.flushThinking()
+		m.flushStream()
+		m.syncQueued()
+		text, _ := ev.Payload["text"].(string)
+		id, _ := ev.Payload["id"].(string)
+		if text != "" {
+			m.addUserMessageWithID(text, id)
+		}
 	case protocol.EventQueueUpdate:
-		m.syncQueuedCount()
+		m.syncQueued()
 	}
 	return waitEvent(m.ctx, m.evCh)
 }
@@ -1396,7 +1431,16 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if err != nil {
 					return m, m.showToast("Steer rejected: "+cmp.Or(decision.Reason, err.Error()), true)
 				}
-				return m, m.showToast("Queued steer: "+text, false)
+				m.rememberInput(text)
+				if decision.Outcome == "started" {
+					m.rt.FinishTurn(m.sessionID, decision.TurnID)
+					m.queueFollowUp(text, nil)
+					cmd := m.nextCmd
+					m.nextCmd = nil
+					return m, cmd
+				}
+				m.syncQueued()
+				return m, nil
 			}
 			return m, nil
 		}
@@ -1849,6 +1893,13 @@ func (m *model) cyclePermissionMode() tea.Cmd {
 	return m.showToast("Mode set to "+mode, false)
 }
 
+const maxVisibleQueued = 5
+
+func normalizePastedText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
 func (m *model) queueFollowUp(text string, images []protocol.ImageAttachment) {
 	if m.rt == nil {
 		return
@@ -1857,14 +1908,10 @@ func (m *model) queueFollowUp(text string, images []protocol.ImageAttachment) {
 		m.appendError("Queue follow-up failed: " + err.Error())
 		return
 	}
+	m.rememberInput(text)
 	m.draftImages = nil
-	m.syncQueuedCount()
+	m.syncQueued()
 	m.layout()
-	label := truncateCells(oneLine(text), 60)
-	if label == "" && len(images) > 0 {
-		label = fmt.Sprintf("[%d image(s)]", len(images))
-	}
-	m.nextCmd = m.showToast(fmt.Sprintf("Queued follow-up (%d pending): %s", m.queuedFollowUps, label), false)
 }
 
 func (m *model) enqueueFollowUpFromInput() tea.Cmd {
@@ -1882,14 +1929,111 @@ func (m *model) enqueueFollowUpFromInput() tea.Cmd {
 	return cmd
 }
 
-func (m *model) syncQueuedCount() {
+func (m *model) syncQueued() {
+	prevHeight := m.queuedMessageHeight()
 	if m.rt == nil {
-		m.queuedFollowUps = 0
-		return
+		m.queuedItems = nil
+	} else if steering, followUps, err := m.rt.ListQueue(m.ctx, m.sessionID); err == nil {
+		items := make([]protocol.QueuedPrompt, 0, len(steering)+len(followUps))
+		items = append(items, steering...)
+		items = append(items, followUps...)
+		m.queuedItems = items
 	}
-	if _, followUps, err := m.rt.ListQueue(m.ctx, m.sessionID); err == nil {
-		m.queuedFollowUps = len(followUps)
+	if m.queuedMessageHeight() != prevHeight {
+		atBottom := m.vp.AtBottom()
+		m.layout()
+		if atBottom {
+			m.vp.GotoBottom()
+		}
 	}
+}
+
+func (m *model) popNextQueuedTurn() (protocol.QueuedPrompt, bool) {
+	if m.rt == nil {
+		return protocol.QueuedPrompt{}, false
+	}
+	if steering, _, err := m.rt.ListQueue(m.ctx, m.sessionID); err == nil && len(steering) > 0 {
+		if removed, rErr := m.rt.RemoveQueued(m.ctx, m.sessionID, steering[0].ID); rErr == nil && removed {
+			return steering[0], true
+		}
+	}
+	if next, ok, qErr := m.rt.PopFollowUp(m.ctx, m.sessionID); qErr == nil && ok {
+		return next, true
+	}
+	return protocol.QueuedPrompt{}, false
+}
+
+func (m *model) queuedMessageHeight() int {
+	return min(len(m.queuedItems), maxVisibleQueued)
+}
+
+func formatQueuedLine(item protocol.QueuedPrompt, width int) string {
+	clean := normalizePastedText(strings.TrimSpace(sanitizeOutput(item.Text)))
+	var firstLine string
+	extraLines := 0
+	if clean != "" {
+		lines := strings.Split(clean, "\n")
+		for i, line := range lines {
+			if trimmed := oneLine(line); trimmed != "" {
+				firstLine = trimmed
+				extraLines = len(lines) - i - 1
+				break
+			}
+		}
+		if firstLine == "" {
+			extraLines = max(0, len(lines)-1)
+		}
+	}
+	var suffixParts []string
+	if extraLines == 1 {
+		suffixParts = append(suffixParts, "(+1 line)")
+	} else if extraLines > 1 {
+		suffixParts = append(suffixParts, fmt.Sprintf("(+%d lines)", extraLines))
+	}
+	if len(item.Images) > 0 {
+		imgTag := fmt.Sprintf("[%d image(s)]", len(item.Images))
+		if firstLine == "" {
+			firstLine = imgTag
+		} else {
+			suffixParts = append(suffixParts, imgTag)
+		}
+	}
+	if firstLine == "" {
+		firstLine = "(empty)"
+	}
+	suffix := ""
+	if len(suffixParts) > 0 {
+		suffix = " " + strings.Join(suffixParts, " ")
+	}
+	const prefixWidth = 4 // "  ▸ "
+	avail := max(4, width-prefixWidth-lipgloss.Width(suffix))
+	preview := truncateCells(firstLine, avail)
+	row := "  " + dimStyle.Render("▸ ") + mutedStyle.Render(preview)
+	if suffix != "" {
+		row += dimStyle.Render(suffix)
+	}
+	return fitLine(row, width)
+}
+
+func (m *model) queuedMessageLines(width int) []string {
+	if len(m.queuedItems) == 0 {
+		return nil
+	}
+	limit := len(m.queuedItems)
+	overflow := 0
+	if limit > maxVisibleQueued {
+		limit = maxVisibleQueued - 1
+		overflow = len(m.queuedItems) - limit
+	}
+	out := make([]string, 0, min(len(m.queuedItems), maxVisibleQueued))
+	for _, item := range m.queuedItems[:limit] {
+		out = append(out, formatQueuedLine(item, width))
+	}
+	if overflow > 0 {
+		more := fmt.Sprintf("+%d more queued (/queue to manage)", overflow)
+		out = append(out, fitLine("  "+dimStyle.Render("▸ "+more), width))
+	}
+	return out
 }
 
 func (m *model) refreshGitBranch(force bool) string {
@@ -2485,15 +2629,17 @@ func (m *model) View() tea.View {
 	menuLines := m.autocompleteMenu(width)
 	status := m.statusLine(width)
 	stepLines := m.stepChecklistLines(width)
+	queueLines := m.queuedMessageLines(width)
 	imageLine := m.imageLine(width)
 	inputLines, cursorX, cursorY := m.inputLines(width)
 	footer := m.footerLine(width)
 
-	all := make([]string, 0, len(body)+len(menuLines)+len(stepLines)+len(inputLines)+4)
+	all := make([]string, 0, len(body)+len(menuLines)+len(stepLines)+len(queueLines)+len(inputLines)+4)
 	all = append(all, body...)
 	all = append(all, menuLines...)
 	all = append(all, status)
 	all = append(all, stepLines...)
+	all = append(all, queueLines...)
 	if imageLine != "" {
 		all = append(all, imageLine)
 	}
@@ -2518,7 +2664,7 @@ func (m *model) View() tea.View {
 	applyViewColors(&v)
 	showCursor := (!modalActive || m.approvalFeedbacking || (m.askUI != nil && m.askUI.otherMode)) && m.historySearch == nil
 	if showCursor {
-		row := m.bodyHeight() + len(menuLines) + 1 + len(stepLines) + m.imageRows() + cursorY
+		row := m.bodyHeight() + len(menuLines) + 1 + len(stepLines) + len(queueLines) + m.imageRows() + cursorY
 		v.Cursor = tea.NewCursor(min(cursorX, width-1), min(row, m.height-1))
 	}
 	return v
@@ -2582,9 +2728,6 @@ func (m *model) baseStatusLine(width int) string {
 		if m.phaseDetail != "" {
 			row += mutedStyle.Render(" · " + truncateCells(m.phaseDetail, max(10, width-lipgloss.Width(row)-8)))
 		}
-		if m.queuedFollowUps > 0 {
-			row += dimStyle.Render(fmt.Sprintf(" · %d queued", m.queuedFollowUps))
-		}
 		if len(m.queue) > 0 {
 			row += dimStyle.Render(fmt.Sprintf(" · %d waiting", len(m.queue)))
 		}
@@ -2594,9 +2737,6 @@ func (m *model) baseStatusLine(width int) string {
 		return fitLine(row, width)
 	}
 	var parts []string
-	if m.queuedFollowUps > 0 {
-		parts = append(parts, fmt.Sprintf("%d follow-up(s) queued", m.queuedFollowUps))
-	}
 	if len(m.queue) > 0 {
 		parts = append(parts, fmt.Sprintf("%d interaction(s) waiting", len(m.queue)))
 	}

@@ -40,7 +40,8 @@ func (m *model) applySession(sess protocol.Session, msgs []protocol.Message) {
 		switch msg.Role {
 		case protocol.RoleUser:
 			if msg.Kind == "steer" {
-				m.entries = append(m.entries, entry{kind: entryNotice, text: "Steer: " + oneLine(msg.Content), messageID: msg.ID})
+				content := strings.TrimPrefix(msg.Content, "[User Steer] ")
+				m.entries = append(m.entries, entry{kind: entryUser, text: content, messageID: msg.ID})
 				continue
 			}
 			m.entries = append(m.entries, entry{kind: entryUser, text: msg.Content, messageID: msg.ID})
@@ -124,6 +125,7 @@ func (m *model) applySession(sess protocol.Session, msgs []protocol.Message) {
 		m.usage = u
 	}
 	m.trimEntries()
+	m.syncQueued()
 	m.refreshBanner()
 	m.refreshViewport(true)
 }

@@ -366,7 +366,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 				return e.finishTurn(turnCtx, trace, send, err)
 			}
 			headID = sm.ID
-			send(protocol.EventSteerInjected, protocol.TextPayload(steerText))
+			send(protocol.EventSteerInjected, map[string]any{"text": steerText, "id": item.ID})
 		}
 
 		history, err := e.buildContextMessages(turnCtx, sess.ID, headID)
@@ -685,6 +685,12 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			}
 			if sess.AgentProfile != "" && strings.TrimSpace(resp.Text) == "" {
 				return e.finishTurn(turnCtx, trace, send, errors.New("subagent returned an empty report"))
+			}
+			if !state.Exhausted() && turnCtx.Err() == nil && step < maxTurns {
+				if pending, pErr := e.PendingSteers(turnCtx, sess.ID); pErr == nil && len(pending) > 0 {
+					recordTransition(step, "steer_continue", "pending steer message queued", false)
+					continue
+				}
 			}
 			trace.StopReason, err = protocol.ParseStopReason(rawStop)
 			if err != nil {

@@ -52,6 +52,7 @@
   - `PATCH /queue/{itemID}` 的 `expected_revision`（含显式 `0`）必须与存储写入原子比对，版本读取失败绝不能静默解释为 `0`。
   - HTTP 持久化排队轮次晋升时，先发 `queue_update`（`promoted_id == 新 turn_id`），再发 `turn_start`（带 `user_message_id`）。注意插件 `user_prompt` 钩子可在 `turn_start` **之后**拒绝输入，因此只有持久历史才能确认用户消息已落库。
   - 会话型 follow-up 只在上一轮**成功结束**后自动消费，失败/取消后保留但不自动运行；已领取的持久化轮次进程中断后记为 `interrupted`，**禁止自动重放**以免重复执行工具副作用。
+  - **末步 steer 遗留与 `SubmitStartOrSteer` 竞态**：引擎在无工具调用准备退出轮次循环前必须检查待处理 `PendingSteers` 并续跑下一步，否则流式回复末期到达的 steer 会滞留队列既不执行也不入历史；TUI 忙碌态调用 `SubmitStartOrSteer` 若恰逢上一轮刚释放锁而返回 `Outcome == "started"`，必须立即 `FinishTurn` 释放误占锁并转入 follow-up 队列，防止会话卡死在忙碌态。
 - **会话设置严格隔离**：切换会话的模型、推理强度、审批模式、禁用工具、计划草稿与非隔离子代理授权范围均按会话持久化，**绝不能改写全局 provider profile 或凭据**。
 - **多租户网关（`platform/gateway`）数据安全防线**：
   - 创建会话必须传 `If-None-Match: *` 并校验 worker 返回 `Mote-Session-Created: true`，防止重名会话覆盖其他用户已有会话。
@@ -83,3 +84,7 @@
 - **终端字符宽度硬规则（Mote & Ris 共享）**：行首状态/思考图标**严禁使用 `EAW=A` 模糊宽度字符**（如 `◈`、`★`、`☆`、`◆`、`▶`）和多码点组合 Emoji，且单行行首最多一个 1-cell 图标（思考用 `✧`/`✦`），避免 CJK 终端错位撕裂。
 - **Windows 原生 CMD / conhost**：无 bracketed paste（靠剪贴板前缀 + 间隔识别多行粘贴并吞掉 CRLF 额外 LF）；`Ctrl+C` 可能以控制台信号到达，必须转成 TUI 取消键而非跳过终端恢复直接强杀进程。
 - **OSC 7501 状态协议**：仅在直连 Rex 窗格（无 `TMUX`/`STY` 且 `REX_BLOCK` 以 `block:` 开头）自动开启，`-p`/`run`/`rpc`/`acp`/`serve` 绝不输出该转义序列。
+- **TUI 排队消息、多行粘贴与启动 Banner**：
+  - `EventSteerInjected` 必须在 TUI 中先刷新思考/正文流再以 `entryUser` 写入实时历史，且会话重载（`internal/transport/tui/session_view.go`）必须去除 `[User Steer] ` 前缀并保留完整多行正文（禁止用 `oneLine` 拍平），否则排队/steer 消息会从实时屏幕消失或丢失多行展开；待发队列展示在思考行之下、输入框之上（每条一行，行首使用 1-cell `EAW=N` 的 `▸`），不用尾部 toast 替代。
+  - `tea.PasteMsg` 交给 `bubbles/textarea` 前必须先把 `\r\n` 和 `\r` 规范化为 `\n`，否则内置 sanitizer 会将 CRLF 拆成双换行。
+  - 启动 Banner 仅在无对话消息且非运行态时显示，发送首条消息或恢复非空会话后自动隐藏。

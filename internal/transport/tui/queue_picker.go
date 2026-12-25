@@ -31,7 +31,7 @@ func queueItemMeta(item protocol.QueuedPrompt) string {
 }
 
 func (m *model) openQueuePicker() {
-	m.syncQueuedCount()
+	m.syncQueued()
 	state, err := m.rt.QueueState(m.ctx, m.sessionID)
 	if err != nil {
 		m.appendError("Queue: " + err.Error())
@@ -79,7 +79,7 @@ func (m *model) openQueueItemActions(item protocol.QueuedPrompt) {
 				m.appendError("Remove queued: " + err.Error())
 				return nil
 			}
-			m.syncQueuedCount()
+			m.syncQueued()
 			if removed {
 				m.nextCmd = m.showToast("Removed queued item", false)
 			}
@@ -103,7 +103,7 @@ func (m *model) confirmClearQueue() tea.Cmd {
 			m.appendError("Clear queue: " + err.Error())
 			return nil
 		}
-		m.syncQueuedCount()
+		m.syncQueued()
 		return m.showToast("Queue cleared", false)
 	})
 	return nil
@@ -150,6 +150,6 @@ func (m *model) saveQueueEdit() tea.Cmd {
 	m.historyIdx = len(m.history)
 	m.updateAutocomplete()
 	m.layout()
-	m.syncQueuedCount()
+	m.syncQueued()
 	return m.showToast("Queued item updated", false)
 }

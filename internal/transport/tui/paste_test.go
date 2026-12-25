@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/zhimoe/mote/internal/llm"
 )
 
@@ -135,6 +136,26 @@ func (p *blockingProvider) Stream(ctx context.Context, _ llm.Request, _ func(llm
 	}
 	<-ctx.Done()
 	return llm.Response{}, ctx.Err()
+}
+
+func TestBracketedPasteNormalizesCRLFAndExpandsInHistory(t *testing.T) {
+	m, _ := newTestModel(t, "fixture-key")
+	m.Update(tea.PasteMsg{Content: "first pasted line\r\nsecond pasted line\rthird pasted line"})
+	want := "first pasted line\nsecond pasted line\nthird pasted line"
+	if got := m.input.Value(); got != want {
+		t.Fatalf("pasted input = %q, want %q", got, want)
+	}
+
+	m.addUserMessage(m.input.Value())
+	transcript := xansi.Strip(m.vp.GetContent())
+	for _, line := range []string{"❯ first pasted line", "  second pasted line", "  third pasted line"} {
+		if !strings.Contains(transcript, line) {
+			t.Fatalf("expanded pasted line %q missing from transcript:\n%s", line, transcript)
+		}
+	}
+	if strings.Contains(transcript, "first pasted line\n\nsecond pasted line") {
+		t.Fatalf("CRLF paste produced double newlines:\n%s", transcript)
+	}
 }
 
 func TestCtrlCCancelsActiveTurn(t *testing.T) {
