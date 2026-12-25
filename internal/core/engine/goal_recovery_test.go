@@ -289,3 +289,62 @@ func TestSemanticLoopNudgeAndStop(t *testing.T) {
 		t.Fatalf("missing semantic_loop_nudge transition: %+v", trace.Transitions)
 	}
 }
+
+type reasoningCompactProvider struct {
+	reqs []llm.Request
+}
+
+func (*reasoningCompactProvider) Name() string { return "deepseek" }
+func (p *reasoningCompactProvider) Stream(_ context.Context, req llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+	p.reqs = append(p.reqs, req)
+	if len(p.reqs) == 1 {
+		// Simulate an always-reasoning model consuming a low CompactMaxTokens
+		// budget entirely on thinking and returning empty summary text.
+		return llm.Response{Thinking: "analyzing transcript...", Text: "", StopReason: "length"}, nil
+	}
+	return llm.Response{Text: "## Goal\nRetried with boosted budget", StopReason: "stop"}, nil
+}
+
+func TestCompactDisablesReasoningAndRetriesReasoningOnlyEmpty(t *testing.T) {
+	e, _ := newTestEngineWithSQLite(t, t.TempDir())
+	e.cfg.Agent.CompactMaxTokens = 2048
+	prov := &reasoningCompactProvider{}
+	e.SetProvider("deepseek", "deepseek-flash", prov)
+
+	sess, err := e.EnsureSession(t.Context(), "s-compact-reason", "compact", "", "")
+	if err != nil {
+		t.Fatalf("EnsureSession: %v", err)
+	}
+	head := sess.HeadEventID
+	for i := range 4 {
+		role := protocol.RoleUser
+		if i%2 == 1 {
+			role = protocol.RoleAssistant
+		}
+		m := protocol.Message{
+			ID:        fmt.Sprintf("m-%d", i),
+			ParentID:  head,
+			SessionID: sess.ID,
+			Role:      role,
+			Content:   fmt.Sprintf("turn message %d", i),
+		}
+		if err := e.store.AppendMessage(t.Context(), m); err != nil {
+			t.Fatalf("AppendMessage: %v", err)
+		}
+		head = m.ID
+	}
+
+	compID, err := e.Compact(t.Context(), sess.ID, nil)
+	if err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	if compID == "" || len(prov.reqs) != 2 {
+		t.Fatalf("expected 2 compaction requests (initial + boosted retry), got compID=%q calls=%d", compID, len(prov.reqs))
+	}
+	if prov.reqs[0].ReasoningEffort != "off" {
+		t.Fatalf("expected compaction request to disable reasoning effort, got %q", prov.reqs[0].ReasoningEffort)
+	}
+	if prov.reqs[1].MaxTokens <= prov.reqs[0].MaxTokens || prov.reqs[1].MaxTokens < 8192 {
+		t.Fatalf("expected boosted retry MaxTokens >= 8192, got first=%d second=%d", prov.reqs[0].MaxTokens, prov.reqs[1].MaxTokens)
+	}
+}

@@ -549,7 +549,7 @@ func TestExplicitAskBeforeMCPDefaultAndRedaction(t *testing.T) {
 	e.redactor = security.NewRedactor(secret)
 	e.auditor = &security.Auditor{Store: st, Redactor: e.redactor}
 	e.policy = security.NewPolicyEngine(ws, config.PermissionsConfig{Mode: "auto", Ask: []string{"lookup"}})
-	e.registry.Register(&tools.FuncTool{ToolName: "lookup", Risk: protocol.RiskExec, SkipConfirm: true, ExecuteFn: func(context.Context, map[string]any) (string, error) { return strings.Repeat("a", 42000) + secret, nil }})
+	e.registry.Register(&tools.FuncTool{ToolName: "lookup", Risk: protocol.RiskExec, SkipConfirm: true, ExecuteFn: func(context.Context, map[string]any) (string, error) { return strings.Repeat("a", 70000) + secret, nil }})
 	seedTwoMessageBranch(t, st, "s")
 	nested := []string{secret}
 	tc := protocol.ToolCall{ID: "../../outside", Name: "lookup", Arguments: map[string]any{"rows": []any{map[string]any{"values": nested}}}}
@@ -884,7 +884,7 @@ func TestOversizedErrorOutputIsSpilled(t *testing.T) {
 		ToolDesc: "fails with oversized output",
 		Risk:     protocol.RiskRead,
 		ExecuteFn: func(context.Context, map[string]any) (string, error) {
-			return "", errors.New("FAIL-HEAD\n" + strings.Repeat("error line\n", 5000) + "FAIL-TAIL")
+			return "", errors.New("FAIL-HEAD\n" + strings.Repeat("error line\n", 7000) + "FAIL-TAIL")
 		},
 	})
 	res, tr := eng.ExecuteToolGate(

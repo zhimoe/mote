@@ -2,6 +2,7 @@ package coding
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -27,13 +28,15 @@ type Options struct {
 	Sandbox      *sandbox.Sandbox
 	Workspace    string
 	SpillDir     string
+	MaxReadBytes int
 	Journal      workspace.Journal
 	OnPlanUpdate func(ctx context.Context, items []protocol.PlanItem)
 }
 
 const (
-	noVerifyAfterWriteNote = "Do NOT call read_file after edit_file or write_file to verify changes — failed edits return an error, and the kernel tracks file state automatically."
-	maxReadChunkBytes      = 28000
+	noVerifyAfterWriteNote   = "Do NOT call read_file after edit_file or write_file to verify changes — failed edits return an error, and the kernel tracks file state automatically."
+	defaultMaxReadChunkBytes = 60000
+	defaultReadLines         = 1200
 )
 
 func fileModTime(root *os.Root, rel string) time.Time {
@@ -383,7 +386,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 
 	reg.MustRegister(&tools.FuncTool{
 		ToolName:      "read_file",
-		PromptSnippet: "Read a file with line numbers, view images, or extract JSON via select", PromptGuidelines: []string{"Use read_file instead of cat/head/sed; for large files continue with start_line/end_line.", "For targeted JSON fields pass select. Only batch required independent reads."},
+		PromptSnippet: "Read a file with line numbers, view images, or extract JSON via select", PromptGuidelines: []string{"Use read_file instead of cat/head/sed; for large files continue with start_line/end_line.", "For targeted JSON fields pass select. Batch independent read_file calls in parallel in one turn; avoid reading one file per turn."},
 		ToolDesc: "Read text lines with optional start_line and end_line (1-based), attach workspace image files (PNG, JPEG, GIF, WebP, BMP) directly for visual inspection, or extract JSON fields with select. Also reads spilled tool-output files. " + noVerifyAfterWriteNote,
 		ToolParams: map[string]any{
 			"type": "object",
@@ -476,7 +479,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			}
 			lines := strings.Split(text, "\n")
 			start := max(1, intArg(args, "start_line", 1))
-			end := intArg(args, "end_line", min(len(lines), start+499))
+			end := intArg(args, "end_line", min(len(lines), start+defaultReadLines-1))
 			if end > len(lines) {
 				end = len(lines)
 			}
@@ -487,16 +490,17 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 				return tools.Output{Text: fmt.Sprintf("(file has %d lines; start_line=%d is past EOF)", len(lines), start)}, nil
 			}
 
+			readChunkLimit := cmp.Or(opts.MaxReadBytes, defaultMaxReadChunkBytes)
 			var body strings.Builder
 			actualEnd := start - 1
 			byteTruncated := false
 			for i := start - 1; i < end; i++ {
 				lineText := strings.TrimSuffix(lines[i], "\r")
 				formatted := fmt.Sprintf("%4d | %s\n", i+1, lineText)
-				if body.Len()+len(formatted) > maxReadChunkBytes {
+				if body.Len()+len(formatted) > readChunkLimit {
 					if body.Len() == 0 {
 						// Single oversized line (e.g. minified JSON): emit a UTF-8 safe prefix.
-						avail := max(256, maxReadChunkBytes-32)
+						avail := max(256, readChunkLimit-32)
 						cut := min(len(lineText), avail)
 						for cut > 0 && cut < len(lineText) && !utf8.RuneStart(lineText[cut]) {
 							cut--

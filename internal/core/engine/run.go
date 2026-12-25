@@ -222,6 +222,15 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "ask_question")
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "memory")
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "search_sessions")
+		if !in.NoBackground && in.Depth < e.cfg.Agent.MaxSubagentDepth {
+			e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "spawn_agent")
+		}
+	}
+	for _, name := range in.ActivateTools {
+		if name == "spawn_agent" && in.Depth >= e.cfg.Agent.MaxSubagentDepth {
+			continue
+		}
+		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, name)
 	}
 	userMessageID := uuid.New().String()
 	send(protocol.EventTurnStart, map[string]any{

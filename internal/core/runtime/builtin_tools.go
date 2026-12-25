@@ -27,9 +27,10 @@ import (
 
 func (r *Runtime) registerBuiltinTools() {
 	codingOpts := coding.Options{
-		Sandbox:   r.Sandbox,
-		Workspace: r.Config.Workspace,
-		SpillDir:  tools.ToolOutputDir(r.Config.DataDir),
+		Sandbox:      r.Sandbox,
+		Workspace:    r.Config.Workspace,
+		SpillDir:     tools.ToolOutputDir(r.Config.DataDir),
+		MaxReadBytes: min(60000, max(4096, cmp.Or(r.Config.Agent.MaxToolOutputBytes, 65536)-2048)),
 		Journal: func(ctx context.Context, changes []workspace.Change, apply func() error) error {
 			return r.Engine.Journal(ctx, sessionIDFromCtx(ctx), changes, apply)
 		},

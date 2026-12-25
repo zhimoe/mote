@@ -309,23 +309,38 @@ func (e *Engine) compactWithInputLimit(ctx context.Context, sessionID string, se
 	if inputLimit <= 0 {
 		inputLimit = 48000
 	}
-	maxTokens := cmp.Or(e.cfg.Agent.CompactMaxTokens, 2048)
+	maxTokens := cmp.Or(e.cfg.Agent.CompactMaxTokens, 8192)
 	var budget *TurnBudget
 	state := CurrentTurn(ctx)
 	if state != nil {
 		budget = state.budget
 	}
-	resp, err := budget.stream(ctx, prov, llm.Request{
-		Model:  model,
-		System: compactSystemPrompt,
+	compactReq := llm.Request{
+		Model:           model,
+		System:          compactSystemPrompt,
+		ReasoningEffort: "off",
 		Messages: []protocol.Message{{
 			Role:    protocol.RoleUser,
 			Content: "Conversation transcript:\n" + transcriptTail(transcript.String(), inputLimit),
 		}},
 		MaxTokens: maxTokens,
-	}, nil)
+	}
+	resp, err := budget.stream(ctx, prov, compactReq, nil)
 	if state != nil {
 		state.Account(resp.Usage)
+	}
+	// Always-reasoning models (such as deepseek-reasoner or o-series) can
+	// exhaust a small CompactMaxTokens budget on internal thinking and return
+	// empty text. Retry once with a larger output cap before recording failure.
+	if err == nil && strings.TrimSpace(resp.Text) == "" && strings.TrimSpace(resp.Thinking) != "" {
+		boosted := min(max(maxTokens*4, 8192), 32768)
+		if boosted > maxTokens {
+			compactReq.MaxTokens = boosted
+			resp, err = budget.stream(ctx, prov, compactReq, nil)
+			if state != nil {
+				state.Account(resp.Usage)
+			}
+		}
 	}
 	if err != nil {
 		e.recordCompactFailure(sessionID)
@@ -388,7 +403,7 @@ func (e *Engine) compactWithInputLimit(ctx context.Context, sessionID string, se
 
 const (
 	maxRestoredActiveFiles = 4
-	maxRestoredFileBytes   = 4000
+	maxRestoredFileBytes   = 8000
 )
 
 // restoreRecentActiveFiles re-hydrates bounded excerpts (up to 4 files x 4,000 bytes)

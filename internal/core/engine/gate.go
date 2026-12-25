@@ -329,7 +329,7 @@ func (e *Engine) ExecuteToolGate(
 			e.recordAudit(ctx, sessionID, turnID, "redaction", tc.Name, "redacted", effectiveRisk, "scrubbed secret from tool output", nil)
 		}
 	}
-	res.Content, res.SpillPath = tools.SpillOutputLimit(e.cfg.DataDir, sessionID, res.Content, cmp.Or(e.cfg.Agent.MaxToolOutputBytes, 30720))
+	res.Content, res.SpillPath = tools.SpillOutputLimit(e.cfg.DataDir, sessionID, res.Content, cmp.Or(e.cfg.Agent.MaxToolOutputBytes, 65536))
 	if res.Tainted && !res.IsError {
 		res.Content = security.FrameUntrusted(tc.Name, res.Content)
 		state.MarkTainted()
@@ -417,7 +417,7 @@ func (e *Engine) executeToolBatch(
 
 	maxPar := e.cfg.Agent.MaxParallelTools
 	if maxPar <= 0 {
-		maxPar = 4
+		maxPar = 8
 	}
 	sem := make(chan struct{}, maxPar)
 

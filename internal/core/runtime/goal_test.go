@@ -165,3 +165,56 @@ func TestRunGoalRejectsPolicyDeniedVerify(t *testing.T) {
 		t.Fatalf("expected policy denial for dangerous verify command, got %v", err)
 	}
 }
+
+type openAIStopGoalProvider struct {
+	calls    int
+	sawTools map[string]bool
+}
+
+func (*openAIStopGoalProvider) Name() string { return "deepseek" }
+func (p *openAIStopGoalProvider) Stream(_ context.Context, req llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+	p.calls++
+	if p.sawTools == nil {
+		p.sawTools = make(map[string]bool, len(req.Tools))
+	}
+	for _, spec := range req.Tools {
+		p.sawTools[spec.Name] = true
+	}
+	return llm.Response{Text: "All done.", StopReason: "stop"}, nil
+}
+
+func TestRunGoalCompletesOnOpenAIStopReasonAndActivatesSubagents(t *testing.T) {
+	ws := t.TempDir()
+	prov := &openAIStopGoalProvider{}
+	rt, err := New(t.Context(), Options{
+		Workspace:      ws,
+		InMemoryStore:  true,
+		ApprovalMode:   "yolo",
+		DisableMCP:     true,
+		CustomProvider: prov,
+	})
+	if err != nil {
+		t.Fatalf("New runtime: %v", err)
+	}
+	defer rt.Close()
+
+	state, err := rt.RunGoal(t.Context(), GoalSpec{
+		SessionID: "sess-goal-openai-stop",
+		Goal:      "Audit and finish cleanly",
+		MaxCycles: 4,
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunGoal: %v", err)
+	}
+	if state.Status != GoalCompleted {
+		t.Fatalf("goal status = %s (err=%q), want completed", state.Status, state.LastError)
+	}
+	if state.Cycle != 1 || prov.calls != 1 {
+		t.Fatalf("expected single-cycle completion on stop_reason=stop, got cycle=%d calls=%d", state.Cycle, prov.calls)
+	}
+	for _, want := range []string{"update_plan", "spawn_agent"} {
+		if !prov.sawTools[want] {
+			t.Fatalf("expected /goal to activate %q upfront, saw tools=%v", want, prov.sawTools)
+		}
+	}
+}

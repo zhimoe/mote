@@ -161,7 +161,12 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 	if maxCycles > 30 {
 		maxCycles = 30
 	}
-	maxSteps := cmp.Or(spec.MaxStepsPerTurn, r.Config.Agent.MaxTurns, 50)
+	maxSteps := spec.MaxStepsPerTurn
+	if maxSteps <= 0 {
+		// /goal runs long-horizon tasks; give each cycle enough step headroom
+		// to finish without forcing premature cycle resets and re-orientation.
+		maxSteps = max(cmp.Or(r.Config.Agent.MaxTurns, 50), 120)
+	}
 	noProgressLimit := cmp.Or(spec.NoProgressLimit, 2)
 	verifyCmd := strings.TrimSpace(spec.VerifyCommand)
 	verifyTimeout := time.Duration(cmp.Or(spec.VerifyTimeoutSec, 180)) * time.Second
@@ -281,6 +286,7 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 			Prompt:         prompt,
 			ApprovalMode:   spec.ApprovalMode,
 			AllowedTools:   spec.AllowedTools,
+			ActivateTools:  []string{"update_plan", "spawn_agent"},
 			ApprovalHook:   spec.ApprovalHook,
 			AskHook:        spec.AskHook,
 			ExpandMentions: cycle == 1,
@@ -375,7 +381,7 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 		}
 
 		// No verify command: complete when the model naturally finishes with no pending plan steps.
-		if trace.StopReason == "end_turn" && len(pendingPlan) == 0 {
+		if isNaturalStopReason(trace.StopReason) && len(pendingPlan) == 0 {
 			return finish(GoalCompleted, "")
 		}
 		if noProgressCycles >= noProgressLimit {
@@ -397,11 +403,21 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 	return finish(GoalMaxCycles, fmt.Sprintf("reached max cycles (%d)", maxCycles))
 }
 
+func isNaturalStopReason(r protocol.StopReason) bool {
+	switch r {
+	case "end_turn", "stop", "stop_sequence":
+		return true
+	default:
+		return false
+	}
+}
+
 func buildInitialGoalPrompt(goal, verifyCmd string) string {
 	var b strings.Builder
 	b.WriteString(goal)
 	b.WriteString("\n\n[Goal Mode Instructions]\n")
 	b.WriteString("- Use update_plan to track concrete milestones and keep statuses accurate as you progress.\n")
+	b.WriteString("- Batch independent read_file/grep/glob calls in parallel in one turn, chain related shell checks with && or ;, and delegate broad codebase surveys to spawn_agent(profile=\"explore\") when available.\n")
 	b.WriteString("- Make minimal, verified changes and do not stop until the full goal is achieved.\n")
 	if verifyCmd != "" {
 		fmt.Fprintf(&b, "- Completion requires passing the verification gate: `%s`.\n", verifyCmd)

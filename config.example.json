@@ -33,16 +33,16 @@
     "max_turns": 50,
     "turn_timeout_sec": 600,
     "compact_threshold": 100000,
-    "compact_max_tokens": 2048,
+    "compact_max_tokens": 8192,
     "compact_input_chars": 48000,
     "compact_max_failures": 3,
     "max_output_continuations": 2,
     "max_output_tokens_boost": 8192,
-    "max_tool_output_bytes": 30720,
+    "max_tool_output_bytes": 65536,
     "tool_result_budget_tokens": 0,
     "max_subagent_depth": 2,
     "max_parallel_agents": 4,
-    "max_parallel_tools": 4
+    "max_parallel_tools": 8
   },
   "permissions": {
     "mode": "auto",

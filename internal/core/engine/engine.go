@@ -36,6 +36,7 @@ type TurnInput struct {
 	OutputSchema     string
 	Model            string
 	AllowedTools     []string
+	ActivateTools    []string
 	SessionID        string
 	TurnID           string
 	Prompt           string

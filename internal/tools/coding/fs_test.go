@@ -304,8 +304,8 @@ func TestReadFileJSONNo8KCapAndTruncatedStructureSummary(t *testing.T) {
 		t.Fatalf("14KB JSON should be returned completely with line numbers, got:\n%s", out[max(0, len(out)-400):])
 	}
 
-	// 2. A >600-line JSON file truncated by normal line cap includes top-level JSON structure summary.
-	bigItems := make([]map[string]any, 220)
+	// 2. A >1200-line JSON file truncated by normal line cap includes top-level JSON structure summary.
+	bigItems := make([]map[string]any, 350)
 	for i := range bigItems {
 		bigItems[i] = map[string]any{"id": i + 1, "name": fmt.Sprintf("node-%d", i+1)}
 	}
