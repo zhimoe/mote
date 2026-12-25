@@ -166,7 +166,10 @@ type model struct {
 	evCh          chan tea.Msg
 }
 
-var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+// 8-dot Braille spinner with a single blank dot rotating clockwise around the
+// perimeter (dots 1→4→5→6→8→7→3→2). Keep this exact order; 6-dot spinners
+// (⠋..⠏) leave row 4 empty and visually float above ASCII x-height.
+var spinnerFrames = []string{"⣾", "⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽"}
 
 // Options configures an interactive TUI launch.
 type Options struct {

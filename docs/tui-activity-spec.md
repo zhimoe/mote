@@ -37,7 +37,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 思考（折叠） | `✧` | `U+2727` / `N` | `thought` / `muted` | 行首唯一图标；空心四角星，标识存在可展开的推理块 |
 | 思考（展开） | `✦` | `U+2726` / `N` | `thought` / `muted` | 行首唯一图标；实心四角星，紧接下方 `│` 块 |
-| 执行中（动画） | `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` | `U+280B..` / `N` | `accent` | 100ms 帧率盲文 spinner；静态/非动画回退 `◌`（`U+25CC` / `N`） |
+| 执行中（动画） | `⣾⣷⣯⣟⡿⢿⣻⣽` | 8 点盲文 / `N` | `accent` | 100ms 帧率 8 点盲文 spinner（空白点位沿外圈顺时针轮转，顺序严格固定为 `⣾ ⣷ ⣯ ⣟ ⡿ ⢿ ⣻ ⣽`；禁止用缺底行的 6 点盲文 `⠋..⠏` 以免重心偏高）；静态/非动画回退 `◌`（`U+25CC` / `N`） |
 | 工具完成 | `✓` | `U+2713` / `N` | `success` | 全组或单条均成功 |
 | 工具失败 | `✗` | `U+2717` / `N` | `error` | 单条失败，或组内存在失败项 |
 | 工具被拒 / 跳过 | `⊘` | `U+2298` / `N` | `warning` | 权限拒绝、策略拦截、步骤跳过 |
@@ -126,10 +126,10 @@
 
 | 场景 | 展示格式 | 示例 |
 | :--- | :--- | :--- |
-| **同类别并行（全部运行中）** | `<spin> <Verb> <Total> <noun>… (<p1>, <p2> +<rest>)` | `⠋ Fetching 4 pages… (go.dev, github.com +2)` |
-| **同类别并行（部分完成）** | `<spin> <Verb> <Total> <noun> (<Done>/<Total> done) · <active_preview>` | `⠋ Exploring 5 files (2/5 done) · render.go, tui.go` |
-| **并行长命令（任意运行 ≥ 2s）** | 行尾追加最慢命令的心跳，下方显示最新活跃命令 tail（≤ 4 行） | `⠋ Running 2 commands (0/2 done) · go test ./... (6s · 41 lines)`<br>`  │ ok  github.com/zhimoe/mote/internal/tools 1.2s` |
-| **跨类别并行（同一 batch 含多类）** | 按类别各自成行，**保持该类别首次出现时的原始顺序**，不随谁先完成而上下跳动 | 行 1：`⠋ Reading 2 files… (tui.go, render.go)`<br>行 2：`⠋ Fetching 2 pages… (docs.rs, go.dev)` |
+| **同类别并行（全部运行中）** | `<spin> <Verb> <Total> <noun>… (<p1>, <p2> +<rest>)` | `⣾ Fetching 4 pages… (go.dev, github.com +2)` |
+| **同类别并行（部分完成）** | `<spin> <Verb> <Total> <noun> (<Done>/<Total> done) · <active_preview>` | `⣾ Exploring 5 files (2/5 done) · render.go, tui.go` |
+| **并行长命令（任意运行 ≥ 2s）** | 行尾追加最慢命令的心跳，下方显示最新活跃命令 tail（≤ 4 行） | `⣾ Running 2 commands (0/2 done) · go test ./... (6s · 41 lines)`<br>`  │ ok  github.com/zhimoe/mote/internal/tools 1.2s` |
+| **跨类别并行（同一 batch 含多类）** | 按类别各自成行，**保持该类别首次出现时的原始顺序**，不随谁先完成而上下跳动 | 行 1：`⣾ Reading 2 files… (tui.go, render.go)`<br>行 2：`⣾ Fetching 2 pages… (docs.rs, go.dev)` |
 
 ### 5.3 完成态与耗时计算
 
@@ -151,7 +151,7 @@
 
 - **运行中**（主行显示角色、任务描述、实时遥测；第二行 `⎿` 显示子代理内部最近一条折叠动作）：
   ```text
-    ⠋ Subagent · Research auth flow · 4 tools · 12.4k tok · 8s
+    ⣾ Subagent · Research auth flow · 4 tools · 12.4k tok · 8s
       ⎿ Searching for 2 patterns, reading 3 files…
   ```
 - **完成态**（默认折叠为 1 行，保留统计；`Ctrl+O` 展开 Prompt、子代理压缩轨迹与最终 Report）：
@@ -170,12 +170,12 @@
 
 - **运行中**：
   ```text
-    ⠋ Running 3 subagents (1/3 done) · 12s
+    ⣾ Running 3 subagents (1/3 done) · 12s
       ├─ ✓ Explorer (Inspect router) · 5 tools · 8.1k tok
       │  ⎿ Done
-      ├─ ⠋ Explorer (Inspect auth) · 3 tools · 6.4k tok
+      ├─ ⣾ Explorer (Inspect auth) · 3 tools · 6.4k tok
       │  ⎿ grep "RefreshToken" in internal/auth
-      └─ ⠋ Reviewer (Audit egress policy) · 2 tools · 4.2k tok
+      └─ ⣾ Reviewer (Audit egress policy) · 2 tools · 4.2k tok
          ⎿ Reading 2 files…
   ```
 - **全部完成**：
@@ -197,7 +197,7 @@ Mote 支持非阻塞 `spawn_agent` + `wait_agent` + `send_agent` + `merge_agent`
 | :--- | :--- |
 | `spawn_agent`（后台单条） | `✓ Spawned <profile> #<short_id> · <title> (background · /agents)` |
 | `spawn_agent`（同批多条后台） | `✓ Launched <N> background agents (/agents to manage)` + 树形列表（每行显示 `├─ <profile> #<id> · <title>`） |
-| `wait_agent`（等待中） | `⠋ Waiting for <N> agent(s) (#a1b2, #c3d4) · 6s` |
+| `wait_agent`（等待中） | `⣾ Waiting for <N> agent(s) (#a1b2, #c3d4) · 6s` |
 | `wait_agent`（完成/超时） | `✓ Waited for <N> agent(s) · 2 completed` 或 `⊘ Wait timed out · #a1b2 still running` |
 | `send_agent` / `cancel_agent` | `✓ Sent follow-up to #<id>` / `⊘ Cancelled agent #<id>` |
 | `agent_changes` / `merge_agent` | `✓ Inspected changes from #<id>` / `✓ Merged changes from #<id> (<N> files)` |
