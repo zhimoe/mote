@@ -7,12 +7,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 var ErrRollback = errors.New("rollback incomplete; inspect pending snapshots")
 
 func equalImage(a, b Image) bool {
-	return a.Exists == b.Exists && (!a.Exists || a.Mode.Perm() == b.Mode.Perm() && bytes.Equal(a.Data, b.Data))
+	mask := os.FileMode(0777)
+	if runtime.GOOS == "windows" {
+		// Windows exposes only the read-only attribute through Chmod.
+		mask = 0200
+	}
+	return a.Exists == b.Exists && (!a.Exists || a.Mode&mask == b.Mode&mask && bytes.Equal(a.Data, b.Data))
 }
 
 // ApplyBatch checks every preimage, rechecks it immediately before replacement,

@@ -31,6 +31,7 @@ class TestMoteSubprocessSDK(unittest.TestCase):
                 "HOME": home,
                 "MOTE_DATA_DIR": home,
                 "MOTE_CONFIG_DIR": home,
+                "MOTE_DISABLE_RUNTIME_ENV": "1",
                 "DEEPSEEK_API_KEY": "local-fixture",
             }
             with patch.dict(os.environ, env):

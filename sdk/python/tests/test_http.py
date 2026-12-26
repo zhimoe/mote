@@ -24,6 +24,7 @@ def serve(home):
         port = sock.getsockname()[1]
     token = secrets.token_hex(24)
     env = dict(PATH=os.environ["PATH"], HOME=home, MOTE_DATA_DIR=home, MOTE_CONFIG_DIR=home, MOTE_SERVE_TOKEN=token)
+    env["MOTE_DISABLE_RUNTIME_ENV"] = "1"
     env["DEEPSEEK_API_KEY"] = "local-fixture"
     args = [
         os.environ.get("MOTE_TEST_BIN", "mote"),

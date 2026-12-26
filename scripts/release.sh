@@ -83,8 +83,8 @@ COMMITTED_BUMP=0
 cleanup() {
   status=$?
   if [ "$status" -ne 0 ] && [ "$APPLIED_BUMP" -eq 1 ] && [ "$COMMITTED_BUMP" -eq 0 ]; then
-    git reset -q -- internal/version/version.go sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/package.json sdk/typescript/package-lock.json 2>/dev/null || true
-    git checkout -- internal/version/version.go sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/package.json sdk/typescript/package-lock.json 2>/dev/null || true
+    git reset -q -- internal/version/version.go sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/src/index.ts sdk/typescript/package.json sdk/typescript/package-lock.json 2>/dev/null || true
+    git checkout -- internal/version/version.go sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/src/index.ts sdk/typescript/package.json sdk/typescript/package-lock.json 2>/dev/null || true
   fi
   if [ -n "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
@@ -132,8 +132,12 @@ version_pyproject=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' sdk/python/pyproject
 version_sdk=$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' sdk/python/mote_sdk/__init__.py)
 version_ts=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("sdk/typescript/package.json","utf8")).version)')
 
+version_ts_src=$(sed -n 's/^export const VERSION = "\([^"]*\)";$/\1/p' sdk/typescript/src/index.ts)
+version_ts_lock=$(node -e 'const l=require("./sdk/typescript/package-lock.json"); if(l.version===l.packages[""].version) console.log(l.version)')
+
 NEED_BUMP=0
-if [ "$version_go" != "$VERSION" ] || [ "$version_pyproject" != "$VERSION" ] || [ "$version_sdk" != "$VERSION" ] || [ "$version_ts" != "$VERSION" ]; then
+if [ "$version_go" != "$VERSION" ] || [ "$version_pyproject" != "$VERSION" ] || [ "$version_sdk" != "$VERSION" ] || [ "$version_ts" != "$VERSION" ] || [ "$version_ts_src" != "$VERSION" ] || [ "$version_ts_lock" != "$VERSION" ]; then
+  [ -z "${tag_commit:-}" ] || die "version files disagree with existing tag $TAG"
   NEED_BUMP=1
 fi
 
@@ -144,6 +148,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "    internal/version/version.go ($version_go)"
     echo "    sdk/python/pyproject.toml ($version_pyproject)"
     echo "    sdk/python/mote_sdk/__init__.py ($version_sdk)"
+    echo "    sdk/typescript/src/index.ts ($version_ts_src)"
     echo "    sdk/typescript/package.json ($version_ts)"
     echo "    sdk/typescript/package-lock.json"
     echo "  would commit: chore(release): bump version to $VERSION"
@@ -164,6 +169,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 if [ "$NEED_BUMP" -eq 1 ]; then
+  APPLIED_BUMP=1
   echo "==> Updating version to $VERSION"
   VERSION="$VERSION" perl -pi -e 's/^const Version = "[^"]*"/const Version = "$ENV{VERSION}"/' internal/version/version.go
   VERSION="$VERSION" perl -pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/' sdk/python/pyproject.toml
@@ -182,7 +188,6 @@ if [ "$NEED_BUMP" -eq 1 ]; then
     if (lock.packages && lock.packages[""]) lock.packages[""].version = v;
     fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n");
   '
-  APPLIED_BUMP=1
 
   for pair in \
     "internal/version/version.go:$(sed -n 's/^const Version = "\([^"]*\)"$/\1/p' internal/version/version.go)" \
@@ -237,7 +242,7 @@ build windows amd64 mote-windows-amd64.exe
 
 if [ "$NEED_BUMP" -eq 1 ]; then
   echo "==> Committing version bump"
-  git add internal/version/version.go sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/package.json sdk/typescript/package-lock.json
+  git add internal/version/version.go sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/src/index.ts sdk/typescript/package.json sdk/typescript/package-lock.json
   git commit -m "chore(release): bump version to $VERSION"
   COMMITTED_BUMP=1
 fi

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mote-sdk"
-version = "2.4.0"
+version = "2.4.1"
 description = "Python SDK for Mote (HTTP+SSE, stdio JSON-RPC, and multi-tenant gateway)"
 readme = "README.md"
 requires-python = ">=3.10"
