@@ -2,21 +2,22 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
-	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 )
 
-func (s *Server) recordInteraction(parent context.Context, wid, sid, userID, id, kind string) {
+func (s *Server) recordInteraction(parent context.Context, wid, sid, userID, id, kind string) error {
 	if id == "" {
-		return
+		return errors.New("missing interaction id")
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
 	defer cancel()
-	_ = s.store.UpsertInteraction(ctx, Interaction{ID: id, WorkspaceID: wid, SessionID: sid, UserID: userID, Kind: kind, CreatedAt: s.now().UTC()})
+	return s.store.UpsertInteraction(ctx, Interaction{ID: id, WorkspaceID: wid, SessionID: sid, UserID: userID, Kind: kind, CreatedAt: s.now().UTC()})
 }
 
 func (s *Server) clearInteraction(parent context.Context, wid, id string) {
@@ -25,51 +26,49 @@ func (s *Server) clearInteraction(parent context.Context, wid, id string) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
 	defer cancel()
-	_ = s.store.DeleteInteraction(ctx, wid, id)
+	if err := s.store.DeleteInteraction(ctx, wid, id); err != nil {
+		slog.Error("clear interaction", "workspace_id", wid, "interaction_id", id, "error", err)
+	}
 }
 
-func payloadString(ev map[string]any, key string) string {
-	if ev == nil {
-		return ""
-	}
-	if payload, ok := ev["payload"].(map[string]any); ok {
-		if v, ok := payload[key].(string); ok {
-			return v
-		}
-	}
-	return ""
+type interactionEvent struct {
+	Type    string `json:"type"`
+	Payload struct {
+		ApprovalID string `json:"approval_id"`
+		AskID      string `json:"ask_id"`
+	} `json:"payload"`
 }
 
-func (s *Server) trackSSEEvent(r *http.Request, wid, sid, userID, eventName, data string) {
+func (s *Server) trackSSEEvent(r *http.Request, wid, sid, userID, eventName, data string) error {
 	if strings.TrimSpace(data) == "" {
-		return
+		return nil
 	}
-	var ev struct {
-		Type    string         `json:"type"`
-		Payload map[string]any `json:"payload"`
-	}
+	var ev interactionEvent
 	if err := unmarshalJSON([]byte(data), &ev); err != nil {
-		return
+		return err
 	}
 	eventType := ev.Type
 	if eventType == "" {
 		eventType = eventName
 	}
-	flat := map[string]any{"payload": ev.Payload}
+
 	switch eventType {
 	case "approval_required":
-		s.recordInteraction(r.Context(), wid, sid, userID, payloadString(flat, "approval_id"), "approval")
+		return s.recordInteraction(r.Context(), wid, sid, userID, ev.Payload.ApprovalID, "approval")
 	case "approval_resolved":
-		s.clearInteraction(r.Context(), wid, payloadString(flat, "approval_id"))
+		s.clearInteraction(r.Context(), wid, ev.Payload.ApprovalID)
 	case "ask_required":
-		s.recordInteraction(r.Context(), wid, sid, userID, payloadString(flat, "ask_id"), "ask")
+		return s.recordInteraction(r.Context(), wid, sid, userID, ev.Payload.AskID, "ask")
 	case "ask_resolved":
-		s.clearInteraction(r.Context(), wid, payloadString(flat, "ask_id"))
+		s.clearInteraction(r.Context(), wid, ev.Payload.AskID)
 	case "done":
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
 		defer cancel()
-		_ = s.store.DeleteInteractionsBySession(ctx, wid, sid)
+		if err := s.store.DeleteInteractionsBySession(ctx, wid, sid); err != nil {
+			slog.Error("clear session interactions", "workspace_id", wid, "session_id", sid, "error", err)
+		}
 	}
+	return nil
 }
 
 func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
@@ -99,32 +98,42 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	// Publish only complete events after their ownership is durable.
+	scanner := bufio.NewScanner(resp.Body)
+	const maxFrame = 32 << 20
+	scanner.Buffer(make([]byte, 64<<10), maxFrame)
+	var frame bytes.Buffer
 	var eventName string
 	var dataLines []string
 	userID := currentPrincipal(r).User.ID
-	for {
-		line, readErr := reader.ReadString('\n')
-		if len(line) > 0 {
-			if _, err := io.WriteString(w, line); err != nil {
+	for scanner.Scan() {
+		line := scanner.Text()
+		if frame.Len()+len(line)+1 > maxFrame {
+			slog.Error("worker SSE frame too large", "session_id", rec.ID)
+			return
+		}
+		frame.WriteString(line)
+		frame.WriteByte('\n')
+		switch {
+		case line == "":
+			if err := s.trackSSEEvent(r, ws.ID, rec.ID, userID, eventName, strings.Join(dataLines, "\n")); err != nil {
+				slog.Error("track worker event", "workspace_id", ws.ID, "session_id", rec.ID, "error", err)
+				return
+			}
+			if _, err := frame.WriteTo(w); err != nil {
 				return
 			}
 			flusher.Flush()
-			trimmed := strings.TrimRight(line, "\r\n")
-			switch {
-			case trimmed == "":
-				s.trackSSEEvent(r, ws.ID, rec.ID, userID, eventName, strings.Join(dataLines, "\n"))
-				eventName = ""
-				dataLines = dataLines[:0]
-			case strings.HasPrefix(trimmed, "event:"):
-				eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
-			case strings.HasPrefix(trimmed, "data:"):
-				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
-			}
+			eventName = ""
+			dataLines = nil
+		case strings.HasPrefix(line, "event:"):
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case strings.HasPrefix(line, "data:"):
+			dataLines = append(dataLines, strings.TrimPrefix(line, "data:"))
 		}
-		if readErr != nil {
-			return
-		}
+	}
+	if err := scanner.Err(); err != nil && r.Context().Err() == nil {
+		slog.Warn("read worker events", "session_id", rec.ID, "error", err)
 	}
 }
 
@@ -140,7 +149,7 @@ func (s *Server) handleWorkerState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := readWorkerBody(resp.Body, 4<<20)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "worker_error", "could not read worker response")
 		return
@@ -152,25 +161,30 @@ func (s *Server) handleWorkerState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var state struct {
-		PendingApprovals []struct {
-			Payload map[string]any `json:"payload"`
-		} `json:"pending_approvals"`
-		PendingAsks []struct {
-			Payload map[string]any `json:"payload"`
-		} `json:"pending_asks"`
+		PendingApprovals []interactionEvent `json:"pending_approvals"`
+		PendingAsks      []interactionEvent `json:"pending_asks"`
+	}
+	if err := unmarshalJSON(body, &state); err != nil || !bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
+		writeError(w, http.StatusBadGateway, "worker_error", "invalid worker state")
+		return
 	}
 	userID := currentPrincipal(r).User.ID
-	if err := unmarshalJSON(body, &state); err == nil {
-		for _, ev := range state.PendingApprovals {
-			if id, _ := ev.Payload["approval_id"].(string); id != "" {
-				s.recordInteraction(r.Context(), ws.ID, rec.ID, userID, id, "approval")
-			}
+	for _, ev := range state.PendingApprovals {
+		if err = s.recordInteraction(r.Context(), ws.ID, rec.ID, userID, ev.Payload.ApprovalID, "approval"); err != nil {
+			break
 		}
+	}
+	if err == nil {
 		for _, ev := range state.PendingAsks {
-			if id, _ := ev.Payload["ask_id"].(string); id != "" {
-				s.recordInteraction(r.Context(), ws.ID, rec.ID, userID, id, "ask")
+			if err = s.recordInteraction(r.Context(), ws.ID, rec.ID, userID, ev.Payload.AskID, "ask"); err != nil {
+				break
 			}
 		}
+	}
+	if err != nil {
+		slog.Error("record pending interactions", "workspace_id", ws.ID, "session_id", rec.ID, "error", err)
+		writeError(w, http.StatusServiceUnavailable, "interaction_unavailable", "could not register pending interactions")
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

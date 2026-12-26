@@ -91,7 +91,7 @@ func (s *Server) uploadStreamToWorker(ctx context.Context, ws Workspace, sid, na
 		return workerArtifact{}, 0, "", err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, err := readWorkerBody(resp.Body, 1<<20)
 	if err != nil {
 		return workerArtifact{}, 0, "", err
 	}
@@ -363,7 +363,7 @@ func (s *Server) handleArtifacts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "worker_error", "workspace worker unavailable")
 		return
 	}
-	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	data, readErr := readWorkerBody(resp.Body, 4<<20)
 	_ = resp.Body.Close()
 	if readErr != nil {
 		writeError(w, http.StatusBadGateway, "worker_error", "could not read worker response")

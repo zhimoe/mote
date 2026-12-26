@@ -730,9 +730,6 @@ func looksLikeJSONBody(body []byte) bool {
 	return trimmed[0] == '{' || trimmed[0] == '['
 }
 
-func formatFetchResult(res fetchedResource, responseType, selectExpr string, maxChars int) (string, error) {
-	return formatFetchPage(res, responseType, selectExpr, maxChars, 0, "")
-}
 func formatFetchPage(res fetchedResource, responseType, selectExpr string, maxChars, offset int, find string) (string, error) {
 	shouldTryJSON := false
 	switch responseType {

@@ -207,9 +207,10 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 		if encodeErr != nil {
 			return protocol.TurnTrace{}, encodeErr
 		}
-		if format == "json" {
+		switch format {
+		case "json":
 			_, emitErr = fmt.Fprintln(stdout, string(b))
-		} else if format == "text" {
+		case "text":
 			fmt.Fprintln(stdout)
 		}
 		if err == nil && st.Status != runtime.GoalCompleted {

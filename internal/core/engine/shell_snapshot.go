@@ -21,13 +21,13 @@ import (
 
 // Never interpret a partial scan as deletions. Only record files the session
 // can read and overwrite without elevating permissions.
-func (e *Engine) shellImages(ctx context.Context, sid, mode string) (map[string]workspace.Image, error) {
+func (e *Engine) shellImages(ctx context.Context, sid, mode string) (result map[string]workspace.Image, retErr error) {
 	ws := e.cfg.Workspace
 	root, err := os.OpenRoot(ws)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	defer func() { retErr = errors.Join(retErr, root.Close()) }()
 	images := map[string]workspace.Image{}
 	remaining := 64 << 20
 	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {

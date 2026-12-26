@@ -215,7 +215,20 @@ func workerSessionPath(sid, suffix string) string {
 	return "/sessions/" + url.PathEscape(sid) + suffix
 }
 
+func readWorkerBody(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("worker response exceeds %d bytes", limit)
+	}
+	return data, err
+}
+
 func copyWorkerResponse(w http.ResponseWriter, resp *http.Response) {
+	body, err := readWorkerBody(resp.Body, 32<<20)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "worker_error", "could not read complete worker response")
+		return
+	}
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
@@ -225,7 +238,7 @@ func copyWorkerResponse(w http.ResponseWriter, resp *http.Response) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(w, io.LimitReader(resp.Body, 32<<20)); err != nil {
+	if _, err := w.Write(body); err != nil {
 		slog.Debug("copy worker response", "error", err)
 	}
 }
@@ -509,7 +522,7 @@ func (s *Server) createOwnedSession(w http.ResponseWriter, r *http.Request, ws W
 		return
 	}
 	defer resp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	respBody, err := readWorkerBody(resp.Body, 2<<20)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "worker_error", "could not read worker response")
 		return

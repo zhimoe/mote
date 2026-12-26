@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -38,7 +39,7 @@ func (s *SQLiteStore) AddSchedule(ctx context.Context, j Schedule) error {
 	_, err := s.db.ExecContext(ctx, "INSERT INTO schedules(id,session_id,due,interval_sec,prompt,watch,stamp) VALUES(?,?,?,?,?,?,?)", j.ID, j.SessionID, j.At.UnixMilli(), j.Every, j.Prompt, j.Watch, j.Stamp)
 	return err
 }
-func (s *SQLiteStore) Schedules(ctx context.Context, sid string, due time.Time) ([]Schedule, error) {
+func (s *SQLiteStore) Schedules(ctx context.Context, sid string, due time.Time) (result []Schedule, retErr error) {
 	q := "SELECT j.id,j.session_id,j.due,j.interval_sec,j.prompt,j.watch,j.stamp FROM schedules j JOIN sessions s ON s.id=j.session_id WHERE 1=1"
 	var args []any
 	if s.workspace != "" {
@@ -57,7 +58,7 @@ func (s *SQLiteStore) Schedules(ctx context.Context, sid string, due time.Time) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 	out := []Schedule{}
 	for rows.Next() {
 		var j Schedule

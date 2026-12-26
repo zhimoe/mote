@@ -26,6 +26,7 @@ type fakeArtifact struct {
 }
 
 type fakeWorker struct {
+	rawState        string
 	mu              sync.Mutex
 	token           string
 	sessions        map[string]bool
@@ -103,7 +104,12 @@ func newFakeWorker(token string) *fakeWorker {
 	api("GET /api/v1/sessions/{id}/state", func(w http.ResponseWriter, r *http.Request) {
 		fw.mu.Lock()
 		approval, ask := fw.pendingApproval, fw.pendingAsk
+		raw := fw.rawState
 		fw.mu.Unlock()
+		if raw != "" {
+			fmt.Fprint(w, raw)
+			return
+		}
 		pendingApprovals := []any{}
 		pendingAsks := []any{}
 		if approval != "" {
@@ -637,7 +643,7 @@ func TestSSEProxyStateRefreshAndInteractionOwnership(t *testing.T) {
 	otherToken := login.json(t)["token"].(string)
 
 	// Open SSE stream through the gateway; read until both pending events arrive.
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", g.http.URL+"/api/workspaces/"+wid+"/sessions/s1/events", nil)
 	req.Header.Set("Authorization", "Bearer "+aliceToken)
@@ -650,36 +656,20 @@ func TestSSEProxyStateRefreshAndInteractionOwnership(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		t.Fatalf("sse status=%d header=%v", resp.StatusCode, resp.Header)
 	}
-	lines := make(chan string, 64)
-	go func() {
-		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
-		for scanner.Scan() {
-			lines <- scanner.Text()
+	scanner := bufio.NewScanner(resp.Body)
+	for _, id := range []string{"appr-1", "ask-1"} {
+		for {
+			if !scanner.Scan() {
+				t.Fatalf("stream ended before %s: %v", id, scanner.Err())
+			}
+			if strings.HasPrefix(scanner.Text(), "data:") && strings.Contains(scanner.Text(), id) {
+				break
+			}
 		}
-		close(lines)
-	}()
-	seenApproval, seenAsk := false, false
-	deadline := time.After(5 * time.Second)
-	for !seenApproval || !seenAsk {
-		select {
-		case line := <-lines:
-			if strings.Contains(line, "approval_required") {
-				seenApproval = true
-			}
-			if strings.Contains(line, "ask_required") {
-				seenAsk = true
-			}
-		case <-deadline:
-			t.Fatalf("timed out reading SSE; approval=%v ask=%v", seenApproval, seenAsk)
+		if _, err := g.store.GetInteraction(t.Context(), wid, id); err != nil {
+			t.Fatalf("%s not registered at delivery: %v", id, err)
 		}
 	}
-	// Wait until the gateway has recorded both interactions (SSE line handling is asynchronous after write).
-	waitFor(t, func() bool {
-		_, errA := g.store.GetInteraction(t.Context(), wid, "appr-1")
-		_, errB := g.store.GetInteraction(t.Context(), wid, "ask-1")
-		return errA == nil && errB == nil
-	})
 	worker.mu.Lock()
 	lastHeader := worker.lastEventHeader
 	worker.mu.Unlock()
@@ -727,17 +717,6 @@ func TestSSEProxyStateRefreshAndInteractionOwnership(t *testing.T) {
 	messages := g.do("GET", "/api/workspaces/"+wid+"/sessions/s1/messages", aliceToken, nil)
 	if messages.status != http.StatusOK || !strings.Contains(string(messages.body), "fixture") {
 		t.Fatalf("messages proxy = %d %s", messages.status, messages.body)
-	}
-}
-
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition not met before timeout")
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -902,3 +881,86 @@ func TestSignedUploadsObjectStorageArtifactsAndSignedDownloads(t *testing.T) {
 
 var _ = url.PathEscape
 var _ = io.Discard
+
+func TestWorkerResponseLimits(t *testing.T) {
+	for _, n := range []int{3, 4, 5} {
+		data, err := readWorkerBody(strings.NewReader(strings.Repeat("a", n)), 4)
+		if n > 4 {
+			if err == nil || data != nil {
+				t.Fatal("oversize response accepted")
+			}
+		} else if err != nil || len(data) != n {
+			t.Fatalf("size %d: %v", n, err)
+		}
+	}
+	w := httptest.NewRecorder()
+	copyWorkerResponse(w, &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(make([]byte, (32<<20)+1)))})
+	if w.Code != 502 {
+		t.Fatalf("oversize proxy response: %d", w.Code)
+	}
+}
+
+func TestWorkerStateAndInteractionFailures(t *testing.T) {
+	g := newTestGateway(t)
+	token, tenant, _ := g.register("failure@example.com", "password-alice")
+	wid := g.createWorkspace(token, tenant, "failure", nil)
+	g.createSession(token, wid, "s1")
+	worker := g.runner.worker(wid)
+	path := "/api/workspaces/" + wid + "/sessions/s1/"
+	for _, raw := range []string{"{", "null", strings.Repeat(" ", 4<<20) + "{}"} {
+		worker.mu.Lock()
+		worker.rawState = raw
+		worker.mu.Unlock()
+		if got := g.do("GET", path+"state", token, nil); got.status != 502 {
+			t.Fatalf("invalid state: %d", got.status)
+		}
+	}
+	worker.mu.Lock()
+	worker.rawState = ""
+	worker.mu.Unlock()
+	worker.setPending("blocked", "")
+	if _, err := g.store.db.ExecContext(t.Context(), `CREATE TRIGGER reject_interaction BEFORE INSERT ON interactions BEGIN SELECT RAISE(FAIL,'write failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.do("GET", path+"state", token, nil); got.status != 503 {
+		t.Fatalf("failed registration: %d", got.status)
+	}
+	got := g.do("GET", path+"events", token, nil)
+	if got.status != 200 || !bytes.Contains(got.body, []byte(": ping")) || bytes.Contains(got.body, []byte("blocked")) {
+		t.Fatalf("stream: %d %s", got.status, got.body)
+	}
+}
+
+func TestImmediateApprovalOnSSEDelivery(t *testing.T) {
+	g := newTestGateway(t)
+	token, tenant, _ := g.register("immediate@example.com", "password-alice")
+	wid := g.createWorkspace(token, tenant, "immediate", nil)
+	g.createSession(token, wid, "s1")
+	g.runner.worker(wid).setPending("first", "")
+	base := "/api/workspaces/" + wid
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, g.http.URL+base+"/sessions/s1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := g.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		if !strings.HasPrefix(scanner.Text(), "data:") {
+			continue
+		}
+		if !strings.Contains(scanner.Text(), "first") {
+			t.Fatalf("unexpected event: %s", scanner.Text())
+		}
+		got := g.do("POST", base+"/approvals/first", token, map[string]any{"approved": true})
+		if got.status != http.StatusOK {
+			t.Fatalf("immediate approval: %d %s", got.status, got.body)
+		}
+		return
+	}
+	t.Fatalf("stream ended before approval: %v", scanner.Err())
+}
