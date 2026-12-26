@@ -3,7 +3,7 @@
 Official TypeScript/JavaScript SDK for [Mote](../../README.md): the coding agent
 and cloud agent runtime. Zero runtime dependencies — it uses the built-in
 `fetch`, Web Streams, and Node's `child_process` (for the RPC transport).
-The SDK version is released in lockstep with Mote (currently `2.4.0`).
+The SDK version is released in lockstep with Mote.
 
 ```sh
 npm install ./sdk/typescript
