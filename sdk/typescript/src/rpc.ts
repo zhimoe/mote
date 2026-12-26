@@ -511,6 +511,18 @@ export class MoteRpcClient {
     return this.call("session.events", { session_id: sessionId, from_seq: fromSeq });
   }
 
+  runGoal(sessionId: string, goal: string, verify = "", maxCycles = 8): Promise<Record<string, unknown>> {
+    return this.call("goal.run", { session_id: sessionId, goal, verify, max_cycles: maxCycles });
+  }
+
+  goalStatus(sessionId: string): Promise<Record<string, unknown>> {
+    return this.call("goal.status", { session_id: sessionId });
+  }
+
+  stopGoal(sessionId: string): Promise<{ stopped: boolean }> {
+    return this.call("goal.stop", { session_id: sessionId });
+  }
+
   compact(sessionId: string): Promise<{ head_event_id: string }> {
     return this.call<{ head_event_id: string }>("session.compact", { session_id: sessionId });
   }

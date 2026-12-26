@@ -1,0 +1,326 @@
+package llm
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"uuid"
+
+	"github.com/zhimoe/mote/internal/config"
+	"github.com/zhimoe/mote/internal/protocol"
+)
+
+type nativeProvider struct {
+	profile config.ProviderProfile
+	key     string
+	client  *http.Client
+}
+
+func (p *nativeProvider) Name() string { return string(p.profile.Provider) }
+
+type object = map[string]any
+
+func responsePayload(r Request) object {
+	input := []object{}
+	for _, m := range r.Messages {
+		if t := m.ToolRes; t != nil {
+			var output any = t.Content
+			if len(t.Images) > 0 {
+				parts := []object{{"type": "input_text", "text": t.Content}}
+				output = append(parts, responseImages(t.Images)...)
+			}
+			input = append(input, object{"type": "function_call_output", "call_id": t.ToolCallID, "output": output})
+			continue
+		}
+		if m.Role == protocol.RoleAssistant {
+			if items, ok := m.Metadata["responses_reasoning"].([]any); ok {
+				for _, v := range items {
+					if item, ok := v.(object); ok && item["type"] == "reasoning" {
+						input = append(input, item)
+					}
+				}
+			}
+		}
+		if m.Content != "" || len(m.Images) > 0 {
+			var content any = m.Content
+			if len(m.Images) > 0 {
+				content = append([]object{{"type": "input_text", "text": m.Content}}, responseImages(m.Images)...)
+			}
+			input = append(input, object{"role": m.Role, "content": content})
+		}
+		for _, tc := range m.ToolCalls {
+			input = append(input, object{"type": "function_call", "name": tc.Name, "call_id": tc.ID, "arguments": cmp.Or(tc.RawArgs, protocol.MarshalJSONString(tc.Arguments))})
+		}
+	}
+	b := object{"model": r.Model, "instructions": r.System, "input": input, "stream": true, "store": false, "include": []string{"reasoning.encrypted_content"}}
+	if r.MaxTokens > 0 {
+		b["max_output_tokens"] = r.MaxTokens
+	}
+	if r.Temperature != nil {
+		b["temperature"] = *r.Temperature
+	}
+	if effort := openAIReasoningEffort(r.ReasoningEffort); effort != "" {
+		b["reasoning"] = object{"effort": effort}
+	}
+	var tools []object
+	for _, t := range r.Tools {
+		tools = append(tools, object{"type": "function", "name": t.Name, "description": t.Description, "parameters": t.Parameters, "strict": false})
+	}
+	if len(tools) > 0 {
+		b["tools"] = tools
+	}
+	var schema object
+	if r.OutputSchema != "" && json.Unmarshal([]byte(r.OutputSchema), &schema) == nil {
+		b["text"] = object{"format": object{"type": "json_schema", "name": "result", "schema": schema, "strict": false}}
+	}
+	return b
+}
+func responseImages(images []protocol.ImageAttachment) []object {
+	var out []object
+	for _, img := range images {
+		out = append(out, object{"type": "input_image", "image_url": "data:" + cmp.Or(img.MIMEType, "image/png") + ";base64," + img.Data})
+	}
+	return out
+}
+
+func geminiPayload(r Request) object {
+	var contents []object
+	system := r.System
+	for _, m := range r.Messages {
+		role := "user"
+		if m.Role == protocol.RoleSystem {
+			system += "\n" + m.Content
+			continue
+		}
+		if m.Role == protocol.RoleAssistant {
+			role = "model"
+		}
+		var parts []object
+		images := m.Images
+		if t := m.ToolRes; t != nil {
+			parts = append(parts, object{"functionResponse": object{"name": t.Name, "response": object{"result": t.Content, "error": t.IsError}}})
+			images = t.Images
+		} else if m.Content != "" {
+			parts = append(parts, object{"text": m.Content})
+		}
+		for _, img := range images {
+			parts = append(parts, object{"inlineData": object{"mimeType": cmp.Or(img.MIMEType, "image/png"), "data": img.Data}})
+		}
+		for _, tc := range m.ToolCalls {
+			part := object{"functionCall": object{"name": tc.Name, "args": tc.Arguments}}
+			if sig, ok := m.Metadata["gemini_signature_"+tc.ID].(string); ok {
+				part["thoughtSignature"] = sig
+			}
+			parts = append(parts, part)
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		if n := len(contents); n > 0 && contents[n-1]["role"] == role {
+			contents[n-1]["parts"] = append(contents[n-1]["parts"].([]object), parts...)
+		} else {
+			contents = append(contents, object{"role": role, "parts": parts})
+		}
+	}
+	gen := object{}
+	if r.MaxTokens > 0 {
+		gen["maxOutputTokens"] = r.MaxTokens
+	}
+	if r.Temperature != nil {
+		gen["temperature"] = *r.Temperature
+	}
+	if r.ThinkingBudget > 0 {
+		gen["thinkingConfig"] = object{"thinkingBudget": r.ThinkingBudget, "includeThoughts": true}
+	}
+	b := object{"contents": contents, "generationConfig": gen, "systemInstruction": object{"parts": []object{{"text": system}}}}
+	var decl []object
+	for _, t := range r.Tools {
+		decl = append(decl, object{"name": t.Name, "description": t.Description, "parametersJsonSchema": t.Parameters})
+	}
+	if len(decl) > 0 {
+		b["tools"] = []object{{"functionDeclarations": decl}}
+	}
+	var schema object
+	if r.OutputSchema != "" && json.Unmarshal([]byte(r.OutputSchema), &schema) == nil {
+		gen["responseMimeType"] = "application/json"
+		gen["responseJsonSchema"] = schema
+	}
+	return b
+}
+
+func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)) (Response, error) {
+	gem := p.Name() == "gemini"
+	base := strings.TrimRight(p.profile.BaseURL, "/")
+	var endpoint string
+	var payload object
+	if gem {
+		endpoint = cmp.Or(base, "https://generativelanguage.googleapis.com/v1beta") + "/models/" + url.PathEscape(r.Model) + ":streamGenerateContent?alt=sse"
+		payload = geminiPayload(r)
+	} else {
+		endpoint = cmp.Or(base, "https://api.openai.com/v1") + "/responses"
+		payload = responsePayload(r)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return Response{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
+	if err != nil {
+		return Response{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	if gem {
+		req.Header.Set("x-goog-api-key", p.key)
+	} else if p.key != "" {
+		req.Header.Set("Authorization", "Bearer "+p.key)
+	}
+	for _, headers := range []map[string]string{p.profile.Headers, r.ExtraHeaders} {
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return Response{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return Response{}, ClassifyHTTPStatus(p.Name(), resp.StatusCode, resp.Header, string(data))
+	}
+	out := Response{Metadata: object{}}
+	var text, thought strings.Builder
+	scan := bufio.NewScanner(resp.Body)
+	scan.Buffer(nil, 16<<20)
+	for scan.Scan() {
+		data, ok := strings.CutPrefix(scan.Text(), "data:")
+		if !ok || strings.TrimSpace(data) == "[DONE]" {
+			continue
+		}
+		var event object
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			return out, err
+		}
+		if event["error"] != nil {
+			return out, errors.New("native API error event")
+		}
+		push := func(d Delta) {
+			text.WriteString(d.Text)
+			thought.WriteString(d.Thinking)
+			if emit != nil {
+				emit(d)
+			}
+		}
+		if gem {
+			err = geminiChunk(&out, event, push)
+		} else {
+			err = responseChunk(&out, event, push)
+		}
+		if err != nil {
+			return out, err
+		}
+	}
+	if err := scan.Err(); err != nil {
+		return out, err
+	}
+	if out.StopReason == "" {
+		return out, errors.New("incomplete native model stream")
+	}
+	out.Text = text.String()
+	out.Thinking = thought.String()
+	out.Usage.CostUSD = EstimateCost(r.Model, out.Usage)
+	return out, nil
+}
+func str(m object, k string) string  { s, _ := m[k].(string); return s }
+func num(m object, k string) int     { n, _ := m[k].(float64); return int(n) }
+func obj(m object, k string) object  { o, _ := m[k].(object); return o }
+func array(m object, k string) []any { a, _ := m[k].([]any); return a }
+
+func responseChunk(out *Response, e object, push func(Delta)) error {
+	switch e["type"] {
+	case "error", "response.failed":
+		return errors.New("Responses API stream failed")
+	case "response.output_text.delta", "response.refusal.delta":
+		push(Delta{Text: str(e, "delta")})
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		push(Delta{Thinking: str(e, "delta")})
+	case "response.completed", "response.incomplete":
+		r := obj(e, "response")
+		u := obj(r, "usage")
+		out.Usage = protocol.Usage{InputTokens: num(u, "input_tokens"), OutputTokens: num(u, "output_tokens"), CacheReadTokens: num(obj(u, "input_tokens_details"), "cached_tokens"), ReasoningTokens: num(obj(u, "output_tokens_details"), "reasoning_tokens")}
+		out.StopReason = "stop"
+		if e["type"] == "response.incomplete" {
+			if str(obj(r, "incomplete_details"), "reason") != "max_output_tokens" {
+				return errors.New("incomplete Responses API result")
+			}
+			out.StopReason = "length"
+		}
+		// Only execute calls in the authoritative final output, never partial deltas.
+		for i, v := range array(r, "output") {
+			item, _ := v.(object)
+			switch item["type"] {
+			case "reasoning":
+				if item["encrypted_content"] != nil {
+					out.Metadata["responses_reasoning"] = append(array(out.Metadata, "responses_reasoning"), item)
+				}
+			case "function_call":
+				tc := protocol.ToolCall{ID: str(item, "call_id"), Name: str(item, "name"), RawArgs: str(item, "arguments")}
+				if tc.ID == "" || tc.Name == "" {
+					return errors.New("invalid Responses function call")
+				}
+				if err := json.Unmarshal([]byte(tc.RawArgs), &tc.Arguments); err != nil || tc.Arguments == nil {
+					return &InvalidToolArgsError{Index: i, ToolName: tc.Name, RawArgs: tc.RawArgs, Err: err}
+				}
+				out.ToolCalls = append(out.ToolCalls, tc)
+			}
+		}
+	}
+	return nil
+}
+func geminiChunk(out *Response, e object, push func(Delta)) error {
+	if u := obj(e, "usageMetadata"); u != nil {
+		out.Usage = protocol.Usage{InputTokens: num(u, "promptTokenCount"), OutputTokens: num(u, "candidatesTokenCount") + num(u, "thoughtsTokenCount"), ReasoningTokens: num(u, "thoughtsTokenCount"), CacheReadTokens: num(u, "cachedContentTokenCount")}
+	}
+	for _, v := range array(e, "candidates") {
+		c, _ := v.(object)
+		switch str(c, "finishReason") {
+		case "STOP":
+			out.StopReason = "stop"
+		case "MAX_TOKENS":
+			out.StopReason = "length"
+		case "":
+		default:
+			return fmt.Errorf("Gemini stopped: %s", str(c, "finishReason"))
+		}
+		for _, v := range array(obj(c, "content"), "parts") {
+			part, _ := v.(object)
+			if s := str(part, "text"); s != "" {
+				if part["thought"] == true {
+					push(Delta{Thinking: s})
+				} else {
+					push(Delta{Text: s})
+				}
+			}
+			if f := obj(part, "functionCall"); f != nil {
+				id := cmp.Or(str(f, "id"), uuid.New().String())
+				if sig := str(part, "thoughtSignature"); sig != "" {
+					out.Metadata["gemini_signature_"+id] = sig
+				}
+				if str(f, "name") == "" {
+					return errors.New("missing Gemini function name")
+				}
+				out.ToolCalls = append(out.ToolCalls, protocol.ToolCall{ID: id, Name: str(f, "name"), Arguments: obj(f, "args")})
+			}
+		}
+	}
+	return nil
+}

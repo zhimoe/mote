@@ -320,6 +320,11 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	apiKey := cmp.Or(opts.APIKey, cfg.ResolveAPIKey(creds, provName))
 
 	redactor.AddSecrets(apiKey)
+	for _, profile := range cfg.Profiles {
+		if f := profile.Fallback; f != nil {
+			redactor.AddSecrets(os.Getenv(f.APIKeyEnv))
+		}
+	}
 	var prov llm.Provider
 	if opts.CustomProvider != nil {
 		prov = opts.CustomProvider
@@ -385,6 +390,14 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 
 	if !opts.DisableTools {
 		rt.registerBuiltinTools()
+		if trusted && cfg.Web.FetchEnabled {
+			for _, file := range cfg.Agent.OpenAPIFiles {
+				if err := rt.registerAPI(file); err != nil {
+					_ = rt.Close()
+					return nil, fmt.Errorf("load API %s: %w", file, err)
+				}
+			}
+		}
 	}
 	if cfg.Plugins.Enabled && !opts.DisableTools {
 		for _, info := range plugMgr.LoadAll() {
@@ -462,7 +475,11 @@ func (r *Runtime) RunTurn(ctx context.Context, in engine.TurnInput, emit func(pr
 		depth:        in.Depth,
 	})
 	r.refreshSystemPrompt()
-	return r.Engine.RunTurn(turnCtx, in, emit)
+	trace, err := r.Engine.RunTurn(turnCtx, in, emit)
+	if !r.Config.Sandbox.NoNetwork {
+		exportTrace(ctx, trace)
+	}
+	return trace, err
 }
 
 // Reload hot-reloads credentials, skills, instructions, commands, plugins, and MCP servers.

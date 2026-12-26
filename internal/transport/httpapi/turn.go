@@ -166,70 +166,7 @@ func (s *Server) startLocked(ctx context.Context, broker *sessionBroker, job sto
 		broker.PublishLocked(protocol.Event{SessionID: sid, Type: protocol.EventQueueUpdate, Payload: payload})
 	}
 	broker.Unlock()
-	approvalHook := protocol.ApprovalHookFunc(func(aCtx context.Context, req protocol.ApprovalRequest) (decision protocol.ApprovalDecision, err error) {
-		ch := make(chan protocol.ApprovalDecision)
-		s.approvalsMu.Lock()
-		s.approvals[req.ID] = pendingReply[protocol.ApprovalDecision]{sid, ch, aCtx.Done()}
-		s.approvalsMu.Unlock()
-		broker.publishPending(req.ID, protocol.Event{
-			SessionID: sid,
-			TurnID:    req.TurnID,
-			Type:      protocol.EventApprovalRequired,
-			Payload: s.rt.Redactor.RedactMap(map[string]any{
-				"approval_id": req.ID, "tool_name": req.ToolName, "risk_level": req.RiskLevel,
-				"summary": req.Summary, "diff": req.Diff, "args": req.Args,
-			}),
-		})
-		defer func() {
-			s.approvalsMu.Lock()
-			delete(s.approvals, req.ID)
-			s.approvalsMu.Unlock()
-			broker.resolvePending(req.ID, protocol.Event{
-				SessionID: sid, TurnID: req.TurnID, Type: protocol.EventApprovalResolved,
-				Payload: map[string]any{"approval_id": req.ID, "approved": err == nil && decision.Approved, "always": decision.AlwaysAllow},
-			})
-		}()
-		select {
-		case <-aCtx.Done():
-			return protocol.ApprovalDecision{Approved: false, Reason: "timeout/cancelled"}, aCtx.Err()
-		case dec := <-ch:
-			return dec, nil
-		}
-	})
-
-	askHook := protocol.AskHookFunc(func(aCtx context.Context, req protocol.AskRequest) (protocol.AskResponse, error) {
-		ch := make(chan protocol.AskResponse)
-		s.asksMu.Lock()
-		s.asks[req.ID] = pendingReply[protocol.AskResponse]{sid, ch, aCtx.Done()}
-		s.asksMu.Unlock()
-		defer func() {
-			s.asksMu.Lock()
-			delete(s.asks, req.ID)
-			s.asksMu.Unlock()
-			broker.resolvePending(req.ID, protocol.Event{
-				SessionID: sid, TurnID: turnID, Type: protocol.EventAskResolved, Payload: map[string]any{"ask_id": req.ID},
-			})
-		}()
-		broker.publishPending(req.ID, protocol.Event{
-			SessionID: sid,
-			TurnID:    turnID, Type: protocol.EventAskRequired,
-			Payload: s.rt.Redactor.RedactMap(map[string]any{
-				"ask_id":      req.ID,
-				"question":    req.Question,
-				"options":     req.Options,
-				"multiple":    req.Multiple,
-				"allow_other": req.AllowOther,
-				"questions":   req.Questions,
-			}),
-		})
-		select {
-		case <-aCtx.Done():
-			return protocol.AskResponse{Cancelled: true}, aCtx.Err()
-		case ans := <-ch:
-			return ans, nil
-		}
-	})
-
+	approvalHook, askHook := s.interactionHooks(sid, turnID, broker)
 	execute := func(owner string) (protocol.TurnTrace, error) {
 		s.metrics.active.Add(1)
 		defer s.metrics.active.Add(-1)
@@ -337,4 +274,72 @@ func jobRequestDigest(prompt, schema string, images []protocol.ImageAttachment) 
 		Schema string                     `json:"schema"`
 		Images []protocol.ImageAttachment `json:"images"`
 	}{Prompt: prompt, Schema: schema, Images: images}))
+}
+
+func (s *Server) interactionHooks(sid, turnID string, broker *sessionBroker) (protocol.ApprovalHook, protocol.AskHook) {
+	approvalHook := protocol.ApprovalHookFunc(func(aCtx context.Context, req protocol.ApprovalRequest) (decision protocol.ApprovalDecision, err error) {
+		ch := make(chan protocol.ApprovalDecision)
+		s.approvalsMu.Lock()
+		s.approvals[req.ID] = pendingReply[protocol.ApprovalDecision]{sid, ch, aCtx.Done()}
+		s.approvalsMu.Unlock()
+		broker.publishPending(req.ID, protocol.Event{
+			SessionID: sid,
+			TurnID:    req.TurnID,
+			Type:      protocol.EventApprovalRequired,
+			Payload: s.rt.Redactor.RedactMap(map[string]any{
+				"approval_id": req.ID, "tool_name": req.ToolName, "risk_level": req.RiskLevel,
+				"summary": req.Summary, "diff": req.Diff, "args": req.Args,
+			}),
+		})
+		defer func() {
+			s.approvalsMu.Lock()
+			delete(s.approvals, req.ID)
+			s.approvalsMu.Unlock()
+			broker.resolvePending(req.ID, protocol.Event{
+				SessionID: sid, TurnID: req.TurnID, Type: protocol.EventApprovalResolved,
+				Payload: map[string]any{"approval_id": req.ID, "approved": err == nil && decision.Approved, "always": decision.AlwaysAllow},
+			})
+		}()
+		select {
+		case <-aCtx.Done():
+			return protocol.ApprovalDecision{Approved: false, Reason: "timeout/cancelled"}, aCtx.Err()
+		case dec := <-ch:
+			return dec, nil
+		}
+	})
+
+	askHook := protocol.AskHookFunc(func(aCtx context.Context, req protocol.AskRequest) (protocol.AskResponse, error) {
+		ch := make(chan protocol.AskResponse)
+		s.asksMu.Lock()
+		s.asks[req.ID] = pendingReply[protocol.AskResponse]{sid, ch, aCtx.Done()}
+		s.asksMu.Unlock()
+		defer func() {
+			s.asksMu.Lock()
+			delete(s.asks, req.ID)
+			s.asksMu.Unlock()
+			broker.resolvePending(req.ID, protocol.Event{
+				SessionID: sid, TurnID: turnID, Type: protocol.EventAskResolved, Payload: map[string]any{"ask_id": req.ID},
+			})
+		}()
+		broker.publishPending(req.ID, protocol.Event{
+			SessionID: sid,
+			TurnID:    turnID, Type: protocol.EventAskRequired,
+			Payload: s.rt.Redactor.RedactMap(map[string]any{
+				"ask_id":      req.ID,
+				"question":    req.Question,
+				"options":     req.Options,
+				"multiple":    req.Multiple,
+				"allow_other": req.AllowOther,
+				"questions":   req.Questions,
+			}),
+		})
+		select {
+		case <-aCtx.Done():
+			return protocol.AskResponse{Cancelled: true}, aCtx.Err()
+		case ans := <-ch:
+			return ans, nil
+		}
+	})
+
+	return approvalHook, askHook
 }

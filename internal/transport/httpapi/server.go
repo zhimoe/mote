@@ -97,6 +97,9 @@ func NewServerWithLogger(rt *runtime.Runtime, bearerToken string, enableWebUI bo
 	if q, ok := rt.Store.(store.JobStore); ok && rt.Engine != nil {
 		s.jobs = q
 		s.recoverQueue(q)
+		if db, ok := s.rt.Store.(*store.SQLiteStore); ok {
+			s.turns.Go(func() { s.scheduleLoop(db) })
+		}
 		s.turns.Go(func() {
 			tick := time.NewTicker(30 * time.Second)
 			defer tick.Stop()
@@ -144,6 +147,12 @@ func (s *Server) brokerFor(sessionID string) *sessionBroker {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.probes(mux)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/schedules", s.auth(s.handleSchedules))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/schedules", s.auth(s.handleSchedules))
+	mux.HandleFunc("DELETE /api/v1/sessions/{id}/schedules/{task}", s.auth(s.handleSchedules))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/goal", s.auth(s.handleGoal))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/goal", s.auth(s.handleGoal))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/goal/stop", s.auth(s.handleStopGoal))
 	if s.bearerToken != "" {
 		mux.HandleFunc("GET /metrics", s.auth(s.handleMetrics))
 	}

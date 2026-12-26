@@ -96,3 +96,7 @@ Cut a release with `./scripts/release.sh X.Y.Z` (syncs Go/Python/TS versions, ru
 <p align="center">
   <a href="https://mote.zhi.moe">mote.zhi.moe</a>
 </p>
+
+### Coding tools and automation
+
+See [Agent configuration](docs/agent-tools.md) for language servers, workspace checks, model adapters, and optional shell snapshots. Run `mote --goal --verify auto "Fix the failing tests"` for a bounded verification loop. Hosted clients can [start goals and schedule prompts](docs/web-api.md#自主目标与定时任务).

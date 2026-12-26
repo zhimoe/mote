@@ -14,8 +14,10 @@ import (
 
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/core/engine"
+	"github.com/zhimoe/mote/internal/instructions"
 	"github.com/zhimoe/mote/internal/memory"
 	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/sandbox"
 	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/tools"
 	"github.com/zhimoe/mote/internal/tools/browser"
@@ -42,10 +44,26 @@ func (r *Runtime) registerBuiltinTools() {
 	}
 
 	coding.RegisterFilesystem(r.Registry, codingOpts)
+	if r.Trusted {
+		r.Engine.ScopedInstructions = func(path string) string { return instructions.Scoped(r.Config.Workspace, path) }
+		if r.Config.Agent.LSP {
+			cfg := r.Config.Sandbox
+			cfg.Mode = "read-only"
+			cfg.Require = true
+			cfg.NoNetwork = true
+			cfg.WriteRoots = nil
+			r.Engine.Diagnostics = coding.RegisterLSP(r.Registry, r.Config.Workspace, sandbox.New(r.Config.Workspace, cfg))
+		}
+	}
 	if r.filesEnabled {
 		r.registerArtifactTool()
 	}
 	coding.RegisterSearchWithOptions(r.Registry, codingOpts)
+	coding.RegisterSymbols(r.Registry, r.Config.Workspace, func(ctx context.Context, path string) bool {
+		dec, _ := r.Policy.Evaluate(sessionIDFromCtx(ctx), "read_file", protocol.RiskRead, map[string]any{"path": path})
+		return tools.Allowed(ctx, "read_file") && dec == security.DecisionAllow && !security.IsSensitiveWorkspacePath(r.Config.Workspace, path)
+	})
+	r.registerProjectCheck()
 	coding.RegisterShell(r.Registry, cmp.Or(r.logicalWorkspace, r.Config.Workspace), r.Sandbox, r.Shells)
 	coding.RegisterGitAndPlan(r.Registry, codingOpts)
 	web.Register(r.Registry, r.Config.Web, r.Config.Permissions.AllowPrivateNet)
@@ -362,7 +380,7 @@ func (r *Runtime) registerBuiltinTools() {
 
 	// Defer specialized and low-frequency tools so default turns keep a lean
 	// tool schema. They remain callable via tool_search or context-aware activation.
-	r.Registry.Defer(
+	r.Registry.Defer("lsp", "repo_map", "project_check",
 		"apply_patch", "read_image", "bash_output", "kill_shell", "write_stdin",
 		"git_log", "git_commit", "update_plan",
 		"browser", "codemode",

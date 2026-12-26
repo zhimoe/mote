@@ -67,7 +67,11 @@ func LoadProjectInstructions(workspace string) string {
 	}()
 	const budget = 32 << 10
 	var b strings.Builder
-	for _, name := range []string{"MOTE.md", "AGENTS.md", "AGENTS.override.md", "CLAUDE.md"} {
+	agentFile := "AGENTS.md"
+	if data, err := readInstruction(root, "AGENTS.override.md", budget); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		agentFile = "AGENTS.override.md"
+	}
+	for _, name := range []string{"MOTE.md", agentFile, "CLAUDE.md"} {
 		remaining := budget - b.Len()
 		header := "\n## " + name + "\n"
 		limit := remaining - len(header) - 1
@@ -231,4 +235,53 @@ func splitFM(content string, target any) string {
 	body = strings.TrimPrefix(body, "\r")
 	body = strings.TrimPrefix(body, "\n")
 	return body
+}
+
+// Scoped returns nested rules in ancestor order. Root rules are already in the
+// system prompt. Never follow a project instruction outside the workspace.
+func Scoped(ws, path string) string {
+	if filepath.IsAbs(path) {
+		var err error
+		path, err = filepath.Rel(ws, path)
+		if err != nil {
+			return ""
+		}
+	}
+	if !filepath.IsLocal(path) {
+		return ""
+	}
+	root, err := os.OpenRoot(ws)
+	if err != nil {
+		return ""
+	}
+	defer root.Close()
+	dir := filepath.Clean(path)
+	if info, err := root.Stat(dir); err != nil || !info.IsDir() {
+		dir = filepath.Dir(dir)
+	}
+	var b strings.Builder
+	prefix := ""
+	for part := range strings.SplitSeq(dir, string(filepath.Separator)) {
+		if part == "." || part == ".git" {
+			break
+		}
+		prefix = filepath.Join(prefix, part)
+		for _, name := range []string{"AGENTS.override.md", "AGENTS.md"} {
+			file := filepath.Join(prefix, name)
+			remaining := (32 << 10) - b.Len() - len(file) - 64
+			if remaining <= 0 {
+				return b.String()
+			}
+			data, err := readInstruction(root, file, remaining+1)
+			if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+				continue
+			}
+			if len(data) > remaining {
+				data = append(data[:remaining], []byte(" [truncated]")...)
+			}
+			fmt.Fprintf(&b, "\nScoped project instructions (%s):\n%s\n", file, strings.ToValidUTF8(string(data), ""))
+			break
+		}
+	}
+	return b.String()
 }

@@ -378,3 +378,13 @@ type MCPServerStatus = mcp.ServerStatus
 
 func (a *Agent) Doctor() DoctorReport         { return a.rt.Doctor() }
 func (a *Agent) MCPStatus() []MCPServerStatus { return a.rt.MCP.Status() }
+
+// GoalSpec configures a bounded multi-turn task.
+type GoalSpec = runtime.GoalSpec
+type GoalState = runtime.GoalState
+
+func (a *Agent) RunGoal(ctx context.Context, spec GoalSpec, emit func(Event)) (GoalState, error) {
+	return a.rt.RunGoal(ctx, spec, emit)
+}
+func (a *Agent) GoalStatus(id string) (GoalState, bool) { return a.rt.GoalStatus(id) }
+func (a *Agent) StopGoal(id string) bool                { return a.rt.StopGoal(id) }

@@ -283,6 +283,17 @@ class MoteHTTPClient:
     def rewind(self, session_id: str, message_id: str) -> dict[str, Any]:
         return self._request("POST", _session_path(session_id, "rewind"), {"message_id": message_id})
 
+    def start_goal(self, session_id: str, goal: str, verify: str = "", max_cycles: int = 8) -> dict[str, Any]:
+        return self._request(
+            "POST", _session_path(session_id, "goal"), {"goal": goal, "verify": verify, "max_cycles": max_cycles}
+        )
+
+    def goal_status(self, session_id: str) -> dict[str, Any]:
+        return self._request("GET", _session_path(session_id, "goal"))
+
+    def stop_goal(self, session_id: str) -> dict[str, Any]:
+        return self._request("POST", _session_path(session_id, "goal/stop"), {})
+
     def compact(self, session_id: str) -> dict[str, Any]:
         return self._request("POST", _session_path(session_id, "compact"), {})
 
@@ -833,6 +844,17 @@ class MoteSubprocessClient:
 
     def session_events(self, session_id: str, from_seq: int = 0) -> dict[str, Any]:
         return self.call("session.events", {"session_id": session_id, "from_seq": from_seq})
+
+    def run_goal(self, session_id: str, goal: str, verify: str = "", max_cycles: int = 8) -> dict[str, Any]:
+        return self.call(
+            "goal.run", {"session_id": session_id, "goal": goal, "verify": verify, "max_cycles": max_cycles}
+        )
+
+    def goal_status(self, session_id: str) -> dict[str, Any]:
+        return self.call("goal.status", {"session_id": session_id})
+
+    def stop_goal(self, session_id: str) -> dict[str, Any]:
+        return self.call("goal.stop", {"session_id": session_id})
 
     def compact(self, session_id: str) -> dict[str, Any]:
         return self.call("session.compact", {"session_id": session_id})

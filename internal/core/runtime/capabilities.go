@@ -55,10 +55,11 @@ type CapabilitiesReport struct {
 
 // ModelInfo describes one selectable model without exposing credentials.
 type ModelInfo struct {
-	ID             string         `json:"id"`
-	ContextWindow  int            `json:"context_window,omitzero"`
-	ThinkingLevels []string       `json:"thinking_levels,omitempty"`
-	Prices         *config.Prices `json:"prices_per_million,omitempty"`
+	Capabilities   config.ModelCapabilities `json:"capabilities"`
+	ID             string                   `json:"id"`
+	ContextWindow  int                      `json:"context_window,omitzero"`
+	ThinkingLevels []string                 `json:"thinking_levels,omitempty"`
+	Prices         *config.Prices           `json:"prices_per_million,omitempty"`
 }
 
 // ProviderCatalogItem describes one configured or built-in provider (redacted).
@@ -213,7 +214,7 @@ func (r *Runtime) ModelsCatalog(sessionID string) ModelsReport {
 				pricesCopy = &p
 			}
 			models = append(models, ModelInfo{
-				ID:             mid,
+				ID: mid, Capabilities: prof.Features(mid),
 				ContextWindow:  prof.ContextWindow,
 				ThinkingLevels: levels,
 				Prices:         pricesCopy,

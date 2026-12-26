@@ -18,6 +18,8 @@ import (
 type ProviderType string
 
 const (
+	ProviderResponses ProviderType = "responses"
+	ProviderGemini    ProviderType = "gemini"
 	ProviderDeepSeek  ProviderType = "deepseek"
 	ProviderOpenAI    ProviderType = "openai"
 	ProviderAnthropic ProviderType = "anthropic"
@@ -79,18 +81,20 @@ type Prices struct {
 	CacheWrite float64 `json:"cache_write"`
 }
 type ProviderProfile struct {
-	RequiresAPIKey  *bool             `json:"requires_api_key,omitempty"`
-	ThinkingBudget  int               `json:"thinking_budget,omitzero"`
-	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
-	Prices          *Prices           `json:"prices_per_million,omitempty"`
-	Provider        ProviderType      `json:"provider"`
-	BaseURL         string            `json:"base_url,omitempty"`
-	Model           string            `json:"model"`
-	APIKeyEnv       string            `json:"api_key_env,omitempty"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	MaxTokens       int               `json:"max_tokens,omitzero"`
-	ContextWindow   int               `json:"context_window,omitzero"`
-	Temperature     *float64          `json:"temperature,omitempty"`
+	Capabilities    *ModelCapabilities `json:"capabilities,omitempty"`
+	Fallback        *ProviderProfile   `json:"fallback,omitempty"`
+	RequiresAPIKey  *bool              `json:"requires_api_key,omitempty"`
+	ThinkingBudget  int                `json:"thinking_budget,omitzero"`
+	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
+	Prices          *Prices            `json:"prices_per_million,omitempty"`
+	Provider        ProviderType       `json:"provider"`
+	BaseURL         string             `json:"base_url,omitempty"`
+	Model           string             `json:"model"`
+	APIKeyEnv       string             `json:"api_key_env,omitempty"`
+	Headers         map[string]string  `json:"headers,omitempty"`
+	MaxTokens       int                `json:"max_tokens,omitzero"`
+	ContextWindow   int                `json:"context_window,omitzero"`
+	Temperature     *float64           `json:"temperature,omitempty"`
 }
 
 // MCPOAuthConfig configures OAuth 2.1 authorization for a remote MCP server.
@@ -196,6 +200,10 @@ type SandboxConfig struct {
 
 // AgentConfig configures loop limits and compaction.
 type AgentConfig struct {
+	LSP            bool     `json:"lsp,omitzero"`
+	ShellSnapshots bool     `json:"shell_snapshots,omitzero"`
+	OpenAPIFiles   []string `json:"openapi_files,omitempty"`
+
 	MaxTurns               int     `json:"max_turns,omitzero"`
 	TurnTimeoutSec         int     `json:"turn_timeout_sec,omitzero"`
 	MaxCostUSD             float64 `json:"max_cost_usd,omitzero"`
@@ -677,6 +685,9 @@ func (c *Config) Validate() error {
 	}
 	c.Permissions.Mode = mode
 	for name, p := range c.Profiles {
+		if f := p.Fallback; f != nil && (f.Model == "" || f.Fallback != nil || (!f.Keyless() && f.APIKeyEnv == "")) {
+			return fmt.Errorf("profile %q needs one fallback with model and separate api_key_env or keyless endpoint", name)
+		}
 		if v := p.Prices; v != nil && min(v.Input, v.Output, v.CacheRead, v.CacheWrite) < 0 {
 			return fmt.Errorf("negative token price in profile %q", name)
 		}

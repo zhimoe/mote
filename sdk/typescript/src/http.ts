@@ -447,6 +447,18 @@ export class MoteClient {
     });
   }
 
+  startGoal(sessionId: string, goal: string, verify = "", maxCycles = 8): Promise<{ run_id: string }> {
+    return this.request("POST", this.sessionPath(sessionId, "goal"), { json: { goal, verify, max_cycles: maxCycles } });
+  }
+
+  goalStatus(sessionId: string): Promise<Record<string, unknown>> {
+    return this.request("GET", this.sessionPath(sessionId, "goal"));
+  }
+
+  stopGoal(sessionId: string): Promise<{ stopped: boolean }> {
+    return this.request("POST", this.sessionPath(sessionId, "goal/stop"), { json: {} });
+  }
+
   compact(sessionId: string): Promise<{ head_event_id: string }> {
     return this.request("POST", this.sessionPath(sessionId, "compact"), { json: {} });
   }

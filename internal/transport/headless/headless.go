@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +23,8 @@ import (
 
 // Options configures a headless one-shot run.
 type Options struct {
+	Goal         bool
+	Verify       string
 	SessionID    string
 	ApprovalMode string
 	Prompt       string
@@ -190,6 +193,25 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 	sid := strings.TrimSpace(opts.SessionID)
 	if sid == "" {
 		sid = uuid.New().String()
+	}
+	if opts.Goal {
+		if len(opts.Images) > 0 || schema != "" {
+			return protocol.TurnTrace{}, fmt.Errorf("goal mode requires text input without output schema")
+		}
+		st, err := rt.RunGoal(ctx, runtime.GoalSpec{SessionID: sid, Goal: opts.Prompt, VerifyCommand: opts.Verify, ApprovalMode: opts.ApprovalMode, ApprovalHook: approvalHook}, emit)
+		b, encodeErr := json.Marshal(st)
+		if encodeErr != nil {
+			return protocol.TurnTrace{}, encodeErr
+		}
+		if format == "json" {
+			_, emitErr = fmt.Fprintln(stdout, string(b))
+		} else if format == "text" {
+			fmt.Fprintln(stdout)
+		}
+		if opts.OutputFile != "" && err == nil {
+			err = atomicWriteFile(opts.OutputFile, b)
+		}
+		return protocol.TurnTrace{SessionID: sid, Steps: st.TotalSteps, ToolCalls: st.TotalToolCalls, Usage: st.Usage}, errors.Join(err, emitErr)
 	}
 	decision, subErr := rt.SubmitInput(ctx, runtime.SubmitInput{
 		SessionID:    sid,

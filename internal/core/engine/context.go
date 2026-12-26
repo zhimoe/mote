@@ -266,6 +266,11 @@ func (e *Engine) compact(ctx context.Context, sessionID string, send func(protoc
 }
 
 func (e *Engine) compactWithInputLimit(ctx context.Context, sessionID string, send func(protocol.EventType, map[string]any), trigger string, inputLimit int) (string, error) {
+	if e.plugins != nil {
+		data := map[string]any{"session_id": sessionID, "trigger": trigger}
+		e.plugins.RunHooks(ctx, "pre_compact", data)
+		defer func() { e.plugins.RunHooks(context.WithoutCancel(ctx), "post_compact", data) }()
+	}
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return "", err

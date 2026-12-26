@@ -146,3 +146,20 @@ curl -fsS -H "$auth" "$api/sessions/$sid/state"
 - **独占会话创建与配额**：网关向 worker 创建会话必带 `If-None-Match: *` 并校验 `Mote-Session-Created: true`；工作区默认配额 `max_sessions=50`、`max_storage_bytes=512 MiB`、`max_daily_prompts=500`、`max_upload_bytes=50 MiB`。
 - **签名对象存储与容器隔离**：三步签名上传（`uploads/init` → 签名 `PUT /api/object-upload/{token}` 校验大小与 SHA-256 → `complete` 转发 worker）与短期签名下载，签名 URL 不带 Bearer；`DockerRunner` 为每工作区分配独立容器与命名卷（`--cap-drop ALL`、`--read-only`、`no-new-privileges`、回环端口、CPU/内存/PID 限额与无网 `tar` 快照）。
 - **核心路由前缀**：`/api/auth/{register,login,logout,me}`、`/api/tenants/{tid}/{members,workspaces}`、`/api/workspaces/{wid}/{usage,sessions,approvals,asks,files}`（实现与回归见 [gateway_test.go](../platform/gateway/gateway_test.go) 与 [runner_test.go](../platform/gateway/runner_test.go)）。
+
+## 自主目标与定时任务
+
+以下路由使用现有 bearer 认证，只面向已创建的父会话。
+
+| 路由 | 行为 |
+|---|---|
+| `POST /api/v1/sessions/{id}/goal` | 请求体 `{"goal":"修复测试","verify":"auto","max_cycles":4,"max_cost_usd":2}`，仅 goal 必填。返回 202 和 run_id、goal_id。会话忙时返回 409。 |
+| `GET /api/v1/sessions/{id}/goal` | 获取最近一次目标状态。进程中断的 SQLite 检查点标为 interrupted，不自动重放。 |
+| `POST /api/v1/sessions/{id}/goal/stop` | 取消目标并返回 stopped。 |
+| `POST /api/v1/sessions/{id}/schedules` | SQLite 模式下创建任务。给出 prompt 和 RFC3339 格式的 at，或用 watch 指定工作区相对文件路径。可选 every_sec 为 60 到 31536000。 |
+| `GET /api/v1/sessions/{id}/schedules` | 按下一次检查时间列出最多 256 项。 |
+| `DELETE /api/v1/sessions/{id}/schedules/{task}` | 删除未来触发，已入队的轮次单独取消。 |
+
+服务运行时每三秒轮询到期任务。watch 依据文件修改时间和大小检测变化。一起提供 at 和 watch 时从 at 开始检查。默认只触发一次。周期任务从实际投递时间计算下次触发，停机期间错过的多次运行合并为一次。投递复用持久化 prompt 队列和幂等键。会话审批仍通过现有事件流处理。
+
+JSON-RPC 支持同步 `goal.run`（session_id、goal、verify、max_cycles）、`goal.status` 和 `goal.stop`。HTTP 客户端使用 Python 的 start_goal、goal_status、stop_goal 或 TypeScript 的 startGoal、goalStatus、stopGoal。RPC 客户端使用 run_goal 或 runGoal。Go Agent 提供 RunGoal、GoalStatus 和 StopGoal。

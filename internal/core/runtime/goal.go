@@ -3,8 +3,10 @@ package runtime
 import (
 	"cmp"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/security"
+	"github.com/zhimoe/mote/internal/store"
 	"github.com/zhimoe/mote/internal/tools"
 )
 
@@ -34,6 +37,7 @@ const (
 
 // GoalSpec configures an outer multi-cycle autonomous goal run.
 type GoalSpec struct {
+	OnStarted        func(GoalState)
 	SessionID        string
 	Goal             string
 	VerifyCommand    string
@@ -88,6 +92,16 @@ func (r *Runtime) GoalStatus(sessionID string) (GoalState, bool) {
 	defer r.goalMu.Unlock()
 	run, ok := r.goals[strings.TrimSpace(sessionID)]
 	if !ok || run == nil {
+		if db, ok := r.Store.(*store.SQLiteStore); ok {
+			var st GoalState
+			data, err := db.ReadGoal(r.baseCtx, sessionID)
+			if err == nil && json.Unmarshal(data, &st) == nil {
+				if st.Status == GoalRunning {
+					st.Status = "interrupted"
+				}
+				return st, true
+			}
+		}
 		return GoalState{}, false
 	}
 	return run.state.clone(), true
@@ -154,6 +168,11 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 	if sid == "" {
 		sid = uuid.New().String()
 	}
+	if sess, err := r.EnsureSession(ctx, sid, compactLine(goalText, 60), "", ""); err != nil {
+		return GoalState{}, err
+	} else if sess.AgentProfile != "" {
+		return GoalState{}, errors.New("goals require a parent session")
+	}
 	maxCycles := cmp.Or(spec.MaxCycles, 8)
 	if maxCycles < 1 {
 		maxCycles = 1
@@ -169,6 +188,13 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 	}
 	noProgressLimit := cmp.Or(spec.NoProgressLimit, 2)
 	verifyCmd := strings.TrimSpace(spec.VerifyCommand)
+	if verifyCmd == "auto" {
+		cmd, err := projectCheck(r.Config.Workspace, "test", "")
+		if err != nil {
+			return GoalState{}, err
+		}
+		verifyCmd = cmd
+	}
 	verifyTimeout := time.Duration(cmp.Or(spec.VerifyTimeoutSec, 180)) * time.Second
 
 	// Pre-check verify command against security policy before starting work.
@@ -204,7 +230,11 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 		return GoalState{}, ErrGoalRunning
 	}
 	r.goals[sid] = run
+	initial := run.state.clone()
 	r.goalMu.Unlock()
+	if spec.OnStarted != nil {
+		spec.OnStarted(initial)
+	}
 
 	defer cancel()
 
@@ -225,6 +255,16 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 		defer r.goalMu.Unlock()
 		fn(&run.state)
 		run.state.UpdatedAt = time.Now().UTC()
+		if db, ok := r.Store.(*store.SQLiteStore); ok {
+			data, err := json.Marshal(run.state)
+			if err == nil {
+				saveCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer stop()
+				if err = db.SaveGoal(saveCtx, sid, data); err != nil {
+					slog.Warn("goal checkpoint failed", "error", err)
+				}
+			}
+		}
 		return run.state.clone()
 	}
 
@@ -348,7 +388,7 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 		// Verification Gate: run verify command if configured.
 		if verifyCmd != "" {
 			emitNotice(fmt.Sprintf("Goal cycle %d/%d verifying: %s", cycle, maxCycles, verifyCmd))
-			vOK, vOut := r.runGoalVerify(goalCtx, sid, verifyCmd, verifyTimeout)
+			vOK, vOut := r.verifyGoal(goalCtx, sid, verifyCmd, verifyTimeout, spec)
 			summaryLine := compactLine(vOut, 160)
 			updateState(func(s *GoalState) {
 				s.LastVerifyOK = vOK
@@ -425,30 +465,19 @@ func buildInitialGoalPrompt(goal, verifyCmd string) string {
 	return b.String()
 }
 
-func (r *Runtime) runGoalVerify(ctx context.Context, sessionID, command string, timeout time.Duration) (bool, string) {
-	if r.Policy != nil {
-		if dec, reason := r.Policy.Evaluate(sessionID, "run_command", protocol.RiskExec, map[string]any{"command": command}); dec == security.DecisionDeny {
-			return false, "blocked by policy: " + reason
-		}
-	}
-	t, ok := r.Registry.Get("run_command")
-	if !ok {
-		return false, "run_command tool is not available"
-	}
-	vCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	vCtx = tools.WithScope(vCtx, sessionID, nil)
-	out, err := t.Execute(vCtx, map[string]any{
-		"command":         command,
-		"timeout_seconds": int(timeout.Seconds()),
-	})
+func (r *Runtime) verifyGoal(ctx context.Context, sid, cmd string, timeout time.Duration, spec GoalSpec) (bool, string) {
+	sess, err := r.Store.GetSession(ctx, sid)
 	if err != nil {
-		if strings.TrimSpace(out) != "" {
-			return false, out + "\n" + err.Error()
-		}
 		return false, err.Error()
 	}
-	return true, out
+	if sess.AgentProfile != "" {
+		return false, "verification requires a parent session"
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ctx = tools.WithScope(ctx, sid, r.allowedToolsForSession(sess.Settings, spec.AllowedTools))
+	out, _ := r.Engine.ExecuteToolGate(ctx, sid, uuid.New().String(), protocol.ToolCall{ID: uuid.New().String(), Name: "run_command", Arguments: map[string]any{"command": cmd, "timeout_sec": int(timeout.Seconds())}}, spec.ApprovalMode == "plan", spec.ApprovalHook, nil)
+	return !out.IsError, out.Content
 }
 
 func (r *Runtime) pendingPlanTitles(ctx context.Context, sessionID string) []string {

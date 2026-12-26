@@ -146,7 +146,7 @@ func isHeadlessInvocation(args []string) bool {
 		}
 		key, _, _ := strings.Cut(arg, "=")
 		switch key {
-		case "-p", "--print", "-print",
+		case "-p", "--print", "-print", "--goal", "--verify",
 			"--prompt", "-prompt",
 			"--json", "-json",
 			"--image", "-image",
@@ -289,7 +289,7 @@ func runHeadless(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		Images:       images,
 		OutputFormat: outputFormat,
 		OutputFile:   parsed.OutputFile,
-		OutputSchema: parsed.OutputSchema,
+		OutputSchema: parsed.OutputSchema, Goal: parsed.Goal, Verify: parsed.Verify,
 		ShowThoughts: rt.Config.ShowThoughts,
 		Stdin:        stdin,
 		Stdout:       stdout,
@@ -350,6 +350,7 @@ func printHeadlessHelp(w io.Writer) {
 	fmt.Fprint(w, `Usage:
   mote -p "prompt" [flags]
   mote --print "prompt" [flags]
+  mote --goal [--verify "command"] "objective"
   mote run [flags] "prompt"
 
 The prompt is positional. If it is omitted, mote reads stdin (bounded to 2 MiB).

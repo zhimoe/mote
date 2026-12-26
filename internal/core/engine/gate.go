@@ -15,6 +15,7 @@ import (
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/tools"
+	"github.com/zhimoe/mote/internal/workspace"
 )
 
 type registryKey struct{}
@@ -36,6 +37,22 @@ func (e *Engine) ExecuteToolGate(
 	approvalHook protocol.ApprovalHook,
 	send func(protocol.EventType, map[string]any),
 ) (result protocol.ToolResult, trace protocol.ToolTrace) {
+	if e.plugins != nil {
+		defer func() {
+			event := ""
+			if result.IsError {
+				event = "tool_failure"
+			} else {
+				switch tc.Name {
+				case "edit_file", "write_file", "apply_patch", "delete_file", "move_file":
+					event = "file_changed"
+				}
+			}
+			if event != "" {
+				e.plugins.RunHooks(ctx, event, map[string]any{"session_id": sessionID, "tool": tc.Name, "path": tc.Arguments["path"]})
+			}
+		}()
+	}
 	if send != nil {
 		defer func() {
 			send(protocol.EventToolCallResult, protocol.ResultPayload(tc, result, trace.Status))
@@ -188,6 +205,9 @@ func (e *Engine) ExecuteToolGate(
 			tTrace.DurationMS = time.Since(start).Milliseconds()
 			return protocol.ToolResult{ToolCallID: tc.ID, Name: tc.Name, Content: "Permission denied: " + detail, IsError: true, DurationMS: tTrace.DurationMS}, tTrace
 		}
+		if e.plugins != nil {
+			e.plugins.RunHooks(ctx, "permission_request", map[string]any{"session_id": sessionID, "tool": tc.Name})
+		}
 		approvalStart := time.Now()
 		dec, err := approvalHook.RequestApproval(ctx, req)
 		CurrentTurn(ctx).AddApprovalWait(time.Since(approvalStart).Milliseconds())
@@ -270,6 +290,11 @@ func (e *Engine) ExecuteToolGate(
 			}
 		}()
 	}
+	var baseline map[string]workspace.Image
+	var scanErr error
+	if e.cfg.Agent.ShellSnapshots && tc.Name == "run_command" && tc.Arguments["background"] != true && e.turnRegistry(ctx) == e.registry && ctx.Value(messageKey{}) != nil {
+		baseline, scanErr = e.shellImages(ctx, sessionID)
+	}
 	var out tools.Output
 	var execErr error
 	if st, ok := tool.(tools.StructuredTool); ok {
@@ -319,6 +344,35 @@ func (e *Engine) ExecuteToolGate(
 			res.ExitCode = new(0)
 			tTrace.ExitCode = res.ExitCode
 		}
+	}
+	if !res.IsError && e.turnRegistry(ctx) == e.registry {
+		path, _ := tc.Arguments["path"].(string)
+		if path != "" && e.ScopedInstructions != nil && (tc.Name == "read_file" || tc.Name == "list_dir") {
+			if rules := e.ScopedInstructions(path); rules != "" {
+				res.Content += "\n" + rules
+			}
+		}
+		if path != "" && e.Diagnostics != nil && (tc.Name == "edit_file" || tc.Name == "write_file") && tools.Allowed(ctx, "lsp") && tools.Allowed(ctx, "read_file") {
+			args := map[string]any{"path": path, "action": "diagnostics"}
+			d, _ := e.policy.Evaluate(sessionID, "lsp", protocol.RiskRead, args)
+			read, _ := e.policy.Evaluate(sessionID, "read_file", protocol.RiskRead, args)
+			if d == security.DecisionAllow && read == security.DecisionAllow {
+				if diag := e.Diagnostics(ctx, path); diag != "" {
+					res.Content += diag
+					res.Tainted = true
+				}
+			}
+		}
+	}
+	if baseline != nil && scanErr == nil {
+		var n int
+		n, scanErr = e.recordShell(ctx, sessionID, baseline)
+		if scanErr == nil && n > 0 {
+			res.Content += fmt.Sprintf("\nRecorded %d workspace file changes during command.", n)
+		}
+	}
+	if scanErr != nil {
+		res.Content += "\nWARNING: shell snapshots unavailable: " + scanErr.Error()
 	}
 	res.Content = strings.ToValidUTF8(res.Content, "\uFFFD")
 	tTrace.Error = strings.ToValidUTF8(tTrace.Error, "\uFFFD")
@@ -396,7 +450,7 @@ func isReadOnlyBrowserAction(toolName string, args map[string]any) bool {
 	}
 	action, _ := args["action"].(string)
 	switch action {
-	case "snapshot", "get_text", "wait", "screenshot", "back", "reload", "handoff", "close":
+	case "styles", "box", "errors", "network", "console", "diff", "tabs", "snapshot", "get_text", "wait", "screenshot", "back", "reload", "handoff", "close":
 		return true
 	default:
 		return false

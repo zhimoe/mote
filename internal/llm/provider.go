@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -85,6 +86,8 @@ func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http
 	}
 	var base Provider
 	switch profile.Provider {
+	case config.ProviderResponses, config.ProviderGemini:
+		base = &nativeProvider{profile, apiKey, client}
 	case config.ProviderAnthropic:
 		baseURL := cmp.Or(strings.TrimRight(profile.BaseURL, "/"), "https://api.anthropic.com")
 		base = &AnthropicProvider{
@@ -128,8 +131,23 @@ func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http
 	if profile.Prices != nil {
 		base = pricedProvider{base, *profile.Prices}
 	}
+	var guarded Provider = &adaptive{Provider: base, profile: profile}
+	if f := profile.Fallback; f != nil {
+		if f.Fallback != nil || f.Model == "" {
+			return nil, fmt.Errorf("invalid nested fallback")
+		}
+		secondary, err := NewProvider(*f, os.Getenv(f.APIKeyEnv), client)
+		if err != nil {
+			return nil, err
+		}
+		// Use a single retry budget across both endpoints.
+		if retry, ok := secondary.(*RetryProvider); ok {
+			secondary = retry.Inner
+		}
+		guarded = &failover{guarded, secondary, *f}
+	}
 	return &RetryProvider{
-		Inner:       base,
+		Inner:       guarded,
 		MaxAttempts: 5,
 		BaseDelay:   time.Second,
 		MaxDelay:    30 * time.Second,

@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/protocol"
@@ -204,6 +206,8 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 					"response_type": map[string]any{"type": "string", "enum": []string{"auto", "json", "text", "html"}, "description": "Expected response handling (default auto: detects JSON/HTML/XML/text from Content-Type)"},
 					"select":        map[string]any{"type": "string", "description": "Optional JSON selector: dot paths ('data.title'), indices/slices ('items[0:5]'), comma-separated fields ('a,b'), bracket lists ('items[0:5].[a,b]'), or aliased object projections ('items[0:5].{alias:path}')"},
 					"timeout_ms":    map[string]any{"type": "integer", "description": "Optional request timeout in milliseconds (1000-60000)"},
+					"offset":        map[string]any{"type": "integer", "minimum": 0, "description": "Skip this many Unicode characters of extracted text before returning a page"},
+					"find":          map[string]any{"type": "string", "description": "Case-insensitive text to locate in extracted content after offset"},
 					"max_chars":     map[string]any{"type": "integer", "description": "Maximum characters to return (default 20000, max 200000)"},
 				},
 			},
@@ -235,7 +239,12 @@ func Register(reg *tools.Registry, cfg config.WebToolsConfig, allowPrivate bool)
 				if err != nil {
 					return "", err
 				}
-				return formatFetchResult(res, responseType, selectExpr, maxChars)
+				offset, _ := args["offset"].(float64)
+				find, _ := args["find"].(string)
+				if offset < 0 || offset > float64(maxBytes) {
+					return "", errors.New("invalid text offset")
+				}
+				return formatFetchPage(res, responseType, selectExpr, maxChars, int(offset), find)
 			},
 		})
 	}
@@ -723,6 +732,9 @@ func looksLikeJSONBody(body []byte) bool {
 }
 
 func formatFetchResult(res fetchedResource, responseType, selectExpr string, maxChars int) (string, error) {
+	return formatFetchPage(res, responseType, selectExpr, maxChars, 0, "")
+}
+func formatFetchPage(res fetchedResource, responseType, selectExpr string, maxChars, offset int, find string) (string, error) {
 	shouldTryJSON := false
 	switch responseType {
 	case "json":
@@ -785,9 +797,22 @@ func formatFetchResult(res fetchedResource, responseType, selectExpr string, max
 		text = htmlToText(res.Body)
 	}
 	text = strings.ToValidUTF8(text, "\uFFFD")
-	truncated := len(text) > maxChars
+	runes := []rune(text)
+	if offset > len(runes) {
+		return "", errors.New("offset past end of text")
+	}
+	if find != "" {
+		tail := strings.ToLower(string(runes[offset:]))
+		index := strings.Index(tail, strings.ToLower(find))
+		if index < 0 {
+			return "", errors.New("text not found")
+		}
+		offset += utf8.RuneCountInString(tail[:index])
+	}
+	truncated := len(runes)-offset > maxChars
+	text = string(runes[offset:min(offset+maxChars, len(runes))])
 	if truncated {
-		text = strings.ToValidUTF8(text[:maxChars], "\uFFFD") + "\n[truncated; increase max_chars if more content is needed]"
+		text += fmt.Sprintf("\n[truncated; continue with offset=%d]", offset+maxChars)
 	}
 	return fmt.Sprintf("URL: %s (HTTP %d)\nFetched-At: %s\nTruncated: %t\n%s\n%s", res.URL, res.Status, res.FetchedAt.Format(time.RFC3339), truncated, selectIgnoredNote, text), nil
 }

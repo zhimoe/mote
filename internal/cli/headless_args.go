@@ -12,6 +12,8 @@ import (
 type headlessArgs struct {
 	commonFlags
 
+	Goal         bool
+	Verify       string
 	Print        bool
 	JSON         bool
 	Help         bool
@@ -41,6 +43,20 @@ func parseHeadlessArgs(args []string) (headlessArgs, error) {
 		switch key {
 		// Print harness. These are booleans; a value is not accepted so the
 		// old `-p=prompt` form fails loudly instead of being reinterpreted.
+		case "--goal":
+			if hasValue {
+				return out, fmt.Errorf("--goal does not accept an inline value")
+			}
+			out.Goal = true
+			out.Print = true
+		case "--verify":
+			v, err := takeHeadlessValue(args, &i, key, value, hasValue)
+			if err != nil {
+				return out, err
+			}
+			out.Verify = v
+			out.Goal = true
+			out.Print = true
 		case "-p", "--print", "-print":
 			if hasValue {
 				return out, fmt.Errorf("%s does not take a value; pass the prompt positionally or via stdin", key)

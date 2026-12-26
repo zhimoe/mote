@@ -14,7 +14,6 @@ import (
 
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/llm"
-
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/store"
 	"github.com/zhimoe/mote/internal/tools"
@@ -233,6 +232,15 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, name)
 	}
 	userMessageID := uuid.New().String()
+	if e.plugins != nil {
+		data := map[string]any{"session_id": in.SessionID, "turn_id": in.TurnID}
+		e.plugins.RunHooks(turnCtx, "turn_start", data)
+		defer func() { e.plugins.RunHooks(context.WithoutCancel(turnCtx), "turn_end", data) }()
+		if in.Depth > 0 {
+			e.plugins.RunHooks(turnCtx, "subagent_start", data)
+			defer func() { e.plugins.RunHooks(context.WithoutCancel(turnCtx), "subagent_stop", data) }()
+		}
+	}
 	send(protocol.EventTurnStart, map[string]any{
 		"user_message_id": userMessageID,
 		"provider":        provName,

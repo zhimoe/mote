@@ -373,6 +373,47 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCMessage) {
 		}
 		reply(map[string]any{"events": events, "last_seq": lastSeq, "resync_required": resync}, nil)
 
+	case "goal.status":
+		st, ok := s.rt.GoalStatus(str("session_id"))
+		if !ok {
+			reply(nil, errors.New("no goal"))
+			return
+		}
+		reply(st, nil)
+	case "goal.stop":
+		reply(map[string]any{"stopped": s.rt.StopGoal(str("session_id"))}, nil)
+	case "goal.run":
+		sid := str("session_id")
+		if sid == "" {
+			reply(nil, errors.New("session_id required"))
+			return
+		}
+		if sess, err := s.rt.Store.GetSession(ctx, sid); err != nil || sess.AgentProfile != "" {
+			reply(nil, errors.New("parent session required"))
+			return
+		}
+		broker := s.bus.For(sid)
+		id := uuid.New().String()
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		broker.Lock()
+		if broker.ClosedLocked() || broker.ActiveTurnLocked() != "" {
+			broker.Unlock()
+			reply(nil, engine.ErrSessionBusy)
+			return
+		}
+		broker.SetTurnLocked(id, cancel)
+		broker.Unlock()
+		approval, ask := s.interactionHooks(sid, id, broker)
+		st, err := s.rt.RunGoal(runCtx, runtime.GoalSpec{ApprovalHook: approval, AskHook: ask, SessionID: sid, Goal: str("goal"), VerifyCommand: str("verify"), MaxCycles: intParam("max_cycles")}, func(ev protocol.Event) {
+			if ev.Type != protocol.EventApprovalRequired && ev.Type != protocol.EventApprovalResolved {
+				s.publishEvent(sid, ev)
+			}
+		})
+		broker.Lock()
+		broker.ClearTurnLocked()
+		broker.Unlock()
+		reply(st, err)
 	case "turn.run":
 		sid := str("session_id")
 		if sid == "" {
@@ -596,6 +637,67 @@ func (s *Server) runSingleTurn(ctx context.Context, sid, prompt, outputSchema st
 		broker.Unlock()
 	}()
 
+	approvalHook, askHook := s.interactionHooks(sid, turnID, broker)
+	trace, err := s.rt.RunTurn(runCtx, engine.TurnInput{
+		SessionID:    sid,
+		TurnID:       turnID,
+		OutputSchema: outputSchema,
+		Prompt:       prompt,
+		Images:       images,
+		ApprovalHook: approvalHook,
+		AskHook:      askHook,
+	}, func(ev protocol.Event) {
+		switch ev.Type {
+		case protocol.EventApprovalRequired, protocol.EventApprovalResolved:
+			return
+		}
+		published := broker.Publish(ev)
+		s.sendEvent(published)
+	})
+	return trace, err
+}
+
+func parseAskClientResult(raw any) protocol.AskResponse {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return protocol.AskResponse{}
+	}
+	var resp protocol.AskResponse
+	resp.Answer, _ = m["answer"].(string)
+	resp.Cancelled, _ = m["cancelled"].(bool)
+	if list, ok := m["answers"].([]any); ok && len(list) > 0 {
+		b, err := json.Marshal(list)
+		if err == nil {
+			_ = json.Unmarshal(b, &resp.Answers)
+		}
+	}
+	return resp
+}
+
+func rpcImages(v any) ([]protocol.ImageAttachment, error) {
+	raw, _ := v.([]any)
+	if len(raw) > 4 {
+		return nil, fmt.Errorf("at most 4 images are supported")
+	}
+	out := make([]protocol.ImageAttachment, 0, len(raw))
+	for _, item := range raw {
+		m, _ := item.(map[string]any)
+		img := protocol.ImageAttachment{}
+		img.MIMEType, _ = m["mime_type"].(string)
+		img.Data, _ = m["data"].(string)
+		img.Path, _ = m["path"].(string)
+		if !strings.HasPrefix(img.MIMEType, "image/") || strings.TrimSpace(img.Data) == "" {
+			return nil, fmt.Errorf("each image needs image/* mime_type and base64 data")
+		}
+		if _, err := base64.StdEncoding.DecodeString(img.Data); err != nil {
+			return nil, fmt.Errorf("invalid base64 image data: %w", err)
+		}
+		out = append(out, img)
+	}
+	return out, nil
+}
+
+func (s *Server) interactionHooks(sid, turnID string, broker *sessionbus.Session) (protocol.ApprovalHook, protocol.AskHook) {
 	approvalHook := protocol.ApprovalHookFunc(func(aCtx context.Context, aReq protocol.ApprovalRequest) (decision protocol.ApprovalDecision, err error) {
 		payload := map[string]any{
 			"approval_id": aReq.ID,
@@ -684,61 +786,5 @@ func (s *Server) runSingleTurn(ctx context.Context, sid, prompt, outputSchema st
 		return parseAskClientResult(resp.Result), nil
 	})
 
-	trace, err := s.rt.RunTurn(runCtx, engine.TurnInput{
-		SessionID:    sid,
-		TurnID:       turnID,
-		OutputSchema: outputSchema,
-		Prompt:       prompt,
-		Images:       images,
-		ApprovalHook: approvalHook,
-		AskHook:      askHook,
-	}, func(ev protocol.Event) {
-		switch ev.Type {
-		case protocol.EventApprovalRequired, protocol.EventApprovalResolved:
-			return
-		}
-		published := broker.Publish(ev)
-		s.sendEvent(published)
-	})
-	return trace, err
-}
-
-func parseAskClientResult(raw any) protocol.AskResponse {
-	m, ok := raw.(map[string]any)
-	if !ok {
-		return protocol.AskResponse{}
-	}
-	var resp protocol.AskResponse
-	resp.Answer, _ = m["answer"].(string)
-	resp.Cancelled, _ = m["cancelled"].(bool)
-	if list, ok := m["answers"].([]any); ok && len(list) > 0 {
-		b, err := json.Marshal(list)
-		if err == nil {
-			_ = json.Unmarshal(b, &resp.Answers)
-		}
-	}
-	return resp
-}
-
-func rpcImages(v any) ([]protocol.ImageAttachment, error) {
-	raw, _ := v.([]any)
-	if len(raw) > 4 {
-		return nil, fmt.Errorf("at most 4 images are supported")
-	}
-	out := make([]protocol.ImageAttachment, 0, len(raw))
-	for _, item := range raw {
-		m, _ := item.(map[string]any)
-		img := protocol.ImageAttachment{}
-		img.MIMEType, _ = m["mime_type"].(string)
-		img.Data, _ = m["data"].(string)
-		img.Path, _ = m["path"].(string)
-		if !strings.HasPrefix(img.MIMEType, "image/") || strings.TrimSpace(img.Data) == "" {
-			return nil, fmt.Errorf("each image needs image/* mime_type and base64 data")
-		}
-		if _, err := base64.StdEncoding.DecodeString(img.Data); err != nil {
-			return nil, fmt.Errorf("invalid base64 image data: %w", err)
-		}
-		out = append(out, img)
-	}
-	return out, nil
+	return approvalHook, askHook
 }

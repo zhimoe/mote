@@ -15,7 +15,6 @@ import (
 
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/llm"
-
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/store"
@@ -62,6 +61,10 @@ type Hooks interface {
 // Engine is the transport-neutral Agent orchestrator shared by CLI TUI, headless,
 // HTTP+SSE/WS server, Web Terminal UI, JSON-RPC stdio, ACP, and Go/Python SDKs.
 type Engine struct {
+	// Optional integrations supplied by the runtime before accepting turns.
+	ScopedInstructions func(string) string
+	Diagnostics        func(context.Context, string) string
+
 	sessions         map[string]ModelChoice
 	mu               sync.RWMutex
 	cfg              config.Config

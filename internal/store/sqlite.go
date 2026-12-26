@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 	updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS goal_states(session_id TEXT PRIMARY KEY, state BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY,session_id TEXT NOT NULL, due INTEGER NOT NULL,interval_sec INTEGER NOT NULL,prompt TEXT NOT NULL,watch TEXT NOT NULL,stamp TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(due);
 CREATE TABLE IF NOT EXISTS messages (
 	id TEXT PRIMARY KEY,
 	parent_id TEXT NOT NULL DEFAULT '',
@@ -503,6 +506,7 @@ func (s *SQLiteStore) DeleteSession(ctx context.Context, id string) (err error) 
 		}
 	}
 	for _, q := range []string{
+		`DELETE FROM goal_states WHERE session_id = ?`, `DELETE FROM schedules WHERE session_id = ?`,
 		`DELETE FROM messages WHERE session_id = ?`,
 		`DELETE FROM file_snapshots WHERE session_id = ?`,
 		`DELETE FROM traces WHERE session_id = ?`,

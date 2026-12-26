@@ -231,6 +231,17 @@ class AsyncMoteHTTPClient:
     async def rewind(self, session_id: str, message_id: str) -> dict:
         return await self._request("POST", _session(session_id, "rewind"), json_body={"message_id": message_id})
 
+    async def start_goal(self, session_id: str, goal: str, verify: str = "", max_cycles: int = 8) -> dict:
+        return await self._request(
+            "POST", _session(session_id, "goal"), json_body={"goal": goal, "verify": verify, "max_cycles": max_cycles}
+        )
+
+    async def goal_status(self, session_id: str) -> dict:
+        return await self._request("GET", _session(session_id, "goal"))
+
+    async def stop_goal(self, session_id: str) -> dict:
+        return await self._request("POST", _session(session_id, "goal/stop"), json_body={})
+
     async def compact(self, session_id: str) -> dict:
         return await self._request("POST", _session(session_id, "compact"), json_body={})
 

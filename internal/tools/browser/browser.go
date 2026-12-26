@@ -229,13 +229,13 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 			"Use session labels for separate tabs. Prefer observe=auto on open/click/act/wait for native page changes and request diagnostics. Inspect failures and verify the intended outcome. Reuse history refs only when refsValid=true. Close finished task tabs with close; managed login state survives. Never reuse refs across labels.",
 			"For high-risk actions (approving requests, submitting irreversible forms, deleting data, sending messages/emails, payments), pass confirm=true and a concise reason so the user explicitly approves first.",
 		},
-		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: open, snapshot, diff, tabs (own session labels), act (1-8 fill/type steps with optional final click), click, fill, type, press, frame (ref selector or main), console, network (request summaries), upload (ref and workspace root filename in value, requires approval), download, screenshot, get_text, eval, wait, back, forward, reload, flow_steps (approved capture only), handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Private or loopback target URLs require permissions.allow_private_net=true in Mote config; there is no per-call allow_private_net argument.",
+		ToolDesc: "Automate Chrome via `agent-browser` (snapshot + @e1 refs loop). Actions: viewport (value WxH, e.g. 390x844), styles and box (ref), errors (page exceptions), open, snapshot, diff, tabs (own session labels), act (1-8 fill/type steps with optional final click), click, fill, type, press, frame (ref selector or main), console, network (request summaries), upload (ref and workspace root filename in value, requires approval), download, screenshot, get_text, eval, wait, back, forward, reload, flow_steps (approved capture only), handoff, close. Supports headed mode and a persistent Chrome profile so login/SSO/cookie state survives close/reopen. Use action=handoff when user login/QR/CAPTCHA intervention is needed. Pass confirm=true for high-risk clicks or form submissions. Screenshots and downloads are written inside the workspace and published as artifacts when file serving is enabled. Private or loopback target URLs require permissions.allow_private_net=true in Mote config; there is no per-call allow_private_net argument.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type": "string",
-					"enum": []string{"forward", "flow_steps", "frame", "console", "network", "upload", "tabs", "diff", "act", "open", "snapshot", "click", "fill", "type", "press", "download", "screenshot", "get_text", "eval", "wait", "back", "reload", "handoff", "close"},
+					"enum": []string{"viewport", "styles", "box", "errors", "forward", "flow_steps", "frame", "console", "network", "upload", "tabs", "diff", "act", "open", "snapshot", "click", "fill", "type", "press", "download", "screenshot", "get_text", "eval", "wait", "back", "reload", "handoff", "close"},
 				},
 				"capture":   map[string]any{"type": "boolean", "description": "Only on open in a fresh label. Ask approval to capture a flow for SOP creation until close. Use flow_steps before close."},
 				"observe":   map[string]any{"type": "string", "enum": []string{"auto", "snapshot", "diff"}, "description": "Return a fresh observation after a successful action"},
@@ -434,6 +434,21 @@ func RegisterWithHooks(reg *tools.Registry, cfg config.WebToolsConfig, ws string
 					return "", errors.New("frame requires a selector or main")
 				}
 				cmdArgs = []string{"frame", ref}
+			case "viewport":
+				width, height, ok := strings.Cut(val, "x")
+				w, errW := strconv.Atoi(width)
+				h, errH := strconv.Atoi(height)
+				if !ok || errW != nil || errH != nil || w < 100 || h < 100 || w > 8192 || h > 8192 {
+					return "", errors.New("viewport requires WIDTHxHEIGHT between 100 and 8192")
+				}
+				cmdArgs = []string{"set", "viewport", strconv.Itoa(w), strconv.Itoa(h)}
+			case "styles", "box":
+				if ref == "" || strings.HasPrefix(ref, "-") {
+					return "", errors.New("element ref required")
+				}
+				cmdArgs = []string{"get", action, ref}
+			case "errors":
+				cmdArgs = []string{"errors"}
 			case "console":
 				cmdArgs = []string{"console"}
 			case "network":

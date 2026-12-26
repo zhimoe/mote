@@ -34,3 +34,18 @@ func TestInstructionOutsideRoot(t *testing.T) {
 		t.Fatal("read outside workspace")
 	}
 }
+func TestScopedOverride(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "a/b"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{"a/AGENTS.md": "ancestor", "a/b/AGENTS.md": "hidden", "a/b/AGENTS.override.md": "nearest"} {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := Scoped(dir, "a/b/file.go")
+	if !strings.Contains(got, "ancestor") || !strings.Contains(got, "nearest") || strings.Contains(got, "hidden") || Scoped(dir, "../outside") != "" {
+		t.Fatal(got)
+	}
+}

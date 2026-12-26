@@ -138,7 +138,7 @@ func ThinkingLevelsFor(kind ProviderType, model string) []string {
 			// Legacy deepseek-chat/deepseek-reasoner have no request-level switch.
 			return nil
 		}
-	case ProviderOpenAI:
+	case ProviderOpenAI, ProviderResponses:
 		if strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") ||
 			strings.HasPrefix(m, "o4") || strings.HasPrefix(m, "gpt-5") ||
 			strings.HasPrefix(m, "gpt-6") {

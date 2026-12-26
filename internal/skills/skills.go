@@ -20,18 +20,36 @@ import (
 
 // Skill represents an Agent Skill loaded from a SKILL.md directory.
 type Skill struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Path        string `json:"path"`
-	Source      string `json:"source"`
-	Body        string `json:"-"`
+	AllowedTools  []string          `json:"allowed_tools,omitempty"`
+	License       string            `json:"license,omitempty"`
+	Compatibility string            `json:"compatibility,omitempty"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
+	Name          string            `json:"name"`
+	Description   string            `json:"description"`
+	Path          string            `json:"path"`
+	Source        string            `json:"source"`
+	Body          string            `json:"-"`
 }
 
 const maxSkillTextBytes = 128 * 1024
 
+type toolList []string
+
+func (l *toolList) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		*l = strings.Fields(strings.ReplaceAll(n.Value, ",", " "))
+		return nil
+	}
+	return n.Decode((*[]string)(l))
+}
+
 type frontmatter struct {
-	Name        string `yaml:"name"`
-	Description string `yaml:"description"`
+	AllowedTools  toolList          `yaml:"allowed-tools"`
+	License       string            `yaml:"license"`
+	Compatibility string            `yaml:"compatibility"`
+	Metadata      map[string]string `yaml:"metadata"`
+	Name          string            `yaml:"name"`
+	Description   string            `yaml:"description"`
 }
 
 // Manager discovers and loads Agent Skills (SKILL.md).
@@ -72,11 +90,11 @@ func DiscoverWithDisabled(workspace string, extraDirs []string, trusted bool, di
 	}
 	dirs = append(dirs, location{filepath.Join(config.ConfigDir(), "skills"), "user"})
 	if home != "" {
-		dirs = append(dirs, location{filepath.Join(home, ".agents", "skills"), "user"})
+		dirs = append(dirs, location{filepath.Join(home, ".claude", "skills"), "user"}, location{filepath.Join(home, ".codex", "skills"), "user"}, location{filepath.Join(home, ".agents", "skills"), "user"})
 	}
 	if trusted && workspace != "" {
 		dirs = append(dirs,
-			location{filepath.Join(workspace, ".agents", "skills"), "workspace"},
+			location{filepath.Join(workspace, ".claude", "skills"), "workspace"}, location{filepath.Join(workspace, ".codex", "skills"), "workspace"}, location{filepath.Join(workspace, ".agents", "skills"), "workspace"},
 			location{filepath.Join(workspace, ".mote", "skills"), "workspace"},
 		)
 	}
@@ -104,7 +122,7 @@ func DiscoverWithDisabled(workspace string, extraDirs []string, trusted bool, di
 				continue
 			}
 			m.skills[name] = Skill{
-				Name:        name,
+				Name: name, AllowedTools: fm.AllowedTools, License: fm.License, Compatibility: fm.Compatibility, Metadata: fm.Metadata,
 				Description: strings.TrimSpace(fm.Description),
 				Path:        filepath.Join(skillDir, "SKILL.md"),
 				Source:      dir.source,
@@ -212,6 +230,12 @@ func (m *Manager) Tools() []*tools.FuncTool {
 			s, ok := m.Get(strings.TrimSpace(name))
 			if !ok {
 				return "", fmt.Errorf("skill %q not found", name)
+			}
+			if s.Compatibility != "" {
+				s.Body = "Compatibility: " + s.Compatibility + "\n" + s.Body
+			}
+			if len(s.AllowedTools) > 0 {
+				s.Body = "Declared tools (no additional permissions): " + strings.Join(s.AllowedTools, ", ") + "\n" + s.Body
 			}
 			return fmt.Sprintf("# Skill: %s\nPath: %s\nSkill directory: %s\nRead bundled reference files with read_skill_resource using a path relative to the skill directory, and run bundled scripts with a path relative to the skill directory.\n\n%s", s.Name, s.Path, filepath.Dir(s.Path), s.Body), nil
 		},

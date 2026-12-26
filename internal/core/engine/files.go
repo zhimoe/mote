@@ -226,7 +226,7 @@ func (e *Engine) PreviewRewind(ctx context.Context, sessionID, targetMsgID strin
 		SessionID:       sessionID,
 		TargetMessageID: targetMsgID,
 		Files:           []protocol.RewindFilePreview{},
-		Note:            "Shell commands and external side effects cannot be reverted by session rewind.",
+		Note:            "Only recorded file changes can be restored. Untracked shell changes and external side effects cannot be reverted.",
 	}
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
