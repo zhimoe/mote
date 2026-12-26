@@ -7,7 +7,7 @@
 
 ## 1. 背景与现状盘点
 
-Mote 2.4.0 已内置较完备的单轮恢复基建：
+Mote 2.4.2 的单轮恢复机制包括以下能力。
 - `max_output_tokens` 续写（默认 `MaxOutputContinuations = 2`）、`MaxOutputTokensBoost` 上限升级与回退、DeepSeek 思考截断不写空 assistant 消息保护；
 - KV-Cache 友好的批量工具输出裁剪（`pruneToolResults`）与 7 段结构化非破坏性压缩（`compact`），带最近活跃文件快照回填与 `CompactMaxFailures = 3` 熔断；
 - `tokenScale` EMA 动态估算校准与 `trace.Transitions` 状态转移记录。

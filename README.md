@@ -21,6 +21,8 @@
 
 ---
 
+[Mote 2.4.2](https://github.com/zhimoe/mote/releases/tag/v2.4.2) adds ACP v1 session loading and history replay, MCP resources and prompt templates, and clearer queued messages in the terminal. Python and TypeScript SDKs share this version.
+
 Mote runs your terminal TUI, headless scripts, editor integrations (ACP), subprocess JSON-RPC, embedded Web Terminal, and hosted HTTP/SSE/WS workers on one shared Go engine, tool registry, approval policy, and SQLite session store.
 
 ## Highlights

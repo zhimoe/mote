@@ -13,7 +13,7 @@ from .errors import (
 )
 from .gateway import MoteGatewayClient
 
-__version__ = "2.4.1"
+__version__ = "2.4.2"
 
 __all__ = [
     "AsyncMoteHTTPClient",
