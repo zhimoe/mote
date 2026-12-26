@@ -132,7 +132,7 @@ func TestWorkspaceWriteRedirectsUnwritableTmpAndGoCache(t *testing.T) {
 		t.Fatalf("distinct workspaces must not share GOCACHE/TMPDIR: ws1=%q ws2=%q", wantGoCache, envLookup(cmd2.Env, "GOCACHE"))
 	}
 	profile1 := sb.buildSeatbeltProfile("workspace-write")
-	if !strings.Contains(profile1, `(deny file-write* (subpath "`+filepath.Join(cacheDir, "ws")+`"))`) {
+	if !strings.Contains(profile1, fmt.Sprintf("(deny file-write* (subpath %q))", filepath.Join(cacheDir, "ws"))) {
 		t.Fatalf("seatbelt profile missing ws cache root deny:\n%s", profile1)
 	}
 

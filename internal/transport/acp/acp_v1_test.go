@@ -403,8 +403,10 @@ func TestClientCapabilityMethodsAndGating(t *testing.T) {
 	defer output.Close()
 	srv := NewServer(nil, in, out)
 
+	path := filepath.Join(t.TempDir(), "a.txt")
+
 	// Before initialize advertises fs/terminal, calls are gated.
-	if _, err := srv.ReadTextFile(t.Context(), "s1", "/a.txt", 0, 0); !errors.Is(err, ErrClientCapabilityUnsupported) {
+	if _, err := srv.ReadTextFile(t.Context(), "s1", path, 0, 0); !errors.Is(err, ErrClientCapabilityUnsupported) {
 		t.Fatalf("expected unsupported error, got %v", err)
 	}
 	if _, err := srv.CreateTerminal(t.Context(), TerminalCreateRequest{SessionID: "s1", Command: "echo"}); !errors.Is(err, ErrClientCapabilityUnsupported) {
@@ -450,11 +452,11 @@ func TestClientCapabilityMethodsAndGating(t *testing.T) {
 		}
 	}()
 
-	content, err := srv.ReadTextFile(t.Context(), "s1", "/a.txt", 1, 10)
+	content, err := srv.ReadTextFile(t.Context(), "s1", path, 1, 10)
 	if err != nil || content != "hello from editor" {
 		t.Fatalf("ReadTextFile = %q, %v", content, err)
 	}
-	if err := srv.WriteTextFile(t.Context(), "s1", "/a.txt", "new"); err != nil {
+	if err := srv.WriteTextFile(t.Context(), "s1", path, "new"); err != nil {
 		t.Fatalf("WriteTextFile: %v", err)
 	}
 	termID, err := srv.CreateTerminal(t.Context(), TerminalCreateRequest{SessionID: "s1", Command: "echo", Args: []string{"ok"}})
