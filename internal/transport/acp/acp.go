@@ -2,44 +2,20 @@ package acp
 
 import (
 	"bufio"
-	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
-	"strings"
+	"maps"
 	"sync"
 	"sync/atomic"
-	"uuid"
 
-	"github.com/zhimoe/mote/internal/config"
-	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/core/runtime"
-	"github.com/zhimoe/mote/internal/protocol"
-	"github.com/zhimoe/mote/internal/version"
 )
 
-const (
-	maxACPPromptImages    = 4
-	maxACPPromptImageSize = 20 << 20
-)
-
-type rpcFrame struct {
-	JSONRPC string         `json:"jsonrpc"`
-	ID      any            `json:"id,omitempty"`
-	Method  string         `json:"method,omitempty"`
-	Params  map[string]any `json:"params,omitempty"`
-	Result  any            `json:"result,omitempty"`
-	Error   *rpcError      `json:"error,omitempty"`
-}
-
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-// Server implements Agent Client Protocol (ACP v1/v2) over stdio JSON-RPC 2.0.
+// Server implements Agent Client Protocol (ACP v1) over stdio JSON-RPC 2.0,
+// with a versioned protocolHandler seam reserving ACP v2 (v2.go) for future use.
 type Server struct {
 	rt        *runtime.Runtime
 	in        io.Reader
@@ -48,15 +24,118 @@ type Server struct {
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcFrame
 	nextID    atomic.Int64
+
+	stateMu         sync.RWMutex
+	protocolVersion ProtocolVersion
+	initialized     bool
+	clientInfo      ClientInfo
+	clientCaps      ClientCapabilities
+	sessionCWD      map[string]string
+	sessionMCP      map[string][]MCPServerConfig
+	sessionCancels  map[string]context.CancelFunc
+
+	v1 *v1Handler
+	v2 *v2Handler // Reserved for future ACP v2 implementation.
 }
 
 func NewServer(rt *runtime.Runtime, in io.Reader, out io.Writer) *Server {
-	return &Server{
-		rt:      rt,
-		in:      in,
-		out:     out,
-		pending: make(map[string]chan rpcFrame),
+	s := &Server{
+		rt:              rt,
+		in:              in,
+		out:             out,
+		pending:         make(map[string]chan rpcFrame),
+		protocolVersion: ProtocolVersionV1,
+		sessionCWD:      make(map[string]string),
+		sessionMCP:      make(map[string][]MCPServerConfig),
+		sessionCancels:  make(map[string]context.CancelFunc),
 	}
+	s.v1 = newV1Handler(s)
+	s.v2 = newV2Handler(s)
+	return s
+}
+
+func (s *Server) handlerFor(ver ProtocolVersion) protocolHandler {
+	switch ver {
+	case ProtocolVersionV2:
+		return s.v2
+	default:
+		return s.v1
+	}
+}
+
+func (s *Server) activeHandler() protocolHandler {
+	s.stateMu.RLock()
+	ver := s.protocolVersion
+	s.stateMu.RUnlock()
+	return s.handlerFor(ver)
+}
+
+// ProtocolVersion returns the currently negotiated ACP protocol version.
+func (s *Server) ProtocolVersion() ProtocolVersion {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.protocolVersion
+}
+
+// ClientCapabilities returns the client capabilities negotiated during initialize.
+func (s *Server) ClientCapabilities() ClientCapabilities {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.clientCaps
+}
+
+func (s *Server) recordInitialize(ver ProtocolVersion, info ClientInfo, caps ClientCapabilities) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.protocolVersion = ver
+	s.initialized = true
+	s.clientInfo = info
+	s.clientCaps = caps
+}
+
+func (s *Server) setSessionMeta(sid, cwd string, mcp []MCPServerConfig) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if cwd != "" {
+		s.sessionCWD[sid] = cwd
+	}
+	if mcp != nil {
+		s.sessionMCP[sid] = mcp
+	}
+}
+
+func (s *Server) sessionCWDFor(sid string) string {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.sessionCWD[sid]
+}
+
+func (s *Server) registerSessionCancel(sid string, cancel context.CancelFunc) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.sessionCancels[sid] = cancel
+}
+
+func (s *Server) clearSessionCancel(sid string) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	delete(s.sessionCancels, sid)
+}
+
+func (s *Server) cancelSession(sid string) {
+	s.stateMu.Lock()
+	cancel := s.sessionCancels[sid]
+	s.stateMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Server) redactMap(m map[string]any) map[string]any {
+	if s.rt != nil && s.rt.Redactor != nil {
+		return s.rt.Redactor.RedactMap(m)
+	}
+	return maps.Clone(m)
 }
 
 func (s *Server) send(f rpcFrame) error {
@@ -69,6 +148,38 @@ func (s *Server) send(f rpcFrame) error {
 	defer s.writeMu.Unlock()
 	_, err = fmt.Fprintln(s.out, string(b))
 	return err
+}
+
+func (s *Server) sendUpdate(sessionID string, update map[string]any) error {
+	return s.send(rpcFrame{
+		Method: "session/update",
+		Params: map[string]any{
+			"sessionId": sessionID,
+			"update":    update,
+		},
+	})
+}
+
+func (s *Server) replyResult(id, res any) {
+	if id == nil {
+		return
+	}
+	_ = s.send(rpcFrame{ID: id, Result: res})
+}
+
+func (s *Server) replyError(id any, err error) {
+	if id == nil || err == nil {
+		return
+	}
+	code := errCodeInternal
+	msg := err.Error()
+	var data any
+	if ae, ok := errors.AsType[*acpError](err); ok {
+		code = ae.Code
+		msg = ae.Message
+		data = ae.Data
+	}
+	_ = s.send(rpcFrame{ID: id, Error: &rpcError{Code: code, Message: msg, Data: data}})
 }
 
 func (s *Server) callClient(ctx context.Context, method string, params map[string]any) (rpcFrame, error) {
@@ -110,7 +221,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 		var f rpcFrame
 		if err := json.Unmarshal(raw, &f); err != nil {
-			_ = s.send(rpcFrame{Error: &rpcError{Code: -32700, Message: "parse error"}})
+			_ = s.send(rpcFrame{Error: &rpcError{Code: errCodeParse, Message: "parse error"}})
 			continue
 		}
 		if f.Method == "" && f.ID != nil {
@@ -126,6 +237,12 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 			continue
 		}
+		if f.Method == "" {
+			if f.ID != nil {
+				s.replyError(f.ID, &acpError{Code: errCodeInvalidRequest, Message: "method is required"})
+			}
+			continue
+		}
 		req := f
 		wg.Go(func() { s.handle(conn, req) })
 	}
@@ -138,325 +255,9 @@ func (s *Server) Serve(ctx context.Context) error {
 }
 
 func (s *Server) handle(ctx context.Context, req rpcFrame) {
-	reply := func(res any, err error) {
-		if req.ID == nil {
-			return
-		}
-		if err != nil {
-			_ = s.send(rpcFrame{ID: req.ID, Error: &rpcError{Code: -32000, Message: err.Error()}})
-			return
-		}
-		_ = s.send(rpcFrame{ID: req.ID, Result: res})
+	if req.Method == "initialize" {
+		s.v1.Handle(ctx, req)
+		return
 	}
-	p := req.Params
-	str := func(k string) string {
-		v, _ := p[k].(string)
-		return v
-	}
-
-	switch req.Method {
-	case "initialize":
-		protoVer := cmp.Or(p["protocolVersion"], any(1))
-		reply(map[string]any{
-			"protocolVersion": protoVer,
-			"agentInfo": map[string]any{
-				"name":    "mote",
-				"version": version.Version,
-			},
-			"agentCapabilities": map[string]any{
-				"loadSession": true,
-				"promptCapabilities": map[string]any{
-					"image": true,
-				},
-			},
-		}, nil)
-
-	case "session/new":
-		sid := uuid.New().String()
-		sess, err := s.rt.EnsureSession(ctx, sid, str("title"), "", "")
-		if err != nil {
-			reply(nil, err)
-			return
-		}
-		reply(map[string]any{
-			"sessionId": sess.ID,
-			"modes": map[string]any{
-				"currentModeId":  s.rt.Policy.SessionMode(sess.ID),
-				"availableModes": acpPermissionModes(),
-			},
-		}, nil)
-
-	case "session/list":
-		sessions, err := s.rt.Store.ListSessions(ctx, 50)
-		reply(map[string]any{"sessions": sessions}, err)
-
-	case "session/load", "session/resume":
-		sid := cmp.Or(str("sessionId"), str("session_id"))
-		sess, msgs, err := s.rt.LoadSession(ctx, sid)
-		if err != nil {
-			reply(nil, err)
-			return
-		}
-
-		for _, m := range msgs {
-			if m.Role == protocol.RoleAssistant && m.Content != "" {
-				_ = s.send(rpcFrame{
-					Method: "session/update",
-					Params: map[string]any{
-						"sessionId": sid,
-						"update": map[string]any{
-							"sessionUpdate": "agent_message_chunk",
-							"content":       map[string]any{"type": "text", "text": m.Content},
-						},
-					},
-				})
-			}
-		}
-		reply(map[string]any{"sessionId": sess.ID, "mode": s.rt.Policy.SessionMode(sess.ID)}, nil)
-
-	case "session/set_mode":
-		mode := cmp.Or(str("modeId"), str("mode"))
-		if mode != "" {
-			if _, err := s.rt.SetSessionMode(ctx, str("sessionId"), mode); err != nil {
-				reply(nil, err)
-				return
-			}
-		}
-		reply(map[string]any{"modeId": s.rt.Policy.SessionMode(str("sessionId"))}, nil)
-
-	case "session/set_config_option":
-		opt := str("configId")
-		val := str("value")
-		if opt == "model" && val != "" {
-			if err := s.rt.SwitchSessionModel(str("sessionId"), "", val); err != nil {
-				reply(nil, err)
-				return
-			}
-		}
-		reply(map[string]any{"ok": true}, nil)
-
-	case "session/cancel":
-		sid := cmp.Or(str("sessionId"), str("session_id"))
-		s.rt.Engine.Cancel(sid)
-		_, _ = s.rt.CancelTurn(ctx, sid, "")
-		reply(map[string]any{"ok": true}, nil)
-
-	case "session/prompt":
-		sid := cmp.Or(str("sessionId"), str("session_id"))
-		promptText, images, promptErr := parseACPPrompt(p["prompt"])
-		if promptErr != nil {
-			reply(nil, promptErr)
-			return
-		}
-		if strings.TrimSpace(promptText) == "" && len(images) == 0 {
-			reply(nil, fmt.Errorf("prompt is required"))
-			return
-		}
-		approvalHook := protocol.ApprovalHookFunc(func(aCtx context.Context, aReq protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
-			toolCall := map[string]any{
-				"toolCallId": aReq.ID,
-				"title":      aReq.ToolName,
-				"kind":       aReq.RiskLevel,
-				"rawInput":   aReq.Args,
-				"diff":       aReq.Diff,
-				"reason":     aReq.Reason,
-				"provenance": aReq.Provenance,
-			}
-			if s.rt.Redactor != nil {
-				toolCall = s.rt.Redactor.RedactMap(toolCall)
-			}
-			resp, err := s.callClient(aCtx, "session/request_permission", map[string]any{
-				"sessionId": sid,
-				"toolCall":  toolCall,
-				"options": []map[string]string{
-					{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
-					{"optionId": "allow_always", "name": "Allow identical arguments this session", "kind": "allow_always"},
-					{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
-				},
-			})
-			if err != nil {
-				return protocol.ApprovalDecision{Approved: false, Reason: err.Error()}, err
-			}
-			m, _ := resp.Result.(map[string]any)
-			outcome, _ := m["outcome"].(map[string]any)
-			optID, _ := outcome["optionId"].(string)
-			switch optID {
-			case "allow_once":
-				return protocol.ApprovalDecision{Approved: true}, nil
-			case "allow_always":
-				return protocol.ApprovalDecision{Approved: true, AlwaysAllow: true}, nil
-			default:
-				return protocol.ApprovalDecision{Approved: false, Reason: "rejected via ACP"}, nil
-			}
-		})
-
-		outputSchema := engine.SchemaText(p["output_schema"])
-		decision, subErr := s.rt.SubmitInput(ctx, runtime.SubmitInput{
-			SessionID:    sid,
-			Text:         promptText,
-			Images:       images,
-			OutputSchema: outputSchema,
-			Mode:         runtime.SubmitStartOrReject,
-		})
-		if subErr != nil {
-			reply(nil, fmt.Errorf("turn rejected: %s", cmp.Or(decision.Reason, subErr.Error())))
-			return
-		}
-		defer s.rt.FinishTurn(sid, decision.TurnID)
-		turnCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		s.rt.AttachTurnCancel(sid, decision.TurnID, cancel)
-		trace, err := s.rt.RunTurn(turnCtx, engine.TurnInput{
-			SessionID:    sid,
-			TurnID:       decision.TurnID,
-			Prompt:       promptText,
-			Images:       images,
-			OutputSchema: outputSchema,
-			ApprovalHook: approvalHook,
-		}, func(ev protocol.Event) {
-			switch ev.Type {
-			case protocol.EventTextDelta:
-				_ = s.send(rpcFrame{
-					Method: "session/update",
-					Params: map[string]any{
-						"sessionId": sid,
-						"update": map[string]any{
-							"sessionUpdate": "agent_message_chunk",
-							"content":       map[string]any{"type": "text", "text": ev.Payload["text"]},
-						},
-					},
-				})
-			case protocol.EventThinkingDelta:
-				_ = s.send(rpcFrame{
-					Method: "session/update",
-					Params: map[string]any{
-						"sessionId": sid,
-						"update": map[string]any{
-							"sessionUpdate": "agent_thought_chunk",
-							"content":       map[string]any{"type": "text", "text": ev.Payload["text"]},
-						},
-					},
-				})
-			case protocol.EventToolCallStart:
-				_ = s.send(rpcFrame{
-					Method: "session/update",
-					Params: map[string]any{
-						"sessionId": sid,
-						"update": map[string]any{
-							"sessionUpdate": "tool_call",
-							"toolCallId":    ev.Payload["call_id"],
-							"title":         ev.Payload["tool_name"],
-							"status":        "in_progress",
-						},
-					},
-				})
-			case protocol.EventToolCallResult:
-				status := "completed"
-				if isErr, _ := ev.Payload["is_error"].(bool); isErr {
-					status = "failed"
-				}
-				_ = s.send(rpcFrame{
-					Method: "session/update",
-					Params: map[string]any{
-						"sessionId": sid,
-						"update": map[string]any{
-							"sessionUpdate": "tool_call_update",
-							"toolCallId":    ev.Payload["call_id"],
-							"status":        status,
-						},
-					},
-				})
-			}
-		})
-		if err != nil {
-			reply(nil, err)
-			return
-		}
-		reply(map[string]any{"stopReason": cmp.Or(trace.StopReason, "end_turn")}, nil)
-
-	case "_mote/audit":
-		audits, err := s.rt.Store.ListAudit(ctx, str("sessionId"), 100)
-		reply(map[string]any{"audit_events": audits}, err)
-
-	case "_mote/rewind":
-		n, err := s.rt.Engine.Rewind(ctx, str("sessionId"), str("messageId"))
-		reply(map[string]any{"restored_files": n}, err)
-
-	case "_mote/doctor":
-		reply(s.rt.Doctor(), nil)
-
-	default:
-		reply(nil, fmt.Errorf("unsupported ACP method %q", req.Method))
-	}
-}
-
-func parseACPPrompt(v any) (string, []protocol.ImageAttachment, error) {
-	switch val := v.(type) {
-	case nil:
-		return "", nil, nil
-	case string:
-		return val, nil, nil
-	case []any:
-		var texts []string
-		var images []protocol.ImageAttachment
-		totalBytes := 0
-		for idx, item := range val {
-			m, ok := item.(map[string]any)
-			if !ok {
-				return "", nil, fmt.Errorf("prompt block %d must be an object", idx+1)
-			}
-			blockType, _ := m["type"].(string)
-			switch blockType {
-			case "", "text":
-				if t, _ := m["text"].(string); t != "" {
-					texts = append(texts, t)
-				}
-			case "image":
-				if len(images) >= maxACPPromptImages {
-					return "", nil, fmt.Errorf("at most %d images are supported", maxACPPromptImages)
-				}
-				mime, _ := m["mimeType"].(string)
-				if mime == "" {
-					mime, _ = m["mime_type"].(string)
-				}
-				if !strings.HasPrefix(mime, "image/") || len(mime) == len("image/") {
-					return "", nil, fmt.Errorf("image block requires an image/* mimeType")
-				}
-				data, _ := m["data"].(string)
-				data = strings.TrimSpace(data)
-				if data == "" {
-					return "", nil, fmt.Errorf("image block requires base64 data")
-				}
-				decoded, err := base64.StdEncoding.DecodeString(data)
-				if err != nil {
-					return "", nil, fmt.Errorf("image block has invalid base64 data")
-				}
-				totalBytes += len(decoded)
-				if totalBytes > maxACPPromptImageSize {
-					return "", nil, fmt.Errorf("image attachments exceed %d MiB", maxACPPromptImageSize>>20)
-				}
-				images = append(images, protocol.ImageAttachment{
-					MIMEType: mime,
-					Data:     base64.StdEncoding.EncodeToString(decoded),
-				})
-			default:
-				return "", nil, fmt.Errorf("unsupported ACP prompt content block type %q", blockType)
-			}
-		}
-		return strings.Join(texts, "\n"), images, nil
-	default:
-		return "", nil, fmt.Errorf("invalid ACP prompt")
-	}
-}
-
-func acpPermissionModes() []map[string]string {
-	out := make([]map[string]string, 0, len(config.PermissionModes))
-	for _, mode := range config.PermissionModes {
-		name := mode.Name
-		if name != "" {
-			name = strings.ToUpper(name[:1]) + name[1:]
-		}
-		out = append(out, map[string]string{"id": mode.Name, "name": name})
-	}
-	return out
+	s.activeHandler().Handle(ctx, req)
 }

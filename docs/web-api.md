@@ -130,7 +130,7 @@ curl -fsS -H "$auth" "$api/sessions/$sid/state"
 | Python SDK | [sdk/python/README.md](../sdk/python/README.md)（`MoteHTTPClient`、`AsyncMoteHTTPClient`、`MoteSubprocessClient`、`MoteGatewayClient`） | Python 后端、Worker、异步任务或子进程嵌入 |
 | TypeScript SDK | [sdk/typescript/README.md](../sdk/typescript/README.md)（`MoteClient`、`MoteRpcClient`、`MoteGatewayClient`） | Node 20+ / 浏览器 / Edge / `mote-cloud` 等 TS 宿主 |
 | 双向 JSON-RPC 2.0 | `mote rpc`（stdio） | 进程内嵌入智能体、自定义审批/提问回调、实时 `audit` 事件流 |
-| 编辑器协议 | `mote acp`（stdio） | 编辑器集成（支持 `promptCapabilities.image=true`，单次最多 4 张 / 20 MiB） |
+| 编辑器协议 | `mote acp`（stdio） | 编辑器集成（完整 ACP v1，含 `loadSession`、`embeddedContext`、`image`、配置选项、历史回放与客户端 `fs/*`/`terminal/*` 能力封装；预留 v2 扩展位，高版本客户端协商回退至 v1） |
 
 关键客户端约定：
 - 回调安全默认：未提供 `on_approval` 或回调抛异常时客户端必须**安全拒绝审批**，避免服务端永久挂起。
