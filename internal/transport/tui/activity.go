@@ -42,7 +42,7 @@ func toolKindOf(name string) toolKind {
 		return toolKindSkill
 	case "update_plan", "update_steps", "update_focus":
 		return toolKindPlan
-	case "mcp_search_tools", "mcp_list_resources", "mcp_read_resource":
+	case "mcp_search_tools", "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts", "mcp_get_prompt":
 		return toolKindMcp
 	}
 	if strings.HasPrefix(n, "mcp__") {

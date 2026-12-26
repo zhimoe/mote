@@ -879,8 +879,14 @@ func runInspect(ctx context.Context, what string, args []string, stdout, stderr 
 	case "mcp":
 		for _, s := range rt.MCP.Status() {
 			extra := ""
+			if s.ResourceCount > 0 {
+				extra += fmt.Sprintf(" resources=%d", s.ResourceCount)
+			}
+			if s.PromptCount > 0 {
+				extra += fmt.Sprintf(" prompts=%d", s.PromptCount)
+			}
 			if s.OAuth {
-				extra = " oauth=true"
+				extra += " oauth=true"
 			}
 			if s.AuthRequired {
 				extra += " auth=required"

@@ -477,4 +477,17 @@ func TestOAuthRejectsStateResourceMismatchAndMissingRefresh(t *testing.T) {
 			t.Fatalf("token endpoint auth = %q", auth)
 		}
 	})
+	t.Run("query_params_normalize_oauth_resource", func(t *testing.T) {
+		m := newOAuthMock(t)
+		store := NewOAuthStore(t.TempDir(), t.TempDir())
+		cfg := oauthServerConfig(m)
+		cfg.URL = cfg.URL + "?tools=all&codemode=false"
+		cred, err := loginWithMock(t, m, store, cfg)
+		if err != nil {
+			t.Fatalf("login with query params failed: %v", err)
+		}
+		if cred.Resource != m.srv.URL+"/mcp" {
+			t.Fatalf("normalized resource = %q, want %q", cred.Resource, m.srv.URL+"/mcp")
+		}
+	})
 }

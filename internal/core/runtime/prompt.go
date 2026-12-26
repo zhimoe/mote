@@ -124,6 +124,11 @@ func (r *Runtime) buildSystemPromptParts() (stable, dynamic string) {
 			d.WriteString("\n<skills>\n" + skillSummary + "\n</skills>\n")
 		}
 	}
+	if r.MCP != nil {
+		if mcpInst := r.MCP.PromptInstructions(); mcpInst != "" {
+			d.WriteString("\n<mcp_instructions>\n" + mcpInst + "\n</mcp_instructions>\n")
+		}
+	}
 	dynamic = strings.TrimSpace(d.String())
 	return stable, dynamic
 }

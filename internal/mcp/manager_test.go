@@ -2,10 +2,13 @@ package mcp
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/zhimoe/mote/internal/config"
@@ -178,5 +181,241 @@ func TestMCPConcurrencySkipConfirmAndAutoDeferral(t *testing.T) {
 	}
 	if execOptIn.(tools.ConfirmationPolicy).SkipConfirmation() {
 		t.Fatal("unannotated/mutating MCP tool must NEVER set SkipConfirm=true even when require_confirmation=false")
+	}
+}
+
+func TestMCPLegacySSETransport(t *testing.T) {
+	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "legacy-sse", Version: "1.0"}, &mcpsdk.ServerOptions{
+		Instructions: "Prefer ping tool first.",
+	})
+	type pingIn struct {
+		Msg string `json:"msg"`
+	}
+	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+		Name:        "ping",
+		Description: "Echo ping over legacy SSE",
+		Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true},
+	}, func(_ context.Context, _ *mcpsdk.CallToolRequest, in pingIn) (*mcpsdk.CallToolResult, any, error) {
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "pong:" + in.Msg}},
+		}, nil, nil
+	})
+	sseHandler := mcpsdk.NewSSEHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
+	httpSrv := httptest.NewServer(sseHandler)
+	defer httpSrv.Close()
+
+	reg := tools.NewRegistry()
+	mgr := NewManager(reg, nil, map[string]config.MCPServerConfig{
+		"legacy": {Enabled: true, Transport: "sse", URL: httpSrv.URL},
+	})
+	defer mgr.Close()
+	statuses := mgr.ConnectAll(t.Context())
+	if len(statuses) != 1 || !statuses[0].Connected || statuses[0].ToolCount != 1 {
+		t.Fatalf("legacy SSE ConnectAll = %+v", statuses)
+	}
+	if !strings.Contains(mgr.PromptInstructions(), "Prefer ping tool first.") {
+		t.Fatalf("missing server instructions: %q", mgr.PromptInstructions())
+	}
+	tool, ok := reg.Get("mcp__legacy__ping")
+	if !ok {
+		t.Fatal("missing mcp__legacy__ping")
+	}
+	out, err := tool.Execute(t.Context(), map[string]any{"msg": "ok"})
+	if err != nil || out != "pong:ok" {
+		t.Fatalf("legacy SSE Execute = %q, err=%v", out, err)
+	}
+}
+
+func TestMCPResourcesPromptsStructuredAndDynamicListChanged(t *testing.T) {
+	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "full", Version: "2.0"}, &mcpsdk.ServerOptions{
+		Instructions: "Use guide prompt before edits.",
+	})
+	type emptyIn struct{}
+	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+		Name:        "get_weather_with_very_long_tool_name_exceeding_sixty_four_characters_limit",
+		Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true},
+	}, func(_ context.Context, _ *mcpsdk.CallToolRequest, _ emptyIn) (*mcpsdk.CallToolResult, any, error) {
+		return &mcpsdk.CallToolResult{
+			StructuredContent: map[string]any{"temp": 22, "city": "NYC"},
+		}, nil, nil
+	})
+	srv.AddResource(&mcpsdk.Resource{
+		URI:         "demo://docs/readme",
+		Name:        "README",
+		MIMEType:    "text/markdown",
+		Description: "Demo readme resource",
+	}, func(_ context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
+		return &mcpsdk.ReadResourceResult{
+			Contents: []*mcpsdk.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: "# Hello Resource"}},
+		}, nil
+	})
+	srv.AddPrompt(&mcpsdk.Prompt{
+		Name:        "review_pr",
+		Description: "Review a PR",
+		Arguments:   []*mcpsdk.PromptArgument{{Name: "repo", Required: true}},
+	}, func(_ context.Context, req *mcpsdk.GetPromptRequest) (*mcpsdk.GetPromptResult, error) {
+		return &mcpsdk.GetPromptResult{
+			Description: "PR review prompt",
+			Messages: []*mcpsdk.PromptMessage{{
+				Role:    "user",
+				Content: &mcpsdk.TextContent{Text: "Review repo " + req.Params.Arguments["repo"]},
+			}},
+		}, nil
+	})
+
+	httpSrv := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil))
+	defer httpSrv.Close()
+
+	reg := tools.NewRegistry()
+	mgr := NewManager(reg, nil, map[string]config.MCPServerConfig{
+		"demo": {Enabled: true, Transport: "http", URL: httpSrv.URL},
+	})
+	defer mgr.Close()
+	statuses := mgr.ConnectAll(t.Context())
+	if len(statuses) != 1 || !statuses[0].Connected || statuses[0].ResourceCount != 1 || statuses[0].PromptCount != 1 {
+		t.Fatalf("unexpected statuses: %+v", statuses)
+	}
+
+	// Verify >64-char tool name was capped to 64 chars and returns structuredContent.
+	active, _ := reg.ListNames()
+	var weatherName string
+	for _, n := range active {
+		if strings.HasPrefix(n, "mcp__demo__get_weather_") {
+			weatherName = n
+		}
+	}
+	if weatherName == "" || len(weatherName) > maxMCPToolNameLen {
+		t.Fatalf("invalid capped tool name %q (len=%d) in %v", weatherName, len(weatherName), active)
+	}
+	wt, _ := reg.Get(weatherName)
+	wOut, err := wt.Execute(t.Context(), map[string]any{})
+	if err != nil || !strings.Contains(wOut, `"city":"NYC"`) {
+		t.Fatalf("structuredContent tool output = %q, err=%v", wOut, err)
+	}
+
+	// Verify Resources helper tools.
+	listResTool, ok := reg.Get("mcp_list_resources")
+	if !ok {
+		t.Fatal("missing mcp_list_resources")
+	}
+	listResOut, err := listResTool.Execute(t.Context(), map[string]any{})
+	if err != nil || !strings.Contains(listResOut, "demo://docs/readme") {
+		t.Fatalf("mcp_list_resources = %q, err=%v", listResOut, err)
+	}
+	readResTool, _ := reg.Get("mcp_read_resource")
+	readResOut, err := readResTool.Execute(t.Context(), map[string]any{"uri": "demo://docs/readme"})
+	if err != nil || !strings.Contains(readResOut, "# Hello Resource") {
+		t.Fatalf("mcp_read_resource = %q, err=%v", readResOut, err)
+	}
+
+	// Verify Prompts helper tools.
+	listPromptTool, ok := reg.Get("mcp_list_prompts")
+	if !ok {
+		t.Fatal("missing mcp_list_prompts")
+	}
+	listPromptOut, err := listPromptTool.Execute(t.Context(), map[string]any{})
+	if err != nil || !strings.Contains(listPromptOut, "review_pr") {
+		t.Fatalf("mcp_list_prompts = %q, err=%v", listPromptOut, err)
+	}
+	getPromptTool, _ := reg.Get("mcp_get_prompt")
+	getPromptOut, err := getPromptTool.Execute(t.Context(), map[string]any{
+		"name":      "review_pr",
+		"arguments": map[string]any{"repo": "mote"},
+	})
+	if err != nil || !strings.Contains(getPromptOut, "Review repo mote") {
+		t.Fatalf("mcp_get_prompt = %q, err=%v", getPromptOut, err)
+	}
+
+	// Verify dynamic notifications/tools/list_changed adds a newly registered tool automatically.
+	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+		Name:        "dynamic_added",
+		Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true},
+	}, func(_ context.Context, _ *mcpsdk.CallToolRequest, _ emptyIn) (*mcpsdk.CallToolResult, any, error) {
+		return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "dynamic-ok"}}}, nil, nil
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, found := reg.Get("mcp__demo__dynamic_added"); found {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if _, found := reg.Get("mcp__demo__dynamic_added"); !found {
+		t.Fatal("expected notifications/tools/list_changed to register mcp__demo__dynamic_added")
+	}
+}
+
+func TestMCPPaginationAndHeaderEnvExpansion(t *testing.T) {
+	t.Setenv("MOTE_TEST_MCP_TOKEN", "secret-token-42")
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.UnmarshalRead(r.Body, &req)
+		if strings.HasPrefix(req.Method, "notifications/") {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var result any
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{
+				"protocolVersion": "2025-06-18",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "paged", "version": "1.0"},
+			}
+		case "tools/list":
+			cursor, _ := req.Params["cursor"].(string)
+			if cursor == "" {
+				result = map[string]any{
+					"tools":      []map[string]any{{"name": "page1_tool", "inputSchema": map[string]any{"type": "object"}}},
+					"nextCursor": "p2",
+				}
+			} else {
+				result = map[string]any{
+					"tools": []map[string]any{{"name": "page2_tool", "inputSchema": map[string]any{"type": "object"}}},
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			_ = json.MarshalWrite(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "not found"}})
+			return
+		}
+		_ = json.MarshalWrite(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	}))
+	defer srv.Close()
+
+	reg := tools.NewRegistry()
+	mgr := NewManager(reg, nil, map[string]config.MCPServerConfig{
+		"paged": {
+			Enabled:   true,
+			Transport: "http",
+			URL:       srv.URL,
+			Headers:   map[string]string{"Authorization": "Bearer ${MOTE_TEST_MCP_TOKEN}"},
+		},
+	})
+	defer mgr.Close()
+	st := mgr.ConnectAll(t.Context())
+	if len(st) != 1 || !st[0].Connected || st[0].ToolCount != 2 {
+		t.Fatalf("expected 2 paginated tools, got %+v", st)
+	}
+	if gotAuth != "Bearer secret-token-42" {
+		t.Fatalf("expected expanded Authorization header, got %q", gotAuth)
+	}
+	if _, ok := reg.Get("mcp__paged__page2_tool"); !ok {
+		t.Fatal("missing page2_tool from paginated tools/list")
 	}
 }

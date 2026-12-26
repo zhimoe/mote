@@ -153,6 +153,7 @@ func canonicalResource(raw string) (string, error) {
 	if u.User != nil {
 		return "", fmt.Errorf("MCP server URL must not contain credentials")
 	}
+	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String(), nil
 }
@@ -928,7 +929,7 @@ func newOAuthTransport(name string, cfg config.MCPServerConfig, store *OAuthStor
 	}
 	return &oauthTransport{
 		name: name, resource: resource, origin: originFromParsed(parsed), store: store,
-		headers: cfg.Headers, base: http.DefaultTransport,
+		headers: expandHeaders(cfg.Headers), base: http.DefaultTransport,
 		client: oauthHTTPClient(nil),
 	}, nil
 }
