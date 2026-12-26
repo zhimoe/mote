@@ -2,6 +2,8 @@ module github.com/zhimoe/mote
 
 go 1.27.0
 
+ignore sdk/typescript/node_modules
+
 require (
 	charm.land/bubbles/v2 v2.2.2
 	charm.land/bubbletea/v2 v2.3.0

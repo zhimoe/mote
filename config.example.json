@@ -8,7 +8,6 @@
       "base_url": "https://api.deepseek.com/v1",
       "model": "deepseek-flash",
       "api_key_env": "DEEPSEEK_API_KEY",
-      "reasoning_effort": "high",
       "max_tokens": 65536,
       "context_window": 1000000
     },
@@ -42,7 +41,10 @@
     "tool_result_budget_tokens": 0,
     "max_subagent_depth": 2,
     "max_parallel_agents": 4,
-    "max_parallel_tools": 8
+    "max_parallel_tools": 8,
+    "lsp": false,
+    "shell_snapshots": false,
+    "openapi_files": []
   },
   "permissions": {
     "mode": "auto",
@@ -59,10 +61,13 @@
   },
   "sandbox": {
     "mode": "workspace-write",
+    "require": true,
     "no_network": false
   },
   "web": {
     "fetch_enabled": true,
+    "fetch_max_bytes": 1048576,
+    "fetch_timeout_sec": 30,
     "search_provider": "duckduckgo",
     "browser_enabled": true,
     "browser_max_sessions": 8,

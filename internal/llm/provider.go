@@ -136,7 +136,7 @@ func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http
 		if f.Fallback != nil || f.Model == "" {
 			return nil, fmt.Errorf("invalid nested fallback")
 		}
-		secondary, err := NewProvider(*f, os.Getenv(f.APIKeyEnv), client)
+		secondary, err := NewProvider(*f, strings.TrimSpace(os.Getenv(f.APIKeyEnv)), client)
 		if err != nil {
 			return nil, err
 		}

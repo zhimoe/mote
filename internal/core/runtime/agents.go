@@ -180,6 +180,12 @@ func (r *Runtime) reserveIdle(id string) (func(), error) {
 	if r.background[id] != nil {
 		return nil, engine.ErrSessionBusy
 	}
+	r.goalMu.Lock()
+	goalBusy := r.goals[id] != nil && r.goals[id].state.Status == GoalRunning
+	r.goalMu.Unlock()
+	if goalBusy {
+		return nil, engine.ErrSessionBusy
+	}
 	return r.Engine.ReserveSession(id)
 }
 

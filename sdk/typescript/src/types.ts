@@ -472,6 +472,7 @@ export interface ModelInfo {
   context_window?: number;
   thinking_levels?: string[];
   prices_per_million?: JsonObject;
+  capabilities?: JsonObject;
 }
 
 export interface ProviderCatalogItem {

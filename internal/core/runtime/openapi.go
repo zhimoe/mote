@@ -56,6 +56,9 @@ func (r *Runtime) registerAPI(file string) error {
 	if err != nil {
 		return err
 	}
+	if !data.Exists {
+		return os.ErrNotExist
+	}
 	var doc apiDocument
 	if err := yaml.Unmarshal(data.Data, &doc); err != nil {
 		return err
@@ -64,7 +67,7 @@ func (r *Runtime) registerAPI(file string) error {
 		return errors.New("expected OpenAPI 3 with servers")
 	}
 	base, err := url.Parse(doc.Servers[0].URL)
-	if err != nil || base.Scheme != "https" && base.Scheme != "http" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || strings.ContainsAny(base.Host, "{}") {
+	if err != nil || base.Scheme != "https" && base.Scheme != "http" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || strings.ContainsAny(base.Host, "{}") || strings.ContainsAny(base.Path, "{}") {
 		return errors.New("invalid OpenAPI base URL")
 	}
 	for _, path := range slices.Sorted(maps.Keys(doc.Paths)) {
@@ -91,7 +94,9 @@ func (r *Runtime) registerAPI(file string) error {
 			continue
 		}
 		name := "api_" + op.ID
-		t := &tools.FuncTool{ToolName: name, Risk: protocol.RiskRead, IsTainted: true, IsEgress: true, ToolDesc: "GET " + base.Host + path + " " + op.Summary, ToolParams: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}, ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
+		// Inner web_fetch enforces egress/origin-scoped approval and SSRF; keep
+		// IsTainted so the stripped inner output is framed once cleanly.
+		t := &tools.FuncTool{ToolName: name, Risk: protocol.RiskRead, IsTainted: true, ToolDesc: "GET " + base.Host + path + " " + op.Summary, ToolParams: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}, ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
 			route := path
 			q := url.Values{}
 			for _, p := range params {

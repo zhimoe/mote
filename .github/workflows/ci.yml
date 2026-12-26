@@ -112,6 +112,15 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y bubblewrap util-linux
       - run: MOTE_REQUIRE_NATIVE=1 go test -count=1 -v ./internal/sandbox
 
+  native-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: MOTE_REQUIRE_NATIVE=1 go test -count=1 -v ./internal/sandbox
+
   sdk:
     runs-on: ubuntu-latest
     steps:

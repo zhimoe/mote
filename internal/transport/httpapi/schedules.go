@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/store"
 )
+
+const maxSchedulesPerSession = 64
 
 func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 	db, ok := s.rt.Store.(*store.SQLiteStore)
@@ -27,30 +30,54 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case "DELETE":
-		if db.RemoveSchedule(ctx, sid, r.PathValue("task")) != nil {
-			http.Error(w, "delete failed", 500)
+		if err := db.RemoveSchedule(ctx, sid, r.PathValue("task")); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "schedule not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete failed"})
 			return
 		}
 		w.WriteHeader(204)
 	case "GET":
 		jobs, err := db.Schedules(ctx, sid, time.Time{})
 		if err != nil {
-			http.Error(w, "list failed", 500)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "list failed"})
 			return
 		}
 		writeJSON(w, 200, jobs)
 	case "POST":
-		var j store.Schedule
-		if json.UnmarshalRead(http.MaxBytesReader(w, r.Body, 128<<10), &j, json.RejectUnknownMembers(true)) != nil || strings.TrimSpace(j.Prompt) == "" || j.Every != 0 && (j.Every < 60 || j.Every > 31536000) || j.At.IsZero() && j.Watch == "" {
-			http.Error(w, "provide prompt and at or watch; every_sec must be 60..31536000", 400)
+		existing, err := db.Schedules(ctx, sid, time.Time{})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "list failed"})
 			return
 		}
-		j.ID = uuid.New().String()
-		j.SessionID = sid
+		if len(existing) >= maxSchedulesPerSession {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many schedules in session"})
+			return
+		}
+		var in struct {
+			Prompt string    `json:"prompt"`
+			At     time.Time `json:"at"`
+			Every  int       `json:"every_sec"`
+			Watch  string    `json:"watch"`
+		}
+		if json.UnmarshalRead(http.MaxBytesReader(w, r.Body, 128<<10), &in, json.RejectUnknownMembers(true)) != nil || strings.TrimSpace(in.Prompt) == "" || in.Every != 0 && (in.Every < 60 || in.Every > 31536000) || in.At.IsZero() && in.Watch == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide prompt and at or watch; every_sec must be 60..31536000"})
+			return
+		}
+		j := store.Schedule{
+			ID:        uuid.New().String(),
+			SessionID: sid,
+			Prompt:    in.Prompt,
+			At:        in.At,
+			Every:     in.Every,
+			Watch:     in.Watch,
+		}
 		if j.Watch != "" {
 			j.Stamp, err = s.rt.WatchStamp(sid, j.Watch)
 			if err != nil {
-				http.Error(w, "invalid watch file", 400)
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid watch file"})
 				return
 			}
 			if j.At.IsZero() {
@@ -58,7 +85,7 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err := db.AddSchedule(ctx, j); err != nil {
-			http.Error(w, "save failed", 500)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "save failed"})
 			return
 		}
 		writeJSON(w, 201, j)
@@ -88,8 +115,17 @@ func (s *Server) dispatchDue(db *store.SQLiteStore, now time.Time) {
 		}
 		if j.Watch != "" {
 			stamp, err := s.rt.WatchStamp(j.SessionID, j.Watch)
-			if err != nil || stamp == j.Stamp {
-				_ = db.AdvanceSchedule(ctx, j, now.Add(5*time.Second))
+			if err != nil {
+				s.logger.Warn("watch schedule failed", "id", j.ID, "session_id", j.SessionID, "watch", j.Watch, "error", err)
+				if advErr := db.AdvanceSchedule(ctx, j, now.Add(15*time.Second)); advErr != nil {
+					s.logger.Warn("advance failed watch schedule", "id", j.ID, "error", advErr)
+				}
+				continue
+			}
+			if stamp == j.Stamp {
+				if advErr := db.AdvanceSchedule(ctx, j, now.Add(5*time.Second)); advErr != nil {
+					s.logger.Warn("advance unchanged watch schedule", "id", j.ID, "error", advErr)
+				}
 				continue
 			}
 			j.Stamp = stamp
@@ -97,6 +133,12 @@ func (s *Server) dispatchDue(db *store.SQLiteStore, now time.Time) {
 		// A crash between durable enqueue and advancement reuses the same key.
 		_, _, err := s.startTurn(ctx, store.Job{Run: protocol.TurnRun{SessionID: j.SessionID}, Key: fmt.Sprintf("schedule/%s/%d", j.ID, j.At.UnixMilli()), Prompt: j.Prompt, AllowQueue: true}, false)
 		if err != nil {
+			s.logger.Warn("dispatch schedule failed", "id", j.ID, "session_id", j.SessionID, "error", err)
+			if errors.Is(err, store.ErrNotFound) {
+				_ = db.RemoveSchedule(ctx, j.SessionID, j.ID)
+			} else if advErr := db.AdvanceSchedule(ctx, j, now.Add(30*time.Second)); advErr != nil {
+				s.logger.Warn("backoff schedule failed", "id", j.ID, "error", advErr)
+			}
 			continue
 		}
 		var next time.Time

@@ -685,16 +685,17 @@ func (c *Config) Validate() error {
 	}
 	c.Permissions.Mode = mode
 	for name, p := range c.Profiles {
-		if f := p.Fallback; f != nil && (f.Model == "" || f.Fallback != nil || (!f.Keyless() && f.APIKeyEnv == "")) {
-			return fmt.Errorf("profile %q needs one fallback with model and separate api_key_env or keyless endpoint", name)
+		if err := validateProviderProfile(name, &p); err != nil {
+			return err
 		}
-		if v := p.Prices; v != nil && min(v.Input, v.Output, v.CacheRead, v.CacheWrite) < 0 {
-			return fmt.Errorf("negative token price in profile %q", name)
+		if f := p.Fallback; f != nil {
+			if f.Model == "" || f.Fallback != nil || (!f.Keyless() && f.APIKeyEnv == "") {
+				return fmt.Errorf("profile %q needs one fallback with model and separate api_key_env or keyless endpoint", name)
+			}
+			if err := validateProviderProfile(name+".fallback", f); err != nil {
+				return err
+			}
 		}
-		if p.ThinkingBudget != 0 && (p.ThinkingBudget < 1024 || p.ThinkingBudget >= cmp.Or(p.MaxTokens, 32768)) {
-			return fmt.Errorf("invalid thinking_budget in %q", name)
-		}
-		p.ReasoningEffort = ClampThinkingLevel(p.Provider, p.Model, p.ReasoningEffort)
 		c.Profiles[name] = p
 	}
 	switch c.Sandbox.Mode {
@@ -832,12 +833,43 @@ func (c *Config) ActiveProfile(providerName string) (string, ProviderProfile) {
 			ContextWindow: 128000,
 		}
 	}
+	switch ProviderType(name) {
+	case ProviderResponses:
+		return name, ProviderProfile{
+			Provider:      ProviderResponses,
+			BaseURL:       "https://api.openai.com/v1",
+			Model:         "gpt-4.1",
+			APIKeyEnv:     "OPENAI_API_KEY",
+			MaxTokens:     32768,
+			ContextWindow: 128000,
+		}
+	case ProviderGemini:
+		return name, ProviderProfile{
+			Provider:      ProviderGemini,
+			BaseURL:       "https://generativelanguage.googleapis.com/v1beta",
+			Model:         "gemini-2.5-pro",
+			APIKeyEnv:     "GEMINI_API_KEY",
+			MaxTokens:     32768,
+			ContextWindow: 1000000,
+		}
+	}
 	return name, ProviderProfile{
 		Provider:      ProviderOpenAI,
 		Model:         name,
 		MaxTokens:     32768,
 		ContextWindow: 128000,
 	}
+}
+
+func validateProviderProfile(name string, p *ProviderProfile) error {
+	if v := p.Prices; v != nil && min(v.Input, v.Output, v.CacheRead, v.CacheWrite) < 0 {
+		return fmt.Errorf("negative token price in profile %q", name)
+	}
+	if p.ThinkingBudget != 0 && (p.ThinkingBudget < 1024 || p.ThinkingBudget >= cmp.Or(p.MaxTokens, 32768)) {
+		return fmt.Errorf("invalid thinking_budget in %q", name)
+	}
+	p.ReasoningEffort = ClampThinkingLevel(p.Provider, p.Model, p.ReasoningEffort)
+	return nil
 }
 
 // ExpandHome replaces a leading "~/" or "~\" with the user's home directory.

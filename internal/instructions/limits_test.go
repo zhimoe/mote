@@ -49,3 +49,24 @@ func TestScopedOverride(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+func TestInstructionRejectsInWorkspaceSymlink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("SECRET_KEY=super-secret-value"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".env", filepath.Join(dir, "AGENTS.md")); err != nil {
+		t.Skip(err)
+	}
+	if got := LoadProjectInstructions(dir); strings.Contains(got, "SECRET_KEY") {
+		t.Fatalf("LoadProjectInstructions followed in-workspace symlink: %q", got)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", ".env"), filepath.Join(dir, "sub", "AGENTS.md")); err != nil {
+		t.Skip(err)
+	}
+	if got := Scoped(dir, "sub/file.go"); strings.Contains(got, "SECRET_KEY") {
+		t.Fatalf("Scoped followed in-workspace symlink: %q", got)
+	}
+}

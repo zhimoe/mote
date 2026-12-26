@@ -233,7 +233,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	}
 	userMessageID := uuid.New().String()
 	if e.plugins != nil {
-		data := map[string]any{"session_id": in.SessionID, "turn_id": in.TurnID}
+		data := map[string]any{"session_id": sess.ID, "turn_id": turnID}
 		e.plugins.RunHooks(turnCtx, "turn_start", data)
 		defer func() { e.plugins.RunHooks(context.WithoutCancel(turnCtx), "turn_end", data) }()
 		if in.Depth > 0 {
@@ -604,6 +604,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		toolCorrection = nil
 		continuation = nil
 		loopNudge = nil
+		overflowStage = 0
 
 		previousInput = resp.Usage.InputTokens
 		if resp.Usage.InputTokens > 0 && estimate > 0 {
@@ -763,7 +764,8 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			// Semantic oscillation guard: detect repeated error fingerprints or
 			// repeated edits to the same file without any passing check.
 			if tr.IsError {
-				if fp := errorFingerprint(tr.Name, tr.Content); fp != "" {
+				cmdArg, _ := resp.ToolCalls[i].Arguments["command"].(string)
+				if fp := errorFingerprint(tr.Name, cmdArg, tr.Content); fp != "" {
 					errFingerprints[fp]++
 					if errFingerprints[fp] >= 5 {
 						loopStopped = true
@@ -777,10 +779,11 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 					}
 				}
 			} else {
+				clear(errFingerprints)
 				switch tr.Name {
 				case "run_command", "bash", "shell":
 					clear(hotEdits)
-				case "edit_file", "write_file", "apply_patch":
+				case "edit_file", "write_file":
 					if p, ok := resp.ToolCalls[i].Arguments["path"].(string); ok && strings.TrimSpace(p) != "" {
 						hotEdits[p]++
 						if hotEdits[p] >= 5 && !semanticNudgeSent {
@@ -924,16 +927,44 @@ func isTruncatedToolArgsErr(err error) bool {
 		strings.Contains(msg, "truncated")
 }
 
-func errorFingerprint(toolName, content string) string {
+func errorFingerprint(toolName, command, content string) string {
+	var fallback string
 	for line := range strings.SplitSeq(content, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		if len(line) > 120 {
-			line = line[:120]
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "command failed (") {
+			if fallback == "" {
+				fallback = lower
+			}
+			continue
 		}
-		return strings.ToLower(strings.TrimSpace(toolName)) + "|" + strings.ToLower(line)
+		if len(lower) > 120 {
+			lower = lower[:120]
+		}
+		prefix := strings.ToLower(strings.TrimSpace(toolName))
+		if c := strings.TrimSpace(command); c != "" {
+			if len(c) > 60 {
+				c = c[:60]
+			}
+			prefix += "|" + strings.ToLower(c)
+		}
+		return prefix + "|" + lower
+	}
+	if fallback != "" {
+		if len(fallback) > 120 {
+			fallback = fallback[:120]
+		}
+		prefix := strings.ToLower(strings.TrimSpace(toolName))
+		if c := strings.TrimSpace(command); c != "" {
+			if len(c) > 60 {
+				c = c[:60]
+			}
+			prefix += "|" + strings.ToLower(c)
+		}
+		return prefix + "|" + fallback
 	}
 	return ""
 }

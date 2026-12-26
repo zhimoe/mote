@@ -66,7 +66,7 @@ type GoalSpec struct {
     Goal            string   // 用户原始目标（永不压缩失真）
     VerifyCommand   string   // 可选：验收命令，如 "go test ./..."
     MaxCycles       int      // 默认 8，上限 30
-    MaxStepsPerTurn int      // 默认 50
+    MaxStepsPerTurn int      // 默认 max(MaxTurns, 120)
     MaxCostUSD      float64  // 可选：目标总费用预算（<=0 沿用全局配置）
     NoProgressLimit int      // 连续无进展熔断次数，默认 2
     ApprovalMode    string   // 可选：默认沿用当前会话模式
@@ -77,7 +77,7 @@ type GoalSpec struct {
 ```
 
 `GoalState`（按 `sessionID` 挂载在 `Runtime` 上，并发安全，支持查询与取消）：
-- `ID`, `SessionID`, `Goal`, `VerifyCommand`, `Status`（`running` / `completed` / `blocked` / `cancelled` / `budget_exceeded` / `max_cycles`）
+- `ID`, `SessionID`, `Goal`, `VerifyCommand`, `Status`（`running` / `completed` / `blocked` / `cancelled` / `budget_exceeded` / `max_cycles` / `interrupted`）
 - `Cycle`, `MaxCycles`, `TotalSteps`, `TotalToolCalls`, `TotalCostUSD`
 - `Milestones []string`（每个 cycle 完成的简明记录，最多保留 12 条）
 - `DeadEnds []string`（验证失败或循环中断的错误摘要，最多保留 6 条，防止下轮重踩）
@@ -113,7 +113,7 @@ Cycle 1..MaxCycles:
         - 退出码 == 0 且无未完成步骤 → status = completed，退出循环；
         - 退出码 != 0 → 记录失败摘要到 `DeadEnds`，回灌输出进入下一 cycle；
      c. 若未配置 `VerifyCommand`：
-        - 若模型自然完成（`end_turn`）且无未完成 plan 步骤且本轮不是 `max_turns` / `loop_detected` 截断 → status = completed；
+        - 若模型自然完成（`end_turn` / `stop` / `stop_sequence`）且无未完成 plan 步骤且本轮不是 `max_turns` / `loop_detected` 截断 → status = completed；
         - 若因 `max_turns` 截断或仍有未完成 plan 步骤 → 自动续跑下一 cycle。
 ```
 

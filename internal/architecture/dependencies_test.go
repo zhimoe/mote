@@ -276,9 +276,23 @@ func TestImportBoundaries(t *testing.T) {
 
 // Keep hard layering constraints independent of edits to the allowlist.
 func TestLayerPolicy(t *testing.T) {
-	for _, leaf := range []string{"internal/protocol", "internal/config"} {
+	for _, leaf := range []string{
+		"internal/protocol",
+		"internal/config",
+		"internal/runtimeenv",
+		"internal/diff",
+		"internal/proc",
+		"internal/clipboard",
+		"internal/version",
+		"internal/workspace",
+	} {
 		if len(dependencies[leaf]) != 0 {
 			t.Errorf("%s must remain a leaf", leaf)
+		}
+	}
+	for _, dep := range dependencies["internal/llm"] {
+		if dep != "internal/config" && dep != "internal/protocol" {
+			t.Errorf("internal/llm may only depend on config and protocol, got %s", dep)
 		}
 	}
 	for pkg, deps := range dependencies {
@@ -294,6 +308,8 @@ func TestLayerPolicy(t *testing.T) {
 				t.Errorf("%s must remain a capability leaf, imports %s", pkg, dep)
 			case pkg == "internal/core/engine" && (strings.HasPrefix(dep, "internal/tools/") || dep == "internal/core/runtime"):
 				t.Errorf("engine must not import %s", dep)
+			case pkg == "internal/core/runtime" && (strings.HasPrefix(dep, "platform/") || strings.HasPrefix(dep, "cmd/") || dep == "internal/cli"):
+				t.Errorf("runtime must not import %s", dep)
 			case pkg == "platform/gateway" && dep != "internal/protocol":
 				t.Errorf("gateway must not depend on %s", dep)
 			}

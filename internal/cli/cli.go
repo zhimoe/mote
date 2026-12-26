@@ -146,7 +146,7 @@ func isHeadlessInvocation(args []string) bool {
 		}
 		key, _, _ := strings.Cut(arg, "=")
 		switch key {
-		case "-p", "--print", "-print", "--goal", "--verify",
+		case "-p", "--print", "-print", "--goal", "-goal", "--verify", "-verify",
 			"--prompt", "-prompt",
 			"--json", "-json",
 			"--image", "-image",
@@ -368,6 +368,8 @@ Flags:
   --no-mcp                 Disable MCP servers
   --trust                  Trust project-local .mote config/plugins
   --session ID             Session ID
+  --goal                   Run autonomous multi-cycle goal mode
+  --verify CMD             Verification command for goal mode (or "auto")
   --image FILE             Attach a workspace PNG/JPEG/GIF/WebP (repeatable, max 4)
   --json                   Alias for --output-format json
   --output-format FORMAT   text | json | stream-json

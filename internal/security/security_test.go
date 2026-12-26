@@ -326,3 +326,31 @@ func TestShellDenyBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactorTypedMapSliceAndProxyUserinfo(t *testing.T) {
+	r := NewRedactor("my-top-secret-value")
+	in := map[string]any{
+		"content": []map[string]any{
+			{
+				"type": "content",
+				"content": map[string]any{
+					"type": "text",
+					"text": "API=my-top-secret-value PROXY=http://alice:hunter2@proxy.local:8080",
+				},
+			},
+		},
+	}
+	out := r.RedactMap(in)
+	items, ok := out["content"].([]map[string]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("unexpected redacted content: %#v", out["content"])
+	}
+	inner, _ := items[0]["content"].(map[string]any)
+	got, _ := inner["text"].(string)
+	if strings.Contains(got, "my-top-secret-value") || strings.Contains(got, "hunter2") {
+		t.Fatalf("expected secret and proxy password redacted, got %q", got)
+	}
+	if !strings.Contains(got, "http://alice:[REDACTED]@proxy.local:8080") {
+		t.Fatalf("expected proxy userinfo redacted cleanly, got %q", got)
+	}
+}

@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
 )
 
 // ErrClientCapabilityUnsupported is returned when an agent attempts to call a
@@ -74,10 +78,26 @@ func parsePermissionOutcome(result any) PermissionOutcome {
 	return PermissionOutcome{Outcome: "cancelled"}
 }
 
+func validateClientFilePath(path string) error {
+	if !filepath.IsAbs(path) {
+		return invalidParams("path must be absolute")
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(path))
+	for seg := range strings.SplitSeq(cleaned, "/") {
+		if seg == ".git" {
+			return invalidParams("access to .git metadata is not permitted")
+		}
+	}
+	return nil
+}
+
 // ReadTextFile invokes the optional ACP v1 client method `fs/read_text_file`.
 func (s *Server) ReadTextFile(ctx context.Context, sessionID, path string, line, limit int) (string, error) {
 	if !s.ClientCapabilities().FS.ReadTextFile {
 		return "", fmt.Errorf("%w: fs.readTextFile", ErrClientCapabilityUnsupported)
+	}
+	if err := validateClientFilePath(path); err != nil {
+		return "", err
 	}
 	params := map[string]any{
 		"sessionId": sessionID,
@@ -96,8 +116,14 @@ func (s *Server) ReadTextFile(ctx context.Context, sessionID, path string, line,
 	if resp.Error != nil {
 		return "", &acpError{Code: resp.Error.Code, Message: resp.Error.Message, Data: resp.Error.Data}
 	}
-	m, _ := resp.Result.(map[string]any)
-	content, _ := m["content"].(string)
+	m, ok := resp.Result.(map[string]any)
+	if !ok {
+		return "", errors.New("fs/read_text_file returned malformed result")
+	}
+	content, ok := m["content"].(string)
+	if !ok {
+		return "", errors.New("fs/read_text_file result missing content")
+	}
 	return content, nil
 }
 
@@ -105,6 +131,9 @@ func (s *Server) ReadTextFile(ctx context.Context, sessionID, path string, line,
 func (s *Server) WriteTextFile(ctx context.Context, sessionID, path, content string) error {
 	if !s.ClientCapabilities().FS.WriteTextFile {
 		return fmt.Errorf("%w: fs.writeTextFile", ErrClientCapabilityUnsupported)
+	}
+	if err := validateClientFilePath(path); err != nil {
+		return err
 	}
 	resp, err := s.callClient(ctx, "fs/write_text_file", map[string]any{
 		"sessionId": sessionID,
@@ -125,6 +154,12 @@ func (s *Server) CreateTerminal(ctx context.Context, req TerminalCreateRequest) 
 	if !s.ClientCapabilities().Terminal {
 		return "", fmt.Errorf("%w: terminal", ErrClientCapabilityUnsupported)
 	}
+	if strings.TrimSpace(req.Command) == "" {
+		return "", invalidParams("terminal command is required")
+	}
+	if req.CWD != "" && !filepath.IsAbs(req.CWD) {
+		return "", invalidParams("terminal cwd must be absolute")
+	}
 	params := map[string]any{
 		"sessionId": req.SessionID,
 		"command":   req.Command,
@@ -134,8 +169,8 @@ func (s *Server) CreateTerminal(ctx context.Context, req TerminalCreateRequest) 
 	}
 	if len(req.Env) > 0 {
 		envList := make([]map[string]string, 0, len(req.Env))
-		for k, v := range req.Env {
-			envList = append(envList, map[string]string{"name": k, "value": v})
+		for _, k := range slices.Sorted(maps.Keys(req.Env)) {
+			envList = append(envList, map[string]string{"name": k, "value": req.Env[k]})
 		}
 		params["env"] = envList
 	}
@@ -201,7 +236,10 @@ func (s *Server) WaitForTerminalExit(ctx context.Context, sessionID, terminalID 
 	if resp.Error != nil {
 		return TerminalExitStatus{}, &acpError{Code: resp.Error.Code, Message: resp.Error.Message, Data: resp.Error.Data}
 	}
-	m, _ := resp.Result.(map[string]any)
+	m, ok := resp.Result.(map[string]any)
+	if !ok {
+		return TerminalExitStatus{}, errors.New("terminal/wait_for_exit returned malformed result")
+	}
 	return *parseTerminalExitStatus(m), nil
 }
 

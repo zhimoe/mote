@@ -283,10 +283,19 @@ class MoteHTTPClient:
     def rewind(self, session_id: str, message_id: str) -> dict[str, Any]:
         return self._request("POST", _session_path(session_id, "rewind"), {"message_id": message_id})
 
-    def start_goal(self, session_id: str, goal: str, verify: str = "", max_cycles: int = 8) -> dict[str, Any]:
-        return self._request(
-            "POST", _session_path(session_id, "goal"), {"goal": goal, "verify": verify, "max_cycles": max_cycles}
-        )
+    def start_goal(
+        self,
+        session_id: str,
+        goal: str,
+        verify: str = "",
+        max_cycles: int = 8,
+        *,
+        max_cost_usd: float = 0.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"goal": goal, "verify": verify, "max_cycles": max_cycles}
+        if max_cost_usd > 0:
+            payload["max_cost_usd"] = max_cost_usd
+        return self._request("POST", _session_path(session_id, "goal"), payload)
 
     def goal_status(self, session_id: str) -> dict[str, Any]:
         return self._request("GET", _session_path(session_id, "goal"))
@@ -845,10 +854,46 @@ class MoteSubprocessClient:
     def session_events(self, session_id: str, from_seq: int = 0) -> dict[str, Any]:
         return self.call("session.events", {"session_id": session_id, "from_seq": from_seq})
 
-    def run_goal(self, session_id: str, goal: str, verify: str = "", max_cycles: int = 8) -> dict[str, Any]:
-        return self.call(
-            "goal.run", {"session_id": session_id, "goal": goal, "verify": verify, "max_cycles": max_cycles}
-        )
+    def run_goal(
+        self,
+        session_id: str,
+        goal: str,
+        verify: str = "",
+        max_cycles: int = 8,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_approval: Callable[[dict[str, Any]], Any] | None = None,
+        on_ask: Callable[[dict[str, Any]], Any] | None = None,
+        timeout: float = 3600.0,
+    ) -> dict[str, Any]:
+        def forward(event: dict[str, Any]) -> None:
+            if on_event is not None and event.get("session_id") == session_id:
+                on_event(event)
+
+        with self._callback_lock:
+            previous = self._session_callbacks.get(session_id)
+            if on_approval is not None or on_ask is not None:
+                self._session_callbacks[session_id] = (
+                    on_approval if on_approval is not None else self._on_approval,
+                    on_ask if on_ask is not None else self._on_ask,
+                )
+        if on_event is not None:
+            self._event_callbacks.append(forward)
+        try:
+            return self.call(
+                "goal.run",
+                {"session_id": session_id, "goal": goal, "verify": verify, "max_cycles": max_cycles},
+                timeout=timeout,
+            )
+        finally:
+            if on_event is not None:
+                self._event_callbacks.remove(forward)
+            with self._callback_lock:
+                if on_approval is not None or on_ask is not None:
+                    if previous is None:
+                        self._session_callbacks.pop(session_id, None)
+                    else:
+                        self._session_callbacks[session_id] = previous
 
     def goal_status(self, session_id: str) -> dict[str, Any]:
         return self.call("goal.status", {"session_id": session_id})

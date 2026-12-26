@@ -374,18 +374,41 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCMessage) {
 		reply(map[string]any{"events": events, "last_seq": lastSeq, "resync_required": resync}, nil)
 
 	case "goal.status":
-		st, ok := s.rt.GoalStatus(str("session_id"))
+		sid := str("session_id")
+		if sid == "" {
+			reply(nil, errors.New("session_id required"))
+			return
+		}
+		if _, err := s.rt.Store.GetSession(ctx, sid); err != nil {
+			reply(nil, err)
+			return
+		}
+		st, ok := s.rt.GoalStatus(sid)
 		if !ok {
 			reply(nil, errors.New("no goal"))
 			return
 		}
 		reply(st, nil)
 	case "goal.stop":
-		reply(map[string]any{"stopped": s.rt.StopGoal(str("session_id"))}, nil)
+		sid := str("session_id")
+		if sid == "" {
+			reply(nil, errors.New("session_id required"))
+			return
+		}
+		if _, err := s.rt.Store.GetSession(ctx, sid); err != nil {
+			reply(nil, err)
+			return
+		}
+		reply(map[string]any{"stopped": s.rt.StopGoal(sid)}, nil)
 	case "goal.run":
 		sid := str("session_id")
 		if sid == "" {
 			reply(nil, errors.New("session_id required"))
+			return
+		}
+		maxCycles := intParam("max_cycles")
+		if maxCycles < 0 {
+			reply(nil, errors.New("max_cycles must be >= 0"))
 			return
 		}
 		if sess, err := s.rt.Store.GetSession(ctx, sid); err != nil || sess.AgentProfile != "" {
@@ -404,15 +427,19 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCMessage) {
 		}
 		broker.SetTurnLocked(id, cancel)
 		broker.Unlock()
+		defer func() {
+			broker.Lock()
+			if broker.ActiveTurnLocked() == id {
+				broker.ClearTurnLocked()
+			}
+			broker.Unlock()
+		}()
 		approval, ask := s.interactionHooks(sid, id, broker)
-		st, err := s.rt.RunGoal(runCtx, runtime.GoalSpec{ApprovalHook: approval, AskHook: ask, SessionID: sid, Goal: str("goal"), VerifyCommand: str("verify"), MaxCycles: intParam("max_cycles")}, func(ev protocol.Event) {
+		st, err := s.rt.RunGoal(runCtx, runtime.GoalSpec{ApprovalHook: approval, AskHook: ask, SessionID: sid, Goal: str("goal"), VerifyCommand: str("verify"), MaxCycles: maxCycles}, func(ev protocol.Event) {
 			if ev.Type != protocol.EventApprovalRequired && ev.Type != protocol.EventApprovalResolved {
 				s.publishEvent(sid, ev)
 			}
 		})
-		broker.Lock()
-		broker.ClearTurnLocked()
-		broker.Unlock()
 		reply(st, err)
 	case "turn.run":
 		sid := str("session_id")

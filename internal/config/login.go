@@ -186,7 +186,7 @@ func ClampThinkingLevel(kind ProviderType, model, level string) string {
 	levels := ThinkingLevelsFor(kind, model)
 	if len(levels) == 0 {
 		switch kind {
-		case ProviderDeepSeek, ProviderOpenAI, ProviderAnthropic:
+		case ProviderDeepSeek, ProviderOpenAI, ProviderAnthropic, ProviderResponses, ProviderGemini:
 			return ""
 		default:
 			// Custom OpenAI-compatible endpoints may expose their own

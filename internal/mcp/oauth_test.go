@@ -490,4 +490,24 @@ func TestOAuthRejectsStateResourceMismatchAndMissingRefresh(t *testing.T) {
 			t.Fatalf("normalized resource = %q, want %q", cred.Resource, m.srv.URL+"/mcp")
 		}
 	})
+	t.Run("rejects_ssrf_oauth_endpoints_for_remote_resource", func(t *testing.T) {
+		if err := validateOAuthEndpointURL("http://169.254.169.254/latest/meta-data", false); err == nil {
+			t.Fatal("expected IMDS endpoint rejected")
+		}
+		if err := validateOAuthEndpointURL("http://127.0.0.1:8080/token", false); err == nil {
+			t.Fatal("expected loopback HTTP endpoint rejected for remote resource")
+		}
+		if err := validateOAuthEndpointURL("https://10.0.0.1/token", false); err == nil {
+			t.Fatal("expected private IP endpoint rejected for remote resource")
+		}
+		if _, err := requestOAuthToken(t.Context(), oauthHTTPClient(nil), "http://169.254.169.254/token", "cid", "", "none", url.Values{}, false); err == nil {
+			t.Fatal("expected requestOAuthToken to reject IMDS endpoint")
+		}
+		if err := revokeOAuthToken(t.Context(), oauthHTTPClient(nil), OAuthCredential{
+			Resource:           "https://mcp.example.com/api",
+			RevocationEndpoint: "http://127.0.0.1:8080/revoke",
+		}, "tok", "access_token"); err == nil {
+			t.Fatal("expected revokeOAuthToken to reject loopback HTTP for remote resource")
+		}
+	})
 }

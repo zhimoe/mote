@@ -103,8 +103,11 @@ func (h *v1Handler) Handle(ctx context.Context, req rpcFrame) {
 			s.replyError(req.ID, err)
 			return
 		}
-		mcpServers, err := parseMCPServers(p["mcpServers"])
-		if err != nil {
+		if cwd != "" && s.rt != nil && s.rt.Config.Workspace != "" && canonicalCWD(cwd) != canonicalCWD(s.rt.Config.Workspace) {
+			s.replyError(req.ID, invalidParams("cwd must match server workspace"))
+			return
+		}
+		if _, err := parseMCPServers(p["mcpServers"]); err != nil {
 			s.replyError(req.ID, err)
 			return
 		}
@@ -114,7 +117,7 @@ func (h *v1Handler) Handle(ctx context.Context, req rpcFrame) {
 			s.replyError(req.ID, err)
 			return
 		}
-		s.setSessionMeta(sess.ID, cmp.Or(cwd, s.sessionCWDFor(sess.ID), sess.Workspace), mcpServers)
+		s.setSessionMeta(sess.ID, cmp.Or(cwd, s.sessionCWDFor(sess.ID), sess.Workspace))
 		s.replyResult(req.ID, map[string]any{
 			"sessionId":     sess.ID,
 			"modes":         h.sessionModeState(sess.ID),
@@ -171,7 +174,12 @@ func (h *v1Handler) Handle(ctx context.Context, req rpcFrame) {
 		h.handleSessionPrompt(ctx, req)
 
 	case "_mote/audit":
-		audits, err := s.rt.Store.ListAudit(ctx, cmp.Or(str("sessionId"), str("session_id")), 100)
+		sid := cmp.Or(str("sessionId"), str("session_id"))
+		if sid == "" {
+			s.replyError(req.ID, invalidParams("sessionId is required"))
+			return
+		}
+		audits, err := s.rt.Store.ListAudit(ctx, sid, 100)
 		if err != nil {
 			s.replyError(req.ID, err)
 			return
@@ -179,7 +187,13 @@ func (h *v1Handler) Handle(ctx context.Context, req rpcFrame) {
 		s.replyResult(req.ID, map[string]any{"audit_events": audits})
 
 	case "_mote/rewind":
-		n, err := s.rt.Engine.Rewind(ctx, cmp.Or(str("sessionId"), str("session_id")), cmp.Or(str("messageId"), str("message_id")))
+		sid := cmp.Or(str("sessionId"), str("session_id"))
+		mid := cmp.Or(str("messageId"), str("message_id"))
+		if sid == "" || mid == "" {
+			s.replyError(req.ID, invalidParams("sessionId and messageId are required"))
+			return
+		}
+		n, err := s.rt.Engine.Rewind(ctx, sid, mid)
 		if err != nil {
 			s.replyError(req.ID, err)
 			return
@@ -264,8 +278,11 @@ func (h *v1Handler) handleSessionLoad(ctx context.Context, req rpcFrame, replayH
 		s.replyError(req.ID, err)
 		return
 	}
-	mcpServers, err := parseMCPServers(p["mcpServers"])
-	if err != nil {
+	if cwd != "" && s.rt != nil && s.rt.Config.Workspace != "" && canonicalCWD(cwd) != canonicalCWD(s.rt.Config.Workspace) {
+		s.replyError(req.ID, invalidParams("cwd must match server workspace"))
+		return
+	}
+	if _, err := parseMCPServers(p["mcpServers"]); err != nil {
 		s.replyError(req.ID, err)
 		return
 	}
@@ -279,7 +296,7 @@ func (h *v1Handler) handleSessionLoad(ctx context.Context, req rpcFrame, replayH
 		s.replyError(req.ID, err)
 		return
 	}
-	s.setSessionMeta(sess.ID, cmp.Or(cwd, s.sessionCWDFor(sess.ID), sess.Workspace), mcpServers)
+	s.setSessionMeta(sess.ID, cmp.Or(cwd, s.sessionCWDFor(sess.ID), sess.Workspace))
 
 	if replayHistory {
 		h.replayHistory(sess.ID, sess, msgs)
@@ -444,8 +461,6 @@ func (h *v1Handler) handleSessionPrompt(ctx context.Context, req rpcFrame) {
 
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s.registerSessionCancel(sid, cancel)
-	defer s.clearSessionCancel(sid)
 
 	approvalHook := protocol.ApprovalHookFunc(func(aCtx context.Context, aReq protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
 		toolCall := map[string]any{
@@ -509,6 +524,8 @@ func (h *v1Handler) handleSessionPrompt(ctx context.Context, req rpcFrame) {
 		return
 	}
 	defer s.rt.FinishTurn(sid, decision.TurnID)
+	s.registerSessionCancel(sid, decision.TurnID, cancel)
+	defer s.clearSessionCancel(sid, decision.TurnID)
 	s.rt.AttachTurnCancel(sid, decision.TurnID, cancel)
 
 	trace, err := s.rt.RunTurn(turnCtx, engine.TurnInput{

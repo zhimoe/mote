@@ -55,5 +55,6 @@ Package dependencies flow strictly downward and are enforced by [dependencies_te
 | [docs/pitfalls.md](docs/pitfalls.md) | Hard-won bugs, security/sandbox boundaries, LLM/SQLite/gateway/TUI invariants |
 | [docs/architecture.md](docs/architecture.md) | Layering, dependency rules, event envelope contract |
 | [docs/web-api.md](docs/web-api.md) | External integration contract (`mote serve` HTTP/SSE/WS, files, probes, RPC/ACP, SDKs, `mote-gateway`) |
+| [docs/agent-tools.md](docs/agent-tools.md) | Built-in coding/LSP/symbols, web, browser, OpenAPI, workflow, and automation tool reference |
 | [docs/tui-activity-spec.md](docs/tui-activity-spec.md) | TUI thinking/tool grouping, glyph width rules, two-level click roll-up (shared with Ris) |
 | [docs/goal-and-recovery-spec.md](docs/goal-and-recovery-spec.md) | `/goal` autonomous outer loop, Goal Ledger, 3-level 413 recovery, semantic loop guard |

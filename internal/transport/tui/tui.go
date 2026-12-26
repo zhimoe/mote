@@ -834,6 +834,7 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.phaseDetail = ""
 		m.flushThinking()
 		m.flushStream()
+		m.finishPlanTurn()
 		m.refreshGitBranch(true)
 		if msg.err != nil && !errors.Is(msg.err, context.Canceled) {
 			m.appendError("Goal failed: " + msg.err.Error())
@@ -843,6 +844,19 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendEntry(entry{kind: entryReceipt, text: fmt.Sprintf("goal %s (%d/%d cycles) · %s", msg.state.Status, msg.state.Cycle, msg.state.MaxCycles, receipt)})
 		}
 		m.refreshViewport(false)
+		if msg.err == nil && msg.state.Status == runtime.GoalCompleted {
+			if next, ok := m.popNextQueuedTurn(); ok {
+				displayText := next.Text
+				if displayText == "" && len(next.Images) > 0 {
+					displayText = "[image attached]"
+				}
+				m.addUserMessage(displayText)
+				return m, tea.Batch(waitEvent(m.ctx, m.evCh), m.startTurnWithOptions(next.Text, turnOptions{
+					Images:         next.Images,
+					ExpandMentions: true,
+				}))
+			}
+		}
 		m.syncQueued()
 		return m, waitEvent(m.ctx, m.evCh)
 
@@ -1187,6 +1201,16 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.appendNotice("Approved tool execution")
 		case "a":
 			req := m.pendingApproval.req
+			if !canSessionGrantCoverApproval(req.Provenance.Stage) {
+				m.approvalScroll = 0
+				m.approvalFullscreen = false
+				m.pendingApproval.reply <- protocol.ApprovalDecision{Approved: true}
+				m.pendingApproval = nil
+				m.nextPrompt()
+				m.layout()
+				m.appendNotice("Approved once (sensitive/ask rules cannot be persisted for the session)")
+				return m, nil
+			}
 			m.approvalScroll = 0
 			m.approvalFullscreen = false
 			m.pendingApproval.reply <- protocol.ApprovalDecision{Approved: true, AlwaysAllow: true}
@@ -1421,6 +1445,12 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if qText != "" || len(images) > 0 {
 					m.queueFollowUp(qText, images)
 				}
+				cmd := m.nextCmd
+				m.nextCmd = nil
+				return m, cmd
+			}
+			if len(images) > 0 {
+				m.queueFollowUp(text, images)
 				cmd := m.nextCmd
 				m.nextCmd = nil
 				return m, cmd
@@ -2957,8 +2987,12 @@ func (m *model) approvalModal(width int) []string {
 	if m.approvalFullscreen {
 		fullKey = "[v] Exit fullscreen"
 	}
-	alwaysLabel := approvalAlwaysActionLabel(req)
-	actions := strings.Join(wrapCells("[y] Allow once   "+alwaysLabel+"   [n] Deny   [f] Deny with feedback   "+fullKey, inner), "\n")
+	actionItems := []string{"[y] Allow once"}
+	if canSessionGrantCoverApproval(req.Provenance.Stage) {
+		actionItems = append(actionItems, approvalAlwaysActionLabel(req))
+	}
+	actionItems = append(actionItems, "[n] Deny", "[f] Deny with feedback", fullKey)
+	actions := strings.Join(wrapCells(strings.Join(actionItems, "   "), inner), "\n")
 	content := errorStyle.Render(header) + reasonLine + "\n\n" +
 		detailBlock + "\n\n" +
 		textStyle.Render(actions)
@@ -2990,7 +3024,8 @@ func (m *model) grantAndDrainQueuedApprovals(req protocol.ApprovalRequest) int {
 	if m.rt == nil || m.rt.Policy == nil || !canSessionGrantCoverApproval(req.Provenance.Stage) {
 		return 0
 	}
-	m.rt.Policy.GrantSession(m.sessionID, req.ToolName, req.Args)
+	sid := cmp.Or(req.SessionID, m.sessionID)
+	m.rt.Policy.GrantSession(sid, req.ToolName, req.Args)
 	if len(m.queue) == 0 {
 		return 0
 	}
@@ -2999,7 +3034,7 @@ func (m *model) grantAndDrainQueuedApprovals(req protocol.ApprovalRequest) int {
 	for _, item := range m.queue {
 		if q, ok := item.(approvalPromptMsg); ok &&
 			canSessionGrantCoverApproval(q.req.Provenance.Stage) &&
-			m.rt.Policy.HasSessionGrant(m.sessionID, q.req.ToolName, q.req.Args) {
+			m.rt.Policy.HasSessionGrant(cmp.Or(q.req.SessionID, m.sessionID), q.req.ToolName, q.req.Args) {
 			q.reply <- protocol.ApprovalDecision{Approved: true, AlwaysAllow: true}
 			drained++
 			continue

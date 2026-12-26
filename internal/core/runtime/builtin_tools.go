@@ -44,25 +44,35 @@ func (r *Runtime) registerBuiltinTools() {
 	}
 
 	coding.RegisterFilesystem(r.Registry, codingOpts)
+	canReadWorkspaceFile := func(ctx context.Context, path string) bool {
+		dec, _ := r.Policy.Evaluate(sessionIDFromCtx(ctx), "read_file", protocol.RiskRead, map[string]any{"path": path})
+		return tools.Allowed(ctx, "read_file") && dec == security.DecisionAllow && !security.IsSensitiveWorkspacePath(r.Config.Workspace, path)
+	}
 	if r.Trusted {
-		r.Engine.ScopedInstructions = func(path string) string { return instructions.Scoped(r.Config.Workspace, path) }
+		r.Engine.ScopedInstructions = func(path string) string {
+			rel, err := workspace.Relative(cmp.Or(r.logicalWorkspace, r.Config.Workspace), path)
+			if err != nil {
+				rel = path
+			}
+			return instructions.Scoped(r.Config.Workspace, rel)
+		}
 		if r.Config.Agent.LSP {
 			cfg := r.Config.Sandbox
 			cfg.Mode = "read-only"
-			cfg.Require = true
-			cfg.NoNetwork = true
 			cfg.WriteRoots = nil
-			r.Engine.Diagnostics = coding.RegisterLSP(r.Registry, r.Config.Workspace, sandbox.New(r.Config.Workspace, cfg))
+			lspSB := sandbox.New(r.Config.Workspace, cfg)
+			if lspSB.Detect().Available {
+				cfg.NoNetwork = true
+				lspSB = sandbox.New(r.Config.Workspace, cfg)
+			}
+			r.Engine.Diagnostics = coding.RegisterLSP(r.Registry, r.Config.Workspace, lspSB, canReadWorkspaceFile)
 		}
 	}
 	if r.filesEnabled {
 		r.registerArtifactTool()
 	}
 	coding.RegisterSearchWithOptions(r.Registry, codingOpts)
-	coding.RegisterSymbols(r.Registry, r.Config.Workspace, func(ctx context.Context, path string) bool {
-		dec, _ := r.Policy.Evaluate(sessionIDFromCtx(ctx), "read_file", protocol.RiskRead, map[string]any{"path": path})
-		return tools.Allowed(ctx, "read_file") && dec == security.DecisionAllow && !security.IsSensitiveWorkspacePath(r.Config.Workspace, path)
-	})
+	coding.RegisterSymbols(r.Registry, r.Config.Workspace, canReadWorkspaceFile)
 	r.registerProjectCheck()
 	coding.RegisterShell(r.Registry, cmp.Or(r.logicalWorkspace, r.Config.Workspace), r.Sandbox, r.Shells)
 	coding.RegisterGitAndPlan(r.Registry, codingOpts)

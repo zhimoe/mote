@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 files=$(git ls-files -z -- '*.go' | xargs -0 gofmt -l)
 if [[ -n "$files" ]]; then printf '%s\n' "$files"; exit 1; fi
-go test ./internal/architecture ./internal/protocol
+go test ./internal/architecture ./internal/protocol ./internal/config
+go test ./internal/transport/httpapi -run TestWebAPIDocRoutes
 python3 -B -m unittest discover -s scripts
 for doc in README.md AGENTS.md docs/*.md; do
   python3 -B scripts/verify-refs.py "$doc"

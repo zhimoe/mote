@@ -7,11 +7,20 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"time"
 
 	"github.com/zhimoe/mote/internal/protocol"
+)
+
+var (
+	telemetryClient = &http.Client{
+		Timeout:       time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	telemetrySem = make(chan struct{}, 8)
 )
 
 // Export only numeric usage and timing fields. Never send prompt text,
@@ -22,7 +31,7 @@ func exportTrace(ctx context.Context, t protocol.TurnTrace) {
 		return
 	}
 	type obj = map[string]any
-	id := func(n int) string { data := make([]byte, n); rand.Read(data); return hex.EncodeToString(data) }
+	id := func(n int) string { data := make([]byte, n); _, _ = rand.Read(data); return hex.EncodeToString(data) }
 	attr := func(key string, n int) obj { return obj{"key": key, "value": obj{"intValue": fmt.Sprint(n)}} }
 	status := 1
 	if t.Error != "" {
@@ -35,16 +44,25 @@ func exportTrace(ctx context.Context, t protocol.TurnTrace) {
 	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
-	if err != nil {
+	select {
+	case telemetrySem <- struct{}{}:
+	default:
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
-	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err == nil {
-		resp.Body.Close()
-	}
+	baseCtx := context.WithoutCancel(ctx)
+	go func() {
+		defer func() { <-telemetrySem }()
+		reqCtx, cancel := context.WithTimeout(baseCtx, time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := telemetryClient.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}
+	}()
 }

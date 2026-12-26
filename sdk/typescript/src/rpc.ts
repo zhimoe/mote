@@ -511,8 +511,33 @@ export class MoteRpcClient {
     return this.call("session.events", { session_id: sessionId, from_seq: fromSeq });
   }
 
-  runGoal(sessionId: string, goal: string, verify = "", maxCycles = 8): Promise<Record<string, unknown>> {
-    return this.call("goal.run", { session_id: sessionId, goal, verify, max_cycles: maxCycles });
+  async runGoal(
+    sessionId: string,
+    goal: string,
+    verify = "",
+    maxCycles = 8,
+    options: RpcTurnOptions = {},
+  ): Promise<Record<string, unknown>> {
+    const context: TurnContext = {
+      ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
+      ...(options.onApproval !== undefined ? { onApproval: options.onApproval } : {}),
+      ...(options.onAsk !== undefined ? { onAsk: options.onAsk } : {}),
+    };
+    const previous = this.turnContexts.get(sessionId);
+    this.turnContexts.set(sessionId, context);
+    try {
+      return await this.call(
+        "goal.run",
+        { session_id: sessionId, goal, verify, max_cycles: maxCycles },
+        {
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        },
+      );
+    } finally {
+      if (previous) this.turnContexts.set(sessionId, previous);
+      else this.turnContexts.delete(sessionId);
+    }
   }
 
   goalStatus(sessionId: string): Promise<Record<string, unknown>> {

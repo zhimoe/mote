@@ -60,8 +60,16 @@ func (p *failover) Stream(ctx context.Context, r Request, emit func(Delta)) (Res
 		return res, err
 	}
 	f := p.profile
-	if len(r.Tools) > 0 && !*f.Features(f.Model).Tools {
+	feat := f.Features(f.Model)
+	if len(r.Tools) > 0 && !*feat.Tools {
 		return res, err
+	}
+	if !*feat.Vision {
+		for _, m := range r.Messages {
+			if len(m.Images) > 0 || (m.ToolRes != nil && len(m.ToolRes.Images) > 0) {
+				return res, err
+			}
+		}
 	}
 	r.Model = f.Model
 	r.ExtraHeaders = nil
@@ -69,12 +77,19 @@ func (p *failover) Stream(ctx context.Context, r Request, emit func(Delta)) (Res
 	r.ReasoningEffort = f.ReasoningEffort
 	r.ThinkingBudget = f.ThinkingBudget
 	if f.MaxTokens > 0 {
-		r.MaxTokens = min(r.MaxTokens, f.MaxTokens)
+		if r.MaxTokens <= 0 {
+			r.MaxTokens = f.MaxTokens
+		} else {
+			r.MaxTokens = min(r.MaxTokens, f.MaxTokens)
+		}
 	}
-	out, err := p.secondary.Stream(ctx, r, emit)
+	out, secErr := p.secondary.Stream(ctx, r, emit)
+	if secErr != nil {
+		return out, secErr
+	}
 	if out.Metadata == nil {
 		out.Metadata = map[string]any{}
 	}
 	out.Metadata["fallback_model"] = f.Model
-	return out, err
+	return out, nil
 }

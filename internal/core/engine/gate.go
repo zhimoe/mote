@@ -49,7 +49,15 @@ func (e *Engine) ExecuteToolGate(
 				}
 			}
 			if event != "" {
-				e.plugins.RunHooks(ctx, event, map[string]any{"session_id": sessionID, "tool": tc.Name, "path": tc.Arguments["path"]})
+				hookCtx := ctx
+				if event == "tool_failure" {
+					hookCtx = context.WithoutCancel(ctx)
+				}
+				hookPath := tc.Arguments["path"]
+				if hookPath == nil && tc.Name == "move_file" {
+					hookPath = cmp.Or(tc.Arguments["destination"], tc.Arguments["source"])
+				}
+				e.plugins.RunHooks(hookCtx, event, map[string]any{"session_id": sessionID, "tool": tc.Name, "path": hookPath})
 			}
 		}()
 	}
@@ -136,7 +144,9 @@ func (e *Engine) ExecuteToolGate(
 					needsReapproval = true
 					detail = cmp.Or(why, detail)
 				}
-			} else {
+			} else if tc.Name != "project_check" {
+				// project_check delegates to run_command through ExecuteToolGate,
+				// which enforces ClassifyShellTaintRisk on the resolved command.
 				needsReapproval = true
 			}
 		}
@@ -293,7 +303,9 @@ func (e *Engine) ExecuteToolGate(
 	var baseline map[string]workspace.Image
 	var scanErr error
 	if e.cfg.Agent.ShellSnapshots && tc.Name == "run_command" && tc.Arguments["background"] != true && e.turnRegistry(ctx) == e.registry && ctx.Value(messageKey{}) != nil {
-		baseline, scanErr = e.shellImages(ctx, sessionID)
+		scanCtx, cancelScan := context.WithTimeout(ctx, 10*time.Second)
+		baseline, scanErr = e.shellImages(scanCtx, sessionID, effectiveMode)
+		cancelScan()
 	}
 	var out tools.Output
 	var execErr error
@@ -348,7 +360,7 @@ func (e *Engine) ExecuteToolGate(
 	if !res.IsError && e.turnRegistry(ctx) == e.registry {
 		path, _ := tc.Arguments["path"].(string)
 		if path != "" && e.ScopedInstructions != nil && (tc.Name == "read_file" || tc.Name == "list_dir") {
-			if rules := e.ScopedInstructions(path); rules != "" {
+			if rules := e.ScopedInstructions(path); rules != "" && !state.MarkScopedRulesSeen(rules) {
 				res.Content += "\n" + rules
 			}
 		}
@@ -359,14 +371,13 @@ func (e *Engine) ExecuteToolGate(
 			if d == security.DecisionAllow && read == security.DecisionAllow {
 				if diag := e.Diagnostics(ctx, path); diag != "" {
 					res.Content += diag
-					res.Tainted = true
 				}
 			}
 		}
 	}
 	if baseline != nil && scanErr == nil {
 		var n int
-		n, scanErr = e.recordShell(ctx, sessionID, baseline)
+		n, scanErr = e.recordShell(ctx, sessionID, effectiveMode, baseline)
 		if scanErr == nil && n > 0 {
 			res.Content += fmt.Sprintf("\nRecorded %d workspace file changes during command.", n)
 		}

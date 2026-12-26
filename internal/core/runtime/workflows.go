@@ -28,7 +28,7 @@ func (r *Runtime) invoke(ctx context.Context, name string, args map[string]any) 
 	if result.IsError {
 		return "", errors.New(result.Content)
 	}
-	return result.Content, nil
+	return security.StripUntrustedFrame(result.Content), nil
 }
 
 var checks = map[string]map[string]string{

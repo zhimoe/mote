@@ -265,12 +265,7 @@ func (e *Engine) compact(ctx context.Context, sessionID string, send func(protoc
 	return e.compactWithInputLimit(ctx, sessionID, send, trigger, cmp.Or(e.cfg.Agent.CompactInputChars, 48000))
 }
 
-func (e *Engine) compactWithInputLimit(ctx context.Context, sessionID string, send func(protocol.EventType, map[string]any), trigger string, inputLimit int) (string, error) {
-	if e.plugins != nil {
-		data := map[string]any{"session_id": sessionID, "trigger": trigger}
-		e.plugins.RunHooks(ctx, "pre_compact", data)
-		defer func() { e.plugins.RunHooks(context.WithoutCancel(ctx), "post_compact", data) }()
-	}
+func (e *Engine) compactWithInputLimit(ctx context.Context, sessionID string, send func(protocol.EventType, map[string]any), trigger string, inputLimit int) (head string, retErr error) {
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return "", err
@@ -281,6 +276,16 @@ func (e *Engine) compactWithInputLimit(ctx context.Context, sessionID string, se
 	}
 	if len(msgs) < 4 || msgs[len(msgs)-1].Kind == "compaction" {
 		return sess.HeadEventID, nil
+	}
+	if e.plugins != nil {
+		e.plugins.RunHooks(ctx, "pre_compact", map[string]any{"session_id": sessionID, "trigger": trigger})
+		defer func() {
+			data := map[string]any{"session_id": sessionID, "trigger": trigger, "ok": retErr == nil}
+			if retErr != nil {
+				data["error"] = retErr.Error()
+			}
+			e.plugins.RunHooks(context.WithoutCancel(ctx), "post_compact", data)
+		}()
 	}
 	before := estimateTokens(msgs)
 	var transcript strings.Builder
@@ -411,7 +416,7 @@ const (
 	maxRestoredFileBytes   = 8000
 )
 
-// restoreRecentActiveFiles re-hydrates bounded excerpts (up to 4 files x 4,000 bytes)
+// restoreRecentActiveFiles re-hydrates bounded excerpts (up to 4 files x 8,000 bytes)
 // of the most recently read or modified workspace files into the compaction checkpoint
 // so long coding tasks do not waste turns re-reading active files after compaction.
 func (e *Engine) restoreRecentActiveFiles(sessionID string, msgs []protocol.Message) string {

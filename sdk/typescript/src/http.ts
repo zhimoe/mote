@@ -447,8 +447,16 @@ export class MoteClient {
     });
   }
 
-  startGoal(sessionId: string, goal: string, verify = "", maxCycles = 8): Promise<{ run_id: string }> {
-    return this.request("POST", this.sessionPath(sessionId, "goal"), { json: { goal, verify, max_cycles: maxCycles } });
+  startGoal(
+    sessionId: string,
+    goal: string,
+    verify = "",
+    maxCycles = 8,
+    maxCostUsd = 0,
+  ): Promise<{ run_id: string; goal_id: string }> {
+    const body: Record<string, unknown> = { goal, verify, max_cycles: maxCycles };
+    if (maxCostUsd > 0) body.max_cost_usd = maxCostUsd;
+    return this.request("POST", this.sessionPath(sessionId, "goal"), { json: body });
   }
 
   goalStatus(sessionId: string): Promise<Record<string, unknown>> {

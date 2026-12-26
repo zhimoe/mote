@@ -43,13 +43,13 @@ func parseHeadlessArgs(args []string) (headlessArgs, error) {
 		switch key {
 		// Print harness. These are booleans; a value is not accepted so the
 		// old `-p=prompt` form fails loudly instead of being reinterpreted.
-		case "--goal":
+		case "--goal", "-goal":
 			if hasValue {
-				return out, fmt.Errorf("--goal does not accept an inline value")
+				return out, fmt.Errorf("%s does not accept an inline value", key)
 			}
 			out.Goal = true
 			out.Print = true
-		case "--verify":
+		case "--verify", "-verify":
 			v, err := takeHeadlessValue(args, &i, key, value, hasValue)
 			if err != nil {
 				return out, err

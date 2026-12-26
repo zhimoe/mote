@@ -57,12 +57,33 @@ func TestDurableScheduleAndGoal(t *testing.T) {
 					t.Fatal("lost schedule")
 				}
 				db := rt.Store.(*store.SQLiteStore)
-				for range 2 {
-					server.dispatchDue(db, time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC))
-				}
+				server.dispatchDue(db, time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC))
 				if got := request("GET", "schedules", "", 200); got != "[]" {
 					t.Fatal(got)
 				}
+				// Verify the scheduled turn actually ran and persisted a message.
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					msgs, _ := db.ListBranch(ctx, "s", "")
+					found := false
+					for _, m := range msgs {
+						if m.Content == "scheduled" {
+							found = true
+							break
+						}
+					}
+					if found {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("scheduled prompt did not persist a turn message")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				// Unknown schedule ID returns 404 JSON error.
+				request("DELETE", "schedules/nonexistent-id", "", 404)
+				// Whitespace goal rejected with 400 JSON error.
+				request("POST", "goal", `{"goal":"   "}`, 400)
 			}
 		}()
 	}

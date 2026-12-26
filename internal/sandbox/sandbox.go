@@ -2,8 +2,11 @@ package sandbox
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -272,19 +275,50 @@ func environment(allowNetwork bool) []string {
 	}
 	for _, k := range keys {
 		if v, ok := os.LookupEnv(k); ok {
+			if slices.Contains(proxyEnvKeys, k) && hasProxyCredentials(v) {
+				continue
+			}
 			env = append(env, k+"="+v)
 		}
 	}
 	return env
 }
 
+func hasProxyCredentials(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if u, err := url.Parse(s); err == nil && u.User != nil {
+		return true
+	}
+	if _, after, ok := strings.Cut(s, "://"); ok {
+		authority, _, _ := strings.Cut(after, "/")
+		return strings.Contains(authority, "@")
+	}
+	return false
+}
+
+func (s *Sandbox) workspaceCacheDir() string {
+	if s == nil || s.runtimeCacheDir == "" {
+		return ""
+	}
+	key := "default"
+	if s.Workspace != "" {
+		sum := sha256.Sum256([]byte(s.Workspace))
+		key = hex.EncodeToString(sum[:8])
+	}
+	return filepath.Join(s.runtimeCacheDir, "ws", key)
+}
+
 func (s *Sandbox) prepareWorkspaceWriteEnv(backend, mode string, baseEnv []string) []string {
 	var overrides []string
+	wsCache := s.workspaceCacheDir()
 	tmpDir := ""
 	switch backend {
 	case "seatbelt":
-		if s.runtimeCacheDir != "" {
-			cand := filepath.Join(s.runtimeCacheDir, "tmp")
+		if wsCache != "" {
+			cand := filepath.Join(wsCache, "tmp")
 			if os.MkdirAll(cand, 0o700) == nil {
 				tmpDir = cand
 			}
@@ -301,8 +335,8 @@ func (s *Sandbox) prepareWorkspaceWriteEnv(backend, mode string, baseEnv []strin
 			overrides = append(overrides, "GOTMPDIR="+tmpDir)
 		}
 	}
-	if s.runtimeCacheDir != "" {
-		goCacheDir := filepath.Join(s.runtimeCacheDir, "go-build")
+	if wsCache != "" {
+		goCacheDir := filepath.Join(wsCache, "go-build")
 		if os.MkdirAll(goCacheDir, 0o700) == nil && !s.isWritablePath(backend, mode, envLookup(baseEnv, "GOCACHE")) {
 			overrides = append(overrides, "GOCACHE="+goCacheDir)
 		}
@@ -417,14 +451,14 @@ func (s *Sandbox) command(ctx context.Context, name string, args ...string) (*ex
 
 	switch st.Backend {
 	case "seatbelt":
-		if err := s.validateWritableRoots(false); err != nil {
+		if err := s.validateWritableRoots(mode, false); err != nil {
 			return nil, err
 		}
 		profile := s.buildSeatbeltProfile(mode)
 		sbArgs := append([]string{"-p", profile, name}, args...)
 		return exec.CommandContext(ctx, "sandbox-exec", sbArgs...), nil
 	case "bwrap":
-		if err := s.validateWritableRoots(true); err != nil {
+		if err := s.validateWritableRoots(mode, true); err != nil {
 			return nil, err
 		}
 		bwrapArgs := s.buildBwrapArgs(mode, name, args)
@@ -434,13 +468,15 @@ func (s *Sandbox) command(ctx context.Context, name string, args ...string) (*ex
 	}
 }
 
-func (s *Sandbox) validateWritableRoots(requireExist bool) error {
+func (s *Sandbox) validateWritableRoots(mode string, requireExist bool) error {
 	var dirs []string
 	if s.Workspace != "" {
 		dirs = append(dirs, s.Workspace)
 	}
-	dirs = append(dirs, s.Cfg.WriteRoots...)
-	dirs = append(dirs, s.writableDirs...)
+	if mode == "workspace-write" {
+		dirs = append(dirs, s.Cfg.WriteRoots...)
+		dirs = append(dirs, s.writableDirs...)
+	}
 	for _, dir := range dirs {
 		if strings.TrimSpace(dir) == "" {
 			continue
@@ -527,6 +563,17 @@ func (s *Sandbox) buildSeatbeltProfile(mode string) string {
 				if realDir, err := filepath.EvalSymlinks(dir); err == nil && realDir != dir {
 					fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", realDir)
 				}
+			}
+		}
+		if wsCache := s.workspaceCacheDir(); wsCache != "" {
+			wsRoot := filepath.Join(s.runtimeCacheDir, "ws")
+			fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", wsRoot)
+			if realRoot, err := filepath.EvalSymlinks(wsRoot); err == nil && realRoot != wsRoot {
+				fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", realRoot)
+			}
+			fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", wsCache)
+			if realCache, err := filepath.EvalSymlinks(wsCache); err == nil && realCache != wsCache {
+				fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", realCache)
 			}
 		}
 	}

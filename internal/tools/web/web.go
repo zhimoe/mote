@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/protocol"
@@ -763,6 +762,9 @@ func formatFetchPage(res fetchedResource, responseType, selectExpr string, maxCh
 			}
 			encoded, err := json.Marshal(selected)
 			if err == nil {
+				if (offset > 0 || find != "") && selectExpr == "" {
+					return formatTextSlice(res, string(encoded), offset, maxChars, find, selectIgnoredNote)
+				}
 				truncated := len(encoded) > maxChars
 				if !truncated {
 					envelope := map[string]any{
@@ -796,18 +798,21 @@ func formatFetchPage(res fetchedResource, responseType, selectExpr string, maxCh
 	if responseType == "html" || (responseType == "auto" && (strings.Contains(res.ContentType, "text/html") || strings.Contains(res.ContentType, "application/xhtml") || strings.Contains(strings.ToLower(text[:min(256, len(text))]), "<html"))) {
 		text = htmlToText(res.Body)
 	}
+	return formatTextSlice(res, text, offset, maxChars, find, selectIgnoredNote)
+}
+
+func formatTextSlice(res fetchedResource, text string, offset, maxChars int, find, selectIgnoredNote string) (string, error) {
 	text = strings.ToValidUTF8(text, "\uFFFD")
 	runes := []rune(text)
 	if offset > len(runes) {
 		return "", errors.New("offset past end of text")
 	}
 	if find != "" {
-		tail := strings.ToLower(string(runes[offset:]))
-		index := strings.Index(tail, strings.ToLower(find))
-		if index < 0 {
+		rel := findRuneIndexLower(runes[offset:], find)
+		if rel < 0 {
 			return "", errors.New("text not found")
 		}
-		offset += utf8.RuneCountInString(tail[:index])
+		offset += rel
 	}
 	truncated := len(runes)-offset > maxChars
 	text = string(runes[offset:min(offset+maxChars, len(runes))])
@@ -815,6 +820,30 @@ func formatFetchPage(res fetchedResource, responseType, selectExpr string, maxCh
 		text += fmt.Sprintf("\n[truncated; continue with offset=%d]", offset+maxChars)
 	}
 	return fmt.Sprintf("URL: %s (HTTP %d)\nFetched-At: %s\nTruncated: %t\n%s\n%s", res.URL, res.Status, res.FetchedAt.Format(time.RFC3339), truncated, selectIgnoredNote, text), nil
+}
+
+// findRuneIndexLower locates needle case-insensitively in runes and returns the
+// starting rune offset in the original slice, even when strings.ToLower expands
+// a rune into multiple runes (e.g. U+0130 'İ' -> "i\u0307").
+func findRuneIndexLower(runes []rune, needle string) int {
+	target := strings.ToLower(needle)
+	if target == "" {
+		return 0
+	}
+	var b strings.Builder
+	byteToRune := make([]int, 0, len(runes))
+	for i, r := range runes {
+		low := strings.ToLower(string(r))
+		b.WriteString(low)
+		for range len(low) {
+			byteToRune = append(byteToRune, i)
+		}
+	}
+	idx := strings.Index(b.String(), target)
+	if idx < 0 {
+		return -1
+	}
+	return byteToRune[idx]
 }
 
 func formatSelectorFallback(res fetchedResource, parsed any, selectExpr string, maxChars int) (string, error) {

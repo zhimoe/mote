@@ -14,6 +14,11 @@ import (
 	"github.com/zhimoe/mote/internal/core/runtime"
 )
 
+type sessionCancelEntry struct {
+	turnID string
+	cancel context.CancelFunc
+}
+
 // Server implements Agent Client Protocol (ACP v1) over stdio JSON-RPC 2.0,
 // with a versioned protocolHandler seam reserving ACP v2 (v2.go) for future use.
 type Server struct {
@@ -31,8 +36,9 @@ type Server struct {
 	clientInfo      ClientInfo
 	clientCaps      ClientCapabilities
 	sessionCWD      map[string]string
-	sessionMCP      map[string][]MCPServerConfig
-	sessionCancels  map[string]context.CancelFunc
+	sessionCancels  map[string]sessionCancelEntry
+	closed          chan struct{}
+	closeOnce       sync.Once
 
 	v1 *v1Handler
 	v2 *v2Handler // Reserved for future ACP v2 implementation.
@@ -46,8 +52,8 @@ func NewServer(rt *runtime.Runtime, in io.Reader, out io.Writer) *Server {
 		pending:         make(map[string]chan rpcFrame),
 		protocolVersion: ProtocolVersionV1,
 		sessionCWD:      make(map[string]string),
-		sessionMCP:      make(map[string][]MCPServerConfig),
-		sessionCancels:  make(map[string]context.CancelFunc),
+		sessionCancels:  make(map[string]sessionCancelEntry),
+		closed:          make(chan struct{}),
 	}
 	s.v1 = newV1Handler(s)
 	s.v2 = newV2Handler(s)
@@ -93,14 +99,11 @@ func (s *Server) recordInitialize(ver ProtocolVersion, info ClientInfo, caps Cli
 	s.clientCaps = caps
 }
 
-func (s *Server) setSessionMeta(sid, cwd string, mcp []MCPServerConfig) {
+func (s *Server) setSessionMeta(sid, cwd string) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if cwd != "" {
 		s.sessionCWD[sid] = cwd
-	}
-	if mcp != nil {
-		s.sessionMCP[sid] = mcp
 	}
 }
 
@@ -110,21 +113,23 @@ func (s *Server) sessionCWDFor(sid string) string {
 	return s.sessionCWD[sid]
 }
 
-func (s *Server) registerSessionCancel(sid string, cancel context.CancelFunc) {
+func (s *Server) registerSessionCancel(sid, turnID string, cancel context.CancelFunc) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	s.sessionCancels[sid] = cancel
+	s.sessionCancels[sid] = sessionCancelEntry{turnID: turnID, cancel: cancel}
 }
 
-func (s *Server) clearSessionCancel(sid string) {
+func (s *Server) clearSessionCancel(sid, turnID string) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	delete(s.sessionCancels, sid)
+	if cur, ok := s.sessionCancels[sid]; ok && cur.turnID == turnID {
+		delete(s.sessionCancels, sid)
+	}
 }
 
 func (s *Server) cancelSession(sid string) {
 	s.stateMu.Lock()
-	cancel := s.sessionCancels[sid]
+	cancel := s.sessionCancels[sid].cancel
 	s.stateMu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -199,6 +204,8 @@ func (s *Server) callClient(ctx context.Context, method string, params map[strin
 	select {
 	case <-ctx.Done():
 		return rpcFrame{}, ctx.Err()
+	case <-s.closed:
+		return rpcFrame{}, io.EOF
 	case resp := <-ch:
 		return resp, nil
 	}
@@ -208,9 +215,11 @@ func (s *Server) callClient(ctx context.Context, method string, params map[strin
 func (s *Server) Serve(ctx context.Context) error {
 	conn, cancel := context.WithCancel(ctx)
 	defer cancel()
+	defer s.closeOnce.Do(func() { close(s.closed) })
 	sc := bufio.NewScanner(s.in)
 	sc.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
 	for sc.Scan() {
 		if ctx.Err() != nil {
 			break
@@ -234,17 +243,34 @@ func (s *Server) Serve(ctx context.Context) error {
 				case ch <- f:
 				default:
 				}
+				continue
 			}
+			if f.Result != nil || f.Error != nil {
+				// Late or unmatched JSON-RPC response; ignore.
+				continue
+			}
+			s.replyError(f.ID, &acpError{Code: errCodeInvalidRequest, Message: "method is required"})
 			continue
 		}
 		if f.Method == "" {
-			if f.ID != nil {
-				s.replyError(f.ID, &acpError{Code: errCodeInvalidRequest, Message: "method is required"})
-			}
 			continue
 		}
 		req := f
-		wg.Go(func() { s.handle(conn, req) })
+		if isAsyncACPMethod(req.Method) {
+			select {
+			case sem <- struct{}{}:
+				wg.Go(func() {
+					defer func() { <-sem }()
+					s.handle(conn, req)
+				})
+			case <-conn.Done():
+			}
+		} else {
+			// Execute fast state-mutating control methods inline so pipelined
+			// requests (e.g. session/set_mode followed by session/prompt) observe
+			// strict wire order.
+			s.handle(conn, req)
+		}
 	}
 	cancel()
 	wg.Wait()
@@ -252,6 +278,15 @@ func (s *Server) Serve(ctx context.Context) error {
 		return ctx.Err()
 	}
 	return sc.Err()
+}
+
+func isAsyncACPMethod(method string) bool {
+	switch method {
+	case "session/prompt", "session/load":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) handle(ctx context.Context, req rpcFrame) {

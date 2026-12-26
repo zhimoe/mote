@@ -21,7 +21,7 @@ import (
 
 // Never interpret a partial scan as deletions. Only record files the session
 // can read and overwrite without elevating permissions.
-func (e *Engine) shellImages(ctx context.Context, sid string) (map[string]workspace.Image, error) {
+func (e *Engine) shellImages(ctx context.Context, sid, mode string) (map[string]workspace.Image, error) {
 	ws := e.cfg.Workspace
 	root, err := os.OpenRoot(ws)
 	if err != nil {
@@ -52,10 +52,10 @@ func (e *Engine) shellImages(ctx context.Context, sid string) (map[string]worksp
 			return nil
 		}
 		args := map[string]any{"path": rel}
-		if dec, _ := e.policy.Evaluate(sid, "read_file", protocol.RiskRead, args); dec != security.DecisionAllow {
+		if dec, _ := e.policy.EvaluateMode(mode, sid, "read_file", protocol.RiskRead, args, false); dec != security.DecisionAllow {
 			return nil
 		}
-		if dec, _ := e.policy.Evaluate(sid, "write_file", protocol.RiskWrite, args); dec != security.DecisionAllow {
+		if dec, _ := e.policy.EvaluateMode(mode, sid, "write_file", protocol.RiskWrite, args, false); dec != security.DecisionAllow {
 			return nil
 		}
 		info, err := d.Info()
@@ -79,10 +79,10 @@ func (e *Engine) shellImages(ctx context.Context, sid string) (map[string]worksp
 	return images, err
 }
 
-func (e *Engine) recordShell(ctx context.Context, sid string, before map[string]workspace.Image) (int, error) {
+func (e *Engine) recordShell(ctx context.Context, sid, mode string, before map[string]workspace.Image) (int, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	after, err := e.shellImages(ctx, sid)
+	after, err := e.shellImages(ctx, sid, mode)
 	if err != nil {
 		return 0, err
 	}

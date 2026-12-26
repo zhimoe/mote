@@ -184,6 +184,10 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 				}
 			case protocol.EventToolCallStart:
 				fmt.Fprintf(stderr, "\n[tool] %v\n", ev.Payload["tool_name"])
+			case protocol.EventNotice:
+				if msg, ok := ev.Payload["message"].(string); ok && strings.TrimSpace(msg) != "" {
+					fmt.Fprintf(stderr, "\n[notice] %s\n", msg)
+				}
 			case protocol.EventError:
 				fmt.Fprintf(stderr, "\n[error] %v\n", ev.Payload["error"])
 			}
@@ -198,7 +202,7 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 		if len(opts.Images) > 0 || schema != "" {
 			return protocol.TurnTrace{}, fmt.Errorf("goal mode requires text input without output schema")
 		}
-		st, err := rt.RunGoal(ctx, runtime.GoalSpec{SessionID: sid, Goal: opts.Prompt, VerifyCommand: opts.Verify, ApprovalMode: opts.ApprovalMode, ApprovalHook: approvalHook}, emit)
+		st, err := rt.RunGoal(ctx, runtime.GoalSpec{SessionID: sid, Goal: opts.Prompt, VerifyCommand: opts.Verify, ApprovalMode: opts.ApprovalMode, NoBackground: true, ApprovalHook: approvalHook}, emit)
 		b, encodeErr := json.Marshal(st)
 		if encodeErr != nil {
 			return protocol.TurnTrace{}, encodeErr
@@ -207,6 +211,13 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 			_, emitErr = fmt.Fprintln(stdout, string(b))
 		} else if format == "text" {
 			fmt.Fprintln(stdout)
+		}
+		if err == nil && st.Status != runtime.GoalCompleted {
+			if st.LastError != "" {
+				err = fmt.Errorf("goal did not complete (%s): %s", st.Status, st.LastError)
+			} else {
+				err = fmt.Errorf("goal did not complete (%s)", st.Status)
+			}
 		}
 		if opts.OutputFile != "" && err == nil {
 			err = atomicWriteFile(opts.OutputFile, b)

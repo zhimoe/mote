@@ -7,10 +7,11 @@
 ## 1. 安全、污点与 OS 沙箱
 
 - **`.git` 元数据是全模式硬拒绝边界**：即使在 `yolo` 或 `plan` 模式下，直接写工具（含符号链接、worktree `.git` 指针文件）和 Shell 写入（重定向、`tee`、`sed -i`、`perl -pi`、`cp/mv/rm`、修改配置的 `git config`、解释器写入、`sh -c` 嵌套）指向 `.git` 都必须直接拒绝且不进入审批；OS 沙箱在 `workspace-write` 下同时把 `.git/config`、`.git/config.worktree`、`.git/hooks` 设只读并保护 `~/.gitconfig` / `~/.config/git`。只读查询（`git status`、`git config --list` 等）放行。
-- **macOS Seatbelt 的三个隐坑**：
-  1. 系统 `/tmp` 在 macOS 沙箱下**不可写**，临时文件必须落在工作区内或 `runtime/cache`。
+- **macOS Seatbelt 的四个隐坑**：
+  1. 系统 `/tmp` 在 macOS 沙箱下**不可写**，临时文件与 `GOCACHE` 必须落在按工作区哈希隔离的 `runtime/cache/ws/<hash>/{tmp,go-build}`（防止跨工作区构建缓存投毒）。
   2. `HOME` 为符号链接时若未先 `EvalSymlinks`，凭据目录保护可能被绕过。
   3. 不能在 Seatbelt 受限子进程内直接派生桌面 Chrome（Unix socket 路径长度超限 + Seatbelt 拦截）；`scripts/test-chrome.sh` 需用短路径 `HOME` 且 Chrome 独立启动，客户端在 Seatbelt 内通过 CDP 连接。
+  4. `workspace-write` 允许 `/dev/ptmx` 与 `/dev/ttys[0-9]+` 写入以支持交互式 PTY 工具，意味着沙箱内进程理论上可向宿主机其他用户 TTY 写入 ANSI/OSC 序列；`read-only` 模式严禁放开 `/dev/ptmx`。代理环境变量含内嵌凭据（`http://user:pass@proxy`）时默认过滤不透传给子进程。
 - **Linux `bwrap` 与容器**：宿主机/镜像装了 `bwrap` 不等于可用，Docker 默认 seccomp / 非特权容器常拒绝创建 user namespace；验收必须在目标环境跑 `MOTE_REQUIRE_NATIVE=1 go test -count=1 -v ./internal/sandbox`。`sandbox.require=true` 且后端不可用时必须拒绝受保护命令；`no_network=true` 必须有真实后端。
 - **Windows 明确不做原生 OS 沙箱（非目标）**：原生 Windows 上报 `backend=none`，走应用层策略与审批，`no_network=true` 直接拒绝；Job Object 只负责进程树清理，不是文件/网络沙箱。
 - **`permissions.allow_private_net` 默认 `false`**：拦截回环、RFC1918 私网与 `169.254.169.254` 元数据地址（`browser` 连接自身托管的本机 CDP 端口除外）。序列化配置时必须显式保留 `false`，**绝不允许单次工具参数覆盖宿主私网授权**。
@@ -21,7 +22,7 @@
   - `web_search` 与 `browser` 只读观察动作（`snapshot`/`get_text`/`diff`/`tabs`/`console`/`network`/`screenshot`）**免重复弹窗**，但输出仍包裹 `<untrusted-data>`（并转义内部闭合标签）且**维持轮次污点标记**。
   - 显式 `ReadOnlyHint=true` 且 `require_confirmation: false` 的 MCP 工具不追加 taint 审批，但同样维持污点包裹。
   - 用户/配置目录和受信任工作区的技能资源（`read_skill_resource`）不标记污点，但后续执行脚本仍走 Shell 策略与沙箱。
-- **敏感操作不可被 `yolo` 或会话持续授权绕过**：写 `.env`/凭据、访问凭据的命令、`browser eval/download`、保护路径、显式 `ask`/`deny` 在 `yolo` 下仍然生效。
+- **敏感操作不可被 `yolo` 绕过**：写 `.env`/凭据、访问凭据的命令、`browser eval/download`、保护路径、显式 `ask`/`deny` 在 `yolo` 下仍然生效；其中 `ask_rule`/`sensitive_path`/`sensitive_command` 亦不可被会话持续授权绕过（`browser eval/download` 允许按会话/动作显式授权）。
 - **流式脱敏熔断**：文本流与思考流分别缓冲疑似凭据片段，待判定内容超过 `16 KiB` 时停止该通道输出，防止长秘钥绕过缓冲。
 
 ---

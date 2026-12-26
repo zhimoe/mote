@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/zhimoe/mote/internal/core/engine"
@@ -33,6 +34,7 @@ const (
 	GoalCancelled      GoalStatus = "cancelled"
 	GoalBudgetExceeded GoalStatus = "budget_exceeded"
 	GoalMaxCycles      GoalStatus = "max_cycles"
+	GoalInterrupted    GoalStatus = "interrupted"
 )
 
 // GoalSpec configures an outer multi-cycle autonomous goal run.
@@ -48,6 +50,7 @@ type GoalSpec struct {
 	VerifyTimeoutSec int
 	ApprovalMode     string
 	AllowedTools     []string
+	NoBackground     bool
 	ApprovalHook     protocol.ApprovalHook
 	AskHook          protocol.AskHook
 }
@@ -88,23 +91,26 @@ func (g GoalState) clone() GoalState {
 
 // GoalStatus returns the active or most recent GoalState for sessionID.
 func (r *Runtime) GoalStatus(sessionID string) (GoalState, bool) {
+	sid := strings.TrimSpace(sessionID)
 	r.goalMu.Lock()
-	defer r.goalMu.Unlock()
-	run, ok := r.goals[strings.TrimSpace(sessionID)]
-	if !ok || run == nil {
-		if db, ok := r.Store.(*store.SQLiteStore); ok {
-			var st GoalState
-			data, err := db.ReadGoal(r.baseCtx, sessionID)
-			if err == nil && json.Unmarshal(data, &st) == nil {
-				if st.Status == GoalRunning {
-					st.Status = "interrupted"
-				}
-				return st, true
-			}
-		}
-		return GoalState{}, false
+	run, ok := r.goals[sid]
+	if ok && run != nil {
+		st := run.state.clone()
+		r.goalMu.Unlock()
+		return st, true
 	}
-	return run.state.clone(), true
+	r.goalMu.Unlock()
+	if db, ok := r.Store.(*store.SQLiteStore); ok {
+		var st GoalState
+		data, err := db.ReadGoal(r.baseCtx, sid)
+		if err == nil && json.Unmarshal(data, &st) == nil {
+			if st.Status == GoalRunning {
+				st.Status = GoalInterrupted
+			}
+			return st, true
+		}
+	}
+	return GoalState{}, false
 }
 
 // StopGoal cancels an active goal loop (and its active turn) for sessionID.
@@ -199,9 +205,19 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 
 	// Pre-check verify command against security policy before starting work.
 	if verifyCmd != "" && r.Policy != nil {
-		if dec, reason := r.Policy.Evaluate(sid, "run_command", protocol.RiskExec, map[string]any{"command": verifyCmd}); dec == security.DecisionDeny {
+		effectiveMode := cmp.Or(strings.TrimSpace(spec.ApprovalMode), r.Policy.SessionMode(sid))
+		if dec, reason := r.Policy.EvaluateMode(effectiveMode, sid, "run_command", protocol.RiskExec, map[string]any{"command": verifyCmd}, false); dec == security.DecisionDeny {
 			return GoalState{}, fmt.Errorf("verify command blocked by policy: %s", reason)
 		}
+	}
+
+	// Clear stale plan items from prior turns so unrelated unfinished plans do
+	// not block the new goal from completing.
+	if _, err := r.UpdateSessionSettings(ctx, sid, func(settings *protocol.SessionSettings) error {
+		settings.PlanItems = nil
+		return nil
+	}); err != nil {
+		slog.Warn("clear stale goal plan items", "session_id", sid, "error", err)
 	}
 
 	goalCtx, cancel := context.WithCancel(ctx)
@@ -252,11 +268,12 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 
 	updateState := func(fn func(*GoalState)) GoalState {
 		r.goalMu.Lock()
-		defer r.goalMu.Unlock()
 		fn(&run.state)
 		run.state.UpdatedAt = time.Now().UTC()
+		st := run.state.clone()
+		r.goalMu.Unlock()
 		if db, ok := r.Store.(*store.SQLiteStore); ok {
-			data, err := json.Marshal(run.state)
+			data, err := json.Marshal(st)
 			if err == nil {
 				saveCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 				defer stop()
@@ -265,7 +282,7 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 				}
 			}
 		}
-		return run.state.clone()
+		return st
 	}
 
 	finish := func(status GoalStatus, lastErr string) (GoalState, error) {
@@ -326,6 +343,7 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 			Prompt:         prompt,
 			ApprovalMode:   spec.ApprovalMode,
 			AllowedTools:   spec.AllowedTools,
+			NoBackground:   spec.NoBackground,
 			ActivateTools:  []string{"update_plan", "spawn_agent"},
 			ApprovalHook:   spec.ApprovalHook,
 			AskHook:        spec.AskHook,
@@ -389,6 +407,9 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 		if verifyCmd != "" {
 			emitNotice(fmt.Sprintf("Goal cycle %d/%d verifying: %s", cycle, maxCycles, verifyCmd))
 			vOK, vOut := r.verifyGoal(goalCtx, sid, verifyCmd, verifyTimeout, spec)
+			if goalCtx.Err() != nil {
+				return finish(GoalCancelled, "")
+			}
 			summaryLine := compactLine(vOut, 160)
 			updateState(func(s *GoalState) {
 				s.LastVerifyOK = vOK
@@ -413,6 +434,9 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 				continue
 			}
 			// Verification passed, but plan still has pending items.
+			if noProgressCycles >= noProgressLimit {
+				return finish(GoalBlocked, "verification passed but plan steps remained incomplete without progress")
+			}
 			nextPrompt = fmt.Sprintf(
 				"Verification `%s` passed, but remaining plan steps are still incomplete: %s.\nFinish the remaining steps or update the plan if they are complete.",
 				verifyCmd, strings.Join(pendingPlan, "; "),
@@ -476,6 +500,7 @@ func (r *Runtime) verifyGoal(ctx context.Context, sid, cmd string, timeout time.
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ctx = tools.WithScope(ctx, sid, r.allowedToolsForSession(sess.Settings, spec.AllowedTools))
+	ctx = engine.WithApprovalMode(ctx, spec.ApprovalMode)
 	out, _ := r.Engine.ExecuteToolGate(ctx, sid, uuid.New().String(), protocol.ToolCall{ID: uuid.New().String(), Name: "run_command", Arguments: map[string]any{"command": cmd, "timeout_sec": int(timeout.Seconds())}}, spec.ApprovalMode == "plan", spec.ApprovalHook, nil)
 	return !out.IsError, out.Content
 }
@@ -519,8 +544,12 @@ func traceHadMutation(trace protocol.TurnTrace) bool {
 			continue
 		}
 		switch t.ToolName {
-		case "write_file", "edit_file", "apply_patch", "delete_file", "move_file", "git_commit":
+		case "write_file", "edit_file", "apply_patch", "delete_file", "move_file", "git_commit", "codemode", "spawn_agent":
 			return true
+		case "project_check":
+			if act, _ := t.Args["action"].(string); act == "format" {
+				return true
+			}
 		}
 	}
 	return false
@@ -539,15 +568,23 @@ func appendBounded(list []string, item string, maxLen int) []string {
 
 func compactLine(s string, maxChars int) string {
 	flat := strings.Join(strings.Fields(s), " ")
-	if len(flat) <= maxChars {
+	runes := []rune(flat)
+	if len(runes) <= maxChars {
 		return flat
 	}
-	return flat[:max(0, maxChars-1)] + "…"
+	if maxChars <= 1 {
+		return "…"
+	}
+	return string(runes[:maxChars-1]) + "…"
 }
 
 func tailText(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	return "…(truncated)\n" + s[len(s)-maxBytes:]
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return "…(truncated)\n" + s[start:]
 }

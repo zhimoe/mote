@@ -74,8 +74,14 @@ func (s *SQLiteStore) RemoveSchedule(ctx context.Context, sid, id string) error 
 	if err := s.checkOwner(ctx, sid); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, "DELETE FROM schedules WHERE session_id=? AND id=?", sid, id)
-	return err
+	res, err := s.db.ExecContext(ctx, "DELETE FROM schedules WHERE session_id=? AND id=?", sid, id)
+	if err != nil {
+		return err
+	}
+	if n, rErr := res.RowsAffected(); rErr == nil && n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 func (s *SQLiteStore) AdvanceSchedule(ctx context.Context, j Schedule, next time.Time) error {
 	if err := s.checkOwner(ctx, j.SessionID); err != nil {

@@ -254,8 +254,16 @@ func oauthHTTPClient(c *http.Client) *http.Client {
 	}
 }
 
-func fetchOAuthJSON(ctx context.Context, client *http.Client, method, rawURL string, body []byte) (int, http.Header, []byte, error) {
-	if err := validateOAuthEndpointURL(rawURL, true); err != nil {
+func isLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return isLoopbackHost(u.Hostname())
+}
+
+func fetchOAuthJSON(ctx context.Context, client *http.Client, method, rawURL string, body []byte, allowLoopbackHTTP bool) (int, http.Header, []byte, error) {
+	if err := validateOAuthEndpointURL(rawURL, allowLoopbackHTTP); err != nil {
 		return 0, nil, nil, err
 	}
 	var reader io.Reader
@@ -283,11 +291,12 @@ func fetchOAuthJSON(ctx context.Context, client *http.Client, method, rawURL str
 }
 
 func discoverOAuth(ctx context.Context, client *http.Client, resource string, cfg config.MCPOAuthConfig) (oauthDiscovery, error) {
+	allowLoop := isLoopbackURL(resource)
 	var prm protectedResourceMetadata
 	issuer := strings.TrimSpace(cfg.AuthorizationServer)
 	if issuer == "" {
 		var err error
-		prm, err = discoverProtectedResource(ctx, client, resource)
+		prm, err = discoverProtectedResource(ctx, client, resource, allowLoop)
 		if err != nil {
 			return oauthDiscovery{}, err
 		}
@@ -296,7 +305,7 @@ func discoverOAuth(ctx context.Context, client *http.Client, resource string, cf
 		}
 		issuer = strings.TrimSpace(prm.AuthorizationServers[0])
 	}
-	meta, err := discoverAuthorizationServer(ctx, client, issuer)
+	meta, err := discoverAuthorizationServer(ctx, client, issuer, allowLoop)
 	if err != nil {
 		return oauthDiscovery{}, err
 	}
@@ -310,7 +319,7 @@ func discoverOAuth(ctx context.Context, client *http.Client, resource string, cf
 	return oauthDiscovery{Resource: resource, Scopes: scopes, meta: meta}, nil
 }
 
-func discoverProtectedResource(ctx context.Context, client *http.Client, resource string) (protectedResourceMetadata, error) {
+func discoverProtectedResource(ctx context.Context, client *http.Client, resource string, allowLoopbackHTTP bool) (protectedResourceMetadata, error) {
 	candidates := make([]string, 0, 3)
 	if p, err := url.Parse(resource); err == nil {
 		// RFC 9728 inserts the well-known segment before the resource path.
@@ -318,7 +327,7 @@ func discoverProtectedResource(ctx context.Context, client *http.Client, resourc
 		candidates = append(candidates, originFromParsed(p)+"/.well-known/oauth-protected-resource")
 	}
 	for _, candidate := range candidates {
-		status, _, data, err := fetchOAuthJSON(ctx, client, http.MethodGet, candidate, nil)
+		status, _, data, err := fetchOAuthJSON(ctx, client, http.MethodGet, candidate, nil, allowLoopbackHTTP)
 		if err != nil || status != http.StatusOK {
 			continue
 		}
@@ -335,6 +344,9 @@ func discoverProtectedResource(ctx context.Context, client *http.Client, resourc
 		return prm, nil
 	}
 	// Fallback: probe the resource for WWW-Authenticate resource_metadata.
+	if err := validateOAuthEndpointURL(resource, allowLoopbackHTTP); err != nil {
+		return protectedResourceMetadata{}, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resource, nil)
 	if err == nil {
 		req.Header.Set("Accept", "application/json")
@@ -343,7 +355,7 @@ func discoverProtectedResource(ctx context.Context, client *http.Client, resourc
 			header := resp.Header.Get("WWW-Authenticate")
 			_ = resp.Body.Close()
 			if metadataURL := resourceMetadataFromHeader(header); metadataURL != "" {
-				status, _, data, err := fetchOAuthJSON(ctx, client, http.MethodGet, metadataURL, nil)
+				status, _, data, err := fetchOAuthJSON(ctx, client, http.MethodGet, metadataURL, nil, allowLoopbackHTTP)
 				if err == nil && status == http.StatusOK {
 					var prm protectedResourceMetadata
 					if err := json.Unmarshal(data, &prm); err == nil {
@@ -363,7 +375,25 @@ func discoverProtectedResource(ctx context.Context, client *http.Client, resourc
 }
 
 func originFromParsed(u *url.URL) string {
-	return u.Scheme + "://" + u.Host
+	if u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if scheme == "" || host == "" {
+		return ""
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]"
+	}
+	return scheme + "://" + host
 }
 
 func resourceMetadataFromHeader(header string) string {
@@ -385,10 +415,13 @@ func resourceMetadataFromHeader(header string) string {
 	return strings.TrimSpace(rest)
 }
 
-func discoverAuthorizationServer(ctx context.Context, client *http.Client, issuer string) (authServerMetadata, error) {
+func discoverAuthorizationServer(ctx context.Context, client *http.Client, issuer string, allowLoopbackHTTP bool) (authServerMetadata, error) {
 	issuer = strings.TrimSpace(issuer)
 	if issuer == "" {
 		return authServerMetadata{}, errors.New("empty OAuth authorization server")
+	}
+	if err := validateOAuthEndpointURL(issuer, allowLoopbackHTTP); err != nil {
+		return authServerMetadata{}, fmt.Errorf("invalid OAuth authorization server %q: %w", issuer, err)
 	}
 	u, err := url.Parse(issuer)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -409,7 +442,7 @@ func discoverAuthorizationServer(ctx context.Context, client *http.Client, issue
 	candidates = append(candidates, strings.TrimSuffix(issuer, "/")+"/.well-known/openid-configuration")
 	var lastErr error
 	for _, candidate := range candidates {
-		status, _, data, err := fetchOAuthJSON(ctx, client, http.MethodGet, candidate, nil)
+		status, _, data, err := fetchOAuthJSON(ctx, client, http.MethodGet, candidate, nil, allowLoopbackHTTP)
 		if err != nil {
 			lastErr = err
 			continue
@@ -426,19 +459,19 @@ func discoverAuthorizationServer(ctx context.Context, client *http.Client, issue
 		if strings.TrimSuffix(meta.Issuer, "/") != strings.TrimSuffix(issuer, "/") {
 			return authServerMetadata{}, fmt.Errorf("authorization server metadata issuer %q does not match %q", meta.Issuer, issuer)
 		}
-		if err := validateEndpointURL(meta.AuthorizationEndpoint); err != nil {
+		if err := validateOAuthEndpointURL(meta.AuthorizationEndpoint, allowLoopbackHTTP); err != nil {
 			return authServerMetadata{}, fmt.Errorf("invalid authorization_endpoint: %w", err)
 		}
-		if err := validateEndpointURL(meta.TokenEndpoint); err != nil {
+		if err := validateOAuthEndpointURL(meta.TokenEndpoint, allowLoopbackHTTP); err != nil {
 			return authServerMetadata{}, fmt.Errorf("invalid token_endpoint: %w", err)
 		}
 		if meta.RegistrationEndpoint != "" {
-			if err := validateEndpointURL(meta.RegistrationEndpoint); err != nil {
+			if err := validateOAuthEndpointURL(meta.RegistrationEndpoint, allowLoopbackHTTP); err != nil {
 				return authServerMetadata{}, fmt.Errorf("invalid registration_endpoint: %w", err)
 			}
 		}
 		if meta.RevocationEndpoint != "" {
-			if err := validateEndpointURL(meta.RevocationEndpoint); err != nil {
+			if err := validateOAuthEndpointURL(meta.RevocationEndpoint, allowLoopbackHTTP); err != nil {
 				return authServerMetadata{}, fmt.Errorf("invalid revocation_endpoint: %w", err)
 			}
 		}
@@ -451,14 +484,6 @@ func discoverAuthorizationServer(ctx context.Context, client *http.Client, issue
 		lastErr = errors.New("authorization server metadata not found")
 	}
 	return authServerMetadata{}, lastErr
-}
-
-func validateEndpointURL(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("expected an absolute http(s) URL, got %q", raw)
-	}
-	return nil
 }
 
 func chooseAuthMethod(requested, secret string, supported []string) string {
@@ -495,7 +520,7 @@ func registerOAuthClient(ctx context.Context, client *http.Client, disc oauthDis
 	if err != nil {
 		return "", "", "", err
 	}
-	status, _, data, err := fetchOAuthJSON(ctx, client, http.MethodPost, disc.meta.RegistrationEndpoint, raw)
+	status, _, data, err := fetchOAuthJSON(ctx, client, http.MethodPost, disc.meta.RegistrationEndpoint, raw, isLoopbackURL(disc.Resource))
 	if err != nil {
 		return "", "", "", err
 	}
@@ -552,7 +577,10 @@ type oauthTokenResponse struct {
 	Scope        string `json:"scope"`
 }
 
-func requestOAuthToken(ctx context.Context, client *http.Client, endpoint, clientID, clientSecret, authMethod string, form url.Values) (oauthTokenResponse, error) {
+func requestOAuthToken(ctx context.Context, client *http.Client, endpoint, clientID, clientSecret, authMethod string, form url.Values, allowLoopbackHTTP bool) (oauthTokenResponse, error) {
+	if err := validateOAuthEndpointURL(endpoint, allowLoopbackHTTP); err != nil {
+		return oauthTokenResponse{}, err
+	}
 	if form.Get("client_id") == "" && authMethod != "client_secret_basic" {
 		form.Set("client_id", clientID)
 	}
@@ -635,7 +663,7 @@ func refreshOAuthCredential(ctx context.Context, client *http.Client, cred *OAut
 	if cred.Resource != "" {
 		form.Set("resource", cred.Resource)
 	}
-	tok, err := requestOAuthToken(ctx, client, cred.TokenEndpoint, cred.ClientID, cred.ClientSecret, cred.TokenEndpointAuthMethod, form)
+	tok, err := requestOAuthToken(ctx, client, cred.TokenEndpoint, cred.ClientID, cred.ClientSecret, cred.TokenEndpointAuthMethod, form, isLoopbackURL(cred.Resource))
 	if err != nil {
 		return err
 	}
@@ -823,7 +851,7 @@ func Login(ctx context.Context, store *OAuthStore, name string, cfg config.MCPSe
 		"code_verifier": {verifier},
 		"resource":      {resource},
 	}
-	tok, err := requestOAuthToken(ctx, client, disc.meta.TokenEndpoint, clientID, clientSecret, authMethod, form)
+	tok, err := requestOAuthToken(ctx, client, disc.meta.TokenEndpoint, clientID, clientSecret, authMethod, form, isLoopbackURL(resource))
 	if err != nil {
 		return OAuthCredential{}, err
 	}
@@ -877,6 +905,9 @@ func Logout(ctx context.Context, store *OAuthStore, name string, cfg config.MCPS
 }
 
 func revokeOAuthToken(ctx context.Context, client *http.Client, cred OAuthCredential, token, hint string) error {
+	if err := validateOAuthEndpointURL(cred.RevocationEndpoint, isLoopbackURL(cred.Resource)); err != nil {
+		return err
+	}
 	form := url.Values{"token": {token}, "token_type_hint": {hint}}
 	if cred.TokenEndpointAuthMethod != "client_secret_basic" && cred.ClientID != "" {
 		form.Set("client_id", cred.ClientID)

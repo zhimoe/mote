@@ -69,6 +69,23 @@ type TurnState struct {
 	approvalWaitMS    atomic.Int64
 	mu                sync.Mutex
 	approvedFetchURLs map[string]bool
+	seenScopedRules   map[string]bool
+}
+
+func (s *TurnState) MarkScopedRulesSeen(rules string) bool {
+	if s == nil || rules == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seenScopedRules == nil {
+		s.seenScopedRules = make(map[string]bool)
+	}
+	if s.seenScopedRules[rules] {
+		return true
+	}
+	s.seenScopedRules[rules] = true
+	return false
 }
 
 func (s *TurnState) AddApprovalWait(ms int64) {
@@ -144,6 +161,15 @@ func (s *TurnState) HasApprovedFetchURLs(urls []string) bool {
 func CurrentTurn(ctx context.Context) *TurnState {
 	v, _ := ctx.Value(stateKey{}).(*TurnState)
 	return v
+}
+
+// WithApprovalMode attaches a lightweight TurnState carrying mode when running
+// standalone gated tool calls (such as /goal verification) outside RunTurn.
+func WithApprovalMode(ctx context.Context, mode string) context.Context {
+	if strings.TrimSpace(mode) == "" || CurrentTurn(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, stateKey{}, &TurnState{Mode: mode})
 }
 func (s *TurnState) Exhausted() bool { return s != nil && s.budget.Exhausted() }
 

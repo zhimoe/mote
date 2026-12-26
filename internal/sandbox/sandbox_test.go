@@ -96,8 +96,9 @@ func TestWorkspaceWriteRedirectsUnwritableTmpAndGoCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seatbelt Command: %v", err)
 	}
-	wantTmp := filepath.Join(cacheDir, "tmp")
-	wantGoCache := filepath.Join(cacheDir, "go-build")
+	wantWsCache := sb.workspaceCacheDir()
+	wantTmp := filepath.Join(wantWsCache, "tmp")
+	wantGoCache := filepath.Join(wantWsCache, "go-build")
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
 		if got := envLookup(cmd.Env, key); got != wantTmp {
 			t.Fatalf("seatbelt %s = %q, want %q", key, got, wantTmp)
@@ -110,6 +111,23 @@ func TestWorkspaceWriteRedirectsUnwritableTmpAndGoCache(t *testing.T) {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			t.Fatalf("expected runtime cache subdir %s to exist: %v", dir, err)
 		}
+	}
+
+	// 1b. Two different workspaces get isolated TMPDIR/GOCACHE subdirs and Seatbelt isolates them.
+	ws2 := t.TempDir()
+	sb2 := New(ws2, config.SandboxConfig{Mode: "workspace-write"})
+	sb2.detectFn = sb.detectFn
+	sb2.SetRuntimeEnv(nil, nil, []string{cacheDir}, nil)
+	cmd2, err := sb2.Command(t.Context(), "true")
+	if err != nil {
+		t.Fatalf("seatbelt Command ws2: %v", err)
+	}
+	if envLookup(cmd2.Env, "GOCACHE") == wantGoCache || envLookup(cmd2.Env, "TMPDIR") == wantTmp {
+		t.Fatalf("distinct workspaces must not share GOCACHE/TMPDIR: ws1=%q ws2=%q", wantGoCache, envLookup(cmd2.Env, "GOCACHE"))
+	}
+	profile1 := sb.buildSeatbeltProfile("workspace-write")
+	if !strings.Contains(profile1, `(deny file-write* (subpath "`+filepath.Join(cacheDir, "ws")+`"))`) {
+		t.Fatalf("seatbelt profile missing ws cache root deny:\n%s", profile1)
 	}
 
 	// 2. Host TMPDIR/GOCACHE already inside workspace is preserved.
@@ -169,6 +187,31 @@ func TestWorkspaceWriteRedirectsUnwritableTmpAndGoCache(t *testing.T) {
 	}
 	if got := envLookup(cmdBwrap.Env, "GOCACHE"); got != wantGoCache {
 		t.Fatalf("bwrap GOCACHE = %q, want %q", got, wantGoCache)
+	}
+
+	// 5. Linux bwrap read-only succeeds even if runtimeCacheDir does not exist on disk.
+	missingCache := filepath.Join(t.TempDir(), "does-not-exist", "cache")
+	sbBwrapRO := New(ws, config.SandboxConfig{Mode: "read-only"})
+	sbBwrapRO.detectFn = func() Status {
+		return Status{OS: "linux", Backend: "bwrap", Available: true, Mode: "read-only"}
+	}
+	sbBwrapRO.SetRuntimeEnv(nil, nil, []string{missingCache}, nil)
+	if _, err := sbBwrapRO.Command(t.Context(), "true"); err != nil {
+		t.Fatalf("bwrap read-only should not fail on missing runtimeCacheDir: %v", err)
+	}
+
+	// 6. Proxy env vars with embedded credentials are stripped from child env.
+	t.Setenv("HTTP_PROXY", "http://alice:supersecret@proxy.internal:8080")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+	cmdProxy, err := sb.Command(t.Context(), "true")
+	if err != nil {
+		t.Fatalf("Command with proxy env: %v", err)
+	}
+	if got := envLookup(cmdProxy.Env, "HTTP_PROXY"); got != "" {
+		t.Fatalf("expected credentialed HTTP_PROXY to be stripped, got %q", got)
+	}
+	if got := envLookup(cmdProxy.Env, "HTTPS_PROXY"); got != "http://127.0.0.1:7890" {
+		t.Fatalf("expected non-credentialed HTTPS_PROXY preserved, got %q", got)
 	}
 }
 

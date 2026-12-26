@@ -41,7 +41,7 @@ func (b *rateBudget) allow(heavy bool) bool {
 	return b.requests <= 128 && (!heavy || b.heavy <= 12)
 }
 func (s *Server) admit(w http.ResponseWriter, r *http.Request) bool {
-	heavy := strings.HasSuffix(r.Pattern, "/retry") || strings.HasSuffix(r.Pattern, "/compact") || strings.HasSuffix(r.Pattern, "/reload") || strings.HasSuffix(r.Pattern, "/prompt")
+	heavy := strings.HasSuffix(r.Pattern, "/retry") || strings.HasSuffix(r.Pattern, "/compact") || strings.HasSuffix(r.Pattern, "/reload") || strings.HasSuffix(r.Pattern, "/prompt") || strings.HasSuffix(r.Pattern, "/goal")
 	if !s.rate.allow(heavy) {
 		w.Header().Set("Retry-After", "1")
 		writeJSON(w, 429, map[string]string{"error": "rate limit exceeded"})

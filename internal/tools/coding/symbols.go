@@ -27,7 +27,7 @@ type symbol struct {
 	line, end, score int
 }
 
-var declPattern = regexp.MustCompile(`(?m)^[ \t]*(?:(?:export|default|async|pub|public|private|static|abstract|final|protected|internal|open)\s+)*(class|struct|def|fn|function|interface|type|enum|trait|const|let|var|func|impl|mod|record)\s+([\w$]+)`)
+var declPattern = regexp.MustCompile(`(?m)^(?:(?:export|default|async|pub|public|private|static|abstract|final|protected|internal|open)\s+)*(class|struct|def|fn|function|interface|type|enum|trait|const|let|var|func|impl|mod|record)\s+([\w$]+)|^[ \t]+(?:(?:export|default|async|pub|public|private|static|abstract|final|protected|internal|open)\s+)*(class|struct|def|fn|function|interface|type|enum|trait|func|impl|mod|record)\s+([\w$]+)`)
 
 func declarations(path string, data []byte) []symbol {
 	var out []symbol
@@ -63,7 +63,11 @@ func declarations(path string, data []byte) []symbol {
 	for line := range strings.SplitSeq(string(data), "\n") {
 		i++
 		if m := declPattern.FindStringSubmatch(line); m != nil {
-			out = append(out, symbol{path, m[2], m[1], i, i, 0})
+			kind, name := m[1], m[2]
+			if kind == "" {
+				kind, name = m[3], m[4]
+			}
+			out = append(out, symbol{path, name, kind, i, i, 0})
 		}
 	}
 	return out
@@ -110,7 +114,7 @@ func RegisterSymbols(reg *tools.Registry, ws string, allow func(context.Context,
 		budget := 64 << 20
 		visit := func(path string) error {
 			switch filepath.Ext(path) {
-			case ".go", ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".java", ".kt", ".cpp", ".h", ".swift", ".cs":
+			case ".go", ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift", ".cs":
 			default:
 				return nil
 			}
@@ -129,7 +133,10 @@ func RegisterSymbols(reg *tools.Registry, ws string, allow func(context.Context,
 				return nil
 			}
 			budget -= len(img.Data)
-			lines := strings.Split(strings.ToLower(string(img.Data)), "\n")
+			var lines []string
+			if len(terms) > 0 {
+				lines = strings.Split(strings.ToLower(string(img.Data)), "\n")
+			}
 			for _, s := range lookup(path, img.Data) {
 				name := strings.ToLower(s.name)
 				for _, term := range terms {

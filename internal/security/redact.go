@@ -19,6 +19,7 @@ var secretPatterns = []secretPattern{
 	{re: regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`), replacement: "[REDACTED]"},
 	{re: regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`), replacement: "[REDACTED]"},
 	{re: regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*`), replacement: "${1}[REDACTED]"},
+	{re: regexp.MustCompile(`(?i)((?:https?|socks5h?)://[^:/\s@]+:)([^/\s@]+)(@)`), replacement: "${1}[REDACTED]${3}"},
 	{re: regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`), replacement: "[REDACTED]"},
 }
 
@@ -84,6 +85,12 @@ func (r *Redactor) redactValue(v any) any {
 		return text
 	case map[string]any:
 		return r.RedactMap(val)
+	case []map[string]any:
+		out := make([]map[string]any, len(val))
+		for i, x := range val {
+			out[i] = r.RedactMap(x)
+		}
+		return out
 	case []any:
 		out := slices.Clone(val)
 		for i, x := range val {

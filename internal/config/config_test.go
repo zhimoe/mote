@@ -124,13 +124,28 @@ func TestConfigCannotRedirectWorkspace(t *testing.T) {
 
 func TestDocumentedDefaults(t *testing.T) {
 	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
+	def := Default()
 	for _, path := range []string{"", filepath.Join("..", "..", "config.example.json")} {
 		cfg, _, err := Load(t.TempDir(), path, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Server.Port != 4096 || cfg.Files.MaxUploadBytes != 8<<20 || cfg.Files.MaxSessionArtifacts != 32 {
-			t.Errorf("%q: port %d, files %+v", path, cfg.Server.Port, cfg.Files)
+		if cfg.Server.Port != def.Server.Port ||
+			cfg.Files.MaxUploadBytes != 8<<20 ||
+			cfg.Files.MaxSessionArtifacts != 32 ||
+			cfg.Sandbox.Mode != def.Sandbox.Mode ||
+			cfg.Sandbox.Require != def.Sandbox.Require ||
+			cfg.Sandbox.NoNetwork != def.Sandbox.NoNetwork ||
+			cfg.Permissions.Mode != def.Permissions.Mode ||
+			cfg.Permissions.AllowPrivateNet != def.Permissions.AllowPrivateNet ||
+			cfg.Web.FetchMaxBytes != def.Web.FetchMaxBytes ||
+			cfg.Web.FetchTimeoutSec != def.Web.FetchTimeoutSec ||
+			cfg.Agent.MaxTurns != def.Agent.MaxTurns ||
+			cfg.Agent.CompactThreshold != def.Agent.CompactThreshold ||
+			cfg.Agent.LSP != def.Agent.LSP ||
+			cfg.Agent.ShellSnapshots != def.Agent.ShellSnapshots ||
+			cfg.Profiles["deepseek"].ReasoningEffort != def.Profiles["deepseek"].ReasoningEffort {
+			t.Errorf("%q drifted from config.Default(): got=%+v want=%+v", path, cfg, def)
 		}
 	}
 }

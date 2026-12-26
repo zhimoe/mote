@@ -2,6 +2,7 @@ package llm
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -84,5 +85,40 @@ data: {"type":"response.completed","response":{"output":[]}}
 	out, err := p.Stream(t.Context(), Request{Model: "primary", ExtraHeaders: map[string]string{"X-Private": "first"}}, nil)
 	if err != nil || out.Text != "backup" || out.Metadata["fallback_model"] != "secondary" {
 		t.Fatal(out, err)
+	}
+}
+
+func TestNativeStreamErrorClassificationAndGeminiSeparation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "data:\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"maximum context length exceeded\"}}}\n\n")
+	}))
+	defer srv.Close()
+
+	p := &nativeProvider{profile: config.ProviderProfile{Provider: config.ProviderResponses, BaseURL: srv.URL}, key: "k", client: srv.Client()}
+	_, err := p.Stream(t.Context(), Request{Model: "gpt-4.1", Messages: []protocol.Message{{Role: "user", Content: "hi"}}}, nil)
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok || apiErr.Kind != ErrKindContextOverflow {
+		t.Fatalf("expected ErrKindContextOverflow *APIError, got %T %v", err, err)
+	}
+
+	// Verify Gemini keeps functionResponse separate from tool images and user steers.
+	payload := geminiPayload(Request{
+		Model: "gemini-2.5-pro",
+		Messages: []protocol.Message{
+			{Role: protocol.RoleAssistant, ToolCalls: []protocol.ToolCall{{ID: "c1", Name: "shot"}}},
+			{Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{
+				ToolCallID: "c1", Name: "shot", Content: "captured",
+				Images: []protocol.ImageAttachment{{MIMEType: "image/png", Data: "AAAA"}},
+			}},
+			{Role: protocol.RoleUser, Content: "steer note"},
+		},
+	})
+	contents := payload["contents"].([]object)
+	if len(contents) != 3 {
+		t.Fatalf("expected 3 separate Gemini content turns (model, functionResponse, user image+steer), got %d: %#v", len(contents), contents)
+	}
+	frParts := contents[1]["parts"].([]object)
+	if len(frParts) != 1 || frParts[0]["functionResponse"] == nil {
+		t.Fatalf("expected pure functionResponse turn, got %#v", frParts)
 	}
 }

@@ -29,7 +29,11 @@ func (p ProviderProfile) Features(model string) ModelCapabilities {
 		c.Reasoning = new(true)
 	}
 	if c.Temperature == nil {
-		c.Temperature = new(!strings.HasPrefix(strings.ToLower(model), "gpt-5"))
+		m := strings.ToLower(strings.TrimSpace(model))
+		fixedTemp := strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") ||
+			strings.HasPrefix(m, "o4") || strings.HasPrefix(m, "gpt-5") ||
+			strings.HasPrefix(m, "gpt-6")
+		c.Temperature = new(!fixedTemp)
 	}
 	return c
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -107,17 +108,21 @@ func (w languageWire) query(ws, path, text, lang, action string, line, col int) 
 		if method != "" {
 			if m["id"] != nil {
 				answer := lspObject{"id": m["id"], "error": lspObject{"code": -32601, "message": "unsupported client request"}}
-				if method == "workspace/configuration" {
+				switch method {
+				case "workspace/configuration":
 					params, _ := m["params"].(lspObject)
 					items, _ := params["items"].([]any)
 					answer = lspObject{"id": m["id"], "result": make([]any, len(items))}
+				case "client/registerCapability", "client/unregisterCapability", "window/workDoneProgress/create":
+					answer = lspObject{"id": m["id"], "result": nil}
 				}
 				if err := w.send(answer); err != nil {
 					return "", err
 				}
 			} else if action == "diagnostics" && method == "textDocument/publishDiagnostics" {
 				params, _ := m["params"].(lspObject)
-				if params["uri"] == uri {
+				gotURI, _ := params["uri"].(string)
+				if sameFileURI(gotURI, uri) {
 					return protocol.MarshalJSONString(params["diagnostics"]), nil
 				}
 			}
@@ -152,7 +157,19 @@ func (w languageWire) query(ws, path, text, lang, action string, line, col int) 
 		}
 	}
 }
-func RegisterLSP(reg *tools.Registry, ws string, sb *sandbox.Sandbox) func(context.Context, string) string {
+func sameFileURI(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Path, ub.Path)
+}
+
+func RegisterLSP(reg *tools.Registry, ws string, sb *sandbox.Sandbox, allow func(context.Context, string) bool) func(context.Context, string) string {
 	actions := []string{"definition", "implementation", "references", "hover", "documentSymbol", "diagnostics", "prepareCallHierarchy"}
 	execute := func(ctx context.Context, args map[string]any) (string, error) {
 		action := stringArg(args, "action")
@@ -162,6 +179,9 @@ func RegisterLSP(reg *tools.Registry, ws string, sb *sandbox.Sandbox) func(conte
 		path, err := workspace.Relative(ws, stringArg(args, "path"))
 		if err != nil {
 			return "", err
+		}
+		if allow != nil && !allow(ctx, path) {
+			return "", os.ErrPermission
 		}
 		lang, ok := languages[filepath.Ext(path)]
 		if !ok {
@@ -178,6 +198,9 @@ func RegisterLSP(reg *tools.Registry, ws string, sb *sandbox.Sandbox) func(conte
 		}
 		if !img.Exists {
 			return "", os.ErrNotExist
+		}
+		if _, err := exec.LookPath(lang.command[0]); err != nil {
+			return "", fmt.Errorf("language server %q not installed", lang.command[0])
 		}
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
@@ -213,15 +236,23 @@ func RegisterLSP(reg *tools.Registry, ws string, sb *sandbox.Sandbox) func(conte
 	}
 	reg.MustRegister(&tools.FuncTool{ToolName: "lsp", ToolDesc: "Query an installed language server for a workspace file. Positions are 1-based, column counts UTF-16 units.", Risk: protocol.RiskRead, IsTainted: true, ExecuteFn: execute, ToolParams: lspObject{"type": "object", "required": []string{"path", "action"}, "properties": lspObject{"path": lspObject{"type": "string"}, "action": lspObject{"type": "string", "enum": actions}, "line": lspObject{"type": "integer"}, "column": lspObject{"type": "integer"}}}})
 	return func(ctx context.Context, path string) string {
-		if _, ok := languages[filepath.Ext(path)]; !ok {
+		lang, ok := languages[filepath.Ext(path)]
+		if !ok {
+			return ""
+		}
+		if _, err := exec.LookPath(lang.command[0]); err != nil {
 			return ""
 		}
 		ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		result, err := execute(ctx, lspObject{"path": path, "action": "diagnostics"})
 		if err != nil {
-			return "\nDiagnostics unavailable: " + err.Error()
+			return ""
 		}
-		return "\nDiagnostics: " + result
+		trimmed := strings.TrimSpace(result)
+		if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+			return ""
+		}
+		return "\nDiagnostics: " + trimmed
 	}
 }

@@ -93,42 +93,66 @@ func responseImages(images []protocol.ImageAttachment) []object {
 
 func geminiPayload(r Request) object {
 	var contents []object
+	var lastIsFuncResp bool
 	system := r.System
+	appendContent := func(role string, parts []object, isFuncResp bool) {
+		if len(parts) == 0 {
+			return
+		}
+		if n := len(contents); n > 0 && contents[n-1]["role"] == role && lastIsFuncResp == isFuncResp {
+			contents[n-1]["parts"] = append(contents[n-1]["parts"].([]object), parts...)
+			return
+		}
+		contents = append(contents, object{"role": role, "parts": parts})
+		lastIsFuncResp = isFuncResp
+	}
 	for _, m := range r.Messages {
-		role := "user"
 		if m.Role == protocol.RoleSystem {
 			system += "\n" + m.Content
 			continue
 		}
+		if t := m.ToolRes; t != nil {
+			fr := object{"name": t.Name, "response": object{"result": t.Content, "error": t.IsError}}
+			if t.ToolCallID != "" {
+				fr["id"] = t.ToolCallID
+			}
+			appendContent("user", []object{{"functionResponse": fr}}, true)
+			if len(t.Images) > 0 {
+				imgParts := make([]object, 0, len(t.Images))
+				for _, img := range t.Images {
+					imgParts = append(imgParts, object{"inlineData": object{"mimeType": cmp.Or(img.MIMEType, "image/png"), "data": img.Data}})
+				}
+				appendContent("user", imgParts, false)
+			}
+			continue
+		}
+		role := "user"
 		if m.Role == protocol.RoleAssistant {
 			role = "model"
 		}
 		var parts []object
-		images := m.Images
-		if t := m.ToolRes; t != nil {
-			parts = append(parts, object{"functionResponse": object{"name": t.Name, "response": object{"result": t.Content, "error": t.IsError}}})
-			images = t.Images
-		} else if m.Content != "" {
+		if m.Content != "" {
 			parts = append(parts, object{"text": m.Content})
 		}
-		for _, img := range images {
+		for _, img := range m.Images {
 			parts = append(parts, object{"inlineData": object{"mimeType": cmp.Or(img.MIMEType, "image/png"), "data": img.Data}})
 		}
 		for _, tc := range m.ToolCalls {
-			part := object{"functionCall": object{"name": tc.Name, "args": tc.Arguments}}
+			args := tc.Arguments
+			if args == nil {
+				args = object{}
+			}
+			fc := object{"name": tc.Name, "args": args}
+			if tc.ID != "" {
+				fc["id"] = tc.ID
+			}
+			part := object{"functionCall": fc}
 			if sig, ok := m.Metadata["gemini_signature_"+tc.ID].(string); ok {
 				part["thoughtSignature"] = sig
 			}
 			parts = append(parts, part)
 		}
-		if len(parts) == 0 {
-			continue
-		}
-		if n := len(contents); n > 0 && contents[n-1]["role"] == role {
-			contents[n-1]["parts"] = append(contents[n-1]["parts"].([]object), parts...)
-		} else {
-			contents = append(contents, object{"role": role, "parts": parts})
-		}
+		appendContent(role, parts, false)
 	}
 	gen := object{}
 	if r.MaxTokens > 0 {
@@ -179,7 +203,9 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	if gem {
-		req.Header.Set("x-goog-api-key", p.key)
+		if p.key != "" {
+			req.Header.Set("x-goog-api-key", p.key)
+		}
 	} else if p.key != "" {
 		req.Header.Set("Authorization", "Bearer "+p.key)
 	}
@@ -203,15 +229,16 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 	scan.Buffer(nil, 16<<20)
 	for scan.Scan() {
 		data, ok := strings.CutPrefix(scan.Text(), "data:")
-		if !ok || strings.TrimSpace(data) == "[DONE]" {
+		trimmed := strings.TrimSpace(data)
+		if !ok || trimmed == "" || trimmed == "[DONE]" {
 			continue
 		}
 		var event object
-		if err := json.Unmarshal([]byte(data), &event); err != nil {
+		if err := json.Unmarshal([]byte(trimmed), &event); err != nil {
 			return out, err
 		}
 		if event["error"] != nil {
-			return out, errors.New("native API error event")
+			return out, classifyNativeStreamError(p.Name(), event["error"])
 		}
 		push := func(d Delta) {
 			text.WriteString(d.Text)
@@ -223,9 +250,12 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 		if gem {
 			err = geminiChunk(&out, event, push)
 		} else {
-			err = responseChunk(&out, event, push)
+			err = responseChunk(p.Name(), &out, event, push)
 		}
 		if err != nil {
+			out.Text = text.String()
+			out.Thinking = thought.String()
+			out.Usage.CostUSD = EstimateCost(r.Model, out.Usage)
 			return out, err
 		}
 	}
@@ -245,10 +275,53 @@ func num(m object, k string) int     { n, _ := m[k].(float64); return int(n) }
 func obj(m object, k string) object  { o, _ := m[k].(object); return o }
 func array(m object, k string) []any { a, _ := m[k].([]any); return a }
 
-func responseChunk(out *Response, e object, push func(Delta)) error {
+func classifyNativeStreamError(provider string, raw any) *APIError {
+	status := http.StatusInternalServerError
+	var code, msg string
+	switch v := raw.(type) {
+	case object:
+		if n := num(v, "code"); n >= 400 && n < 600 {
+			status = n
+		}
+		code = cmp.Or(str(v, "status"), str(v, "code"), str(v, "type"))
+		msg = cmp.Or(str(v, "message"), str(v, "error"))
+	case string:
+		msg = v
+	}
+	if msg == "" {
+		if b, err := json.Marshal(raw); err == nil {
+			msg = string(b)
+		} else {
+			msg = fmt.Sprint(raw)
+		}
+	}
+	combined := strings.TrimSpace(code + " " + msg)
+	lower := strings.ToLower(combined)
+	switch {
+	case strings.Contains(lower, "context_length") || strings.Contains(lower, "maximum context") ||
+		strings.Contains(lower, "too many tokens") || strings.Contains(lower, "prompt is too long") ||
+		strings.Contains(lower, "token count exceeds"):
+		return &APIError{Provider: provider, StatusCode: 400, Kind: ErrKindContextOverflow, Message: combined}
+	case strings.Contains(lower, "rate_limit") || strings.Contains(lower, "resource_exhausted") || status == 429:
+		return &APIError{Provider: provider, StatusCode: 429, Kind: ErrKindRateLimit, Message: combined}
+	case strings.Contains(lower, "overloaded") || strings.Contains(lower, "unavailable") || status == 529:
+		return &APIError{Provider: provider, StatusCode: 529, Kind: ErrKindOverloaded, Message: combined}
+	case status == 401 || status == 403 || strings.Contains(lower, "unauthenticated") || strings.Contains(lower, "permission_denied"):
+		return &APIError{Provider: provider, StatusCode: status, Kind: ErrKindAuth, Message: combined}
+	case status >= 400 && status < 500 || strings.Contains(lower, "invalid_argument") || strings.Contains(lower, "invalid_request"):
+		return &APIError{Provider: provider, StatusCode: 400, Kind: ErrKindBadRequest, Message: combined}
+	default:
+		return ClassifyHTTPStatus(provider, status, nil, combined)
+	}
+}
+
+func responseChunk(provider string, out *Response, e object, push func(Delta)) error {
 	switch e["type"] {
-	case "error", "response.failed":
-		return errors.New("Responses API stream failed")
+	case "error":
+		return classifyNativeStreamError(provider, cmp.Or[any](e["error"], e))
+	case "response.failed":
+		r := obj(e, "response")
+		return classifyNativeStreamError(provider, cmp.Or[any](r["error"], e))
 	case "response.output_text.delta", "response.refusal.delta":
 		push(Delta{Text: str(e, "delta")})
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
@@ -277,7 +350,9 @@ func responseChunk(out *Response, e object, push func(Delta)) error {
 				if tc.ID == "" || tc.Name == "" {
 					return errors.New("invalid Responses function call")
 				}
-				if err := json.Unmarshal([]byte(tc.RawArgs), &tc.Arguments); err != nil || tc.Arguments == nil {
+				if strings.TrimSpace(tc.RawArgs) == "" {
+					tc.Arguments = object{}
+				} else if err := json.Unmarshal([]byte(tc.RawArgs), &tc.Arguments); err != nil || tc.Arguments == nil {
 					return &InvalidToolArgsError{Index: i, ToolName: tc.Name, RawArgs: tc.RawArgs, Err: err}
 				}
 				out.ToolCalls = append(out.ToolCalls, tc)
@@ -318,7 +393,11 @@ func geminiChunk(out *Response, e object, push func(Delta)) error {
 				if str(f, "name") == "" {
 					return errors.New("missing Gemini function name")
 				}
-				out.ToolCalls = append(out.ToolCalls, protocol.ToolCall{ID: id, Name: str(f, "name"), Arguments: obj(f, "args")})
+				args := obj(f, "args")
+				if args == nil {
+					args = object{}
+				}
+				out.ToolCalls = append(out.ToolCalls, protocol.ToolCall{ID: id, Name: str(f, "name"), Arguments: args})
 			}
 		}
 	}

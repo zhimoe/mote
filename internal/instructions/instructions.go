@@ -112,7 +112,7 @@ func LoadProjectInstructions(workspace string) string {
 }
 
 func readInstruction(root *os.Root, name string, limit int) ([]byte, error) {
-	info, err := root.Stat(name)
+	info, err := root.Lstat(name)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +256,7 @@ func Scoped(ws, path string) string {
 	}
 	defer root.Close()
 	dir := filepath.Clean(path)
-	if info, err := root.Stat(dir); err != nil || !info.IsDir() {
+	if info, err := root.Lstat(dir); err != nil || !info.IsDir() {
 		dir = filepath.Dir(dir)
 	}
 	var b strings.Builder
@@ -266,6 +266,9 @@ func Scoped(ws, path string) string {
 			break
 		}
 		prefix = filepath.Join(prefix, part)
+		if info, err := root.Lstat(prefix); err != nil || !info.IsDir() {
+			break
+		}
 		for _, name := range []string{"AGENTS.override.md", "AGENTS.md"} {
 			file := filepath.Join(prefix, name)
 			remaining := (32 << 10) - b.Len() - len(file) - 64

@@ -190,6 +190,12 @@ func (r *Runtime) DeleteSession(ctx context.Context, id string) error {
 	if err := r.Store.DeleteSession(ctx, id); err != nil {
 		return err
 	}
+	r.goalMu.Lock()
+	for _, child := range children {
+		delete(r.goals, child)
+	}
+	delete(r.goals, id)
+	r.goalMu.Unlock()
 	for _, child := range children {
 		r.Engine.ForgetSession(child)
 		r.forgetSubmitIDs(child)
@@ -526,7 +532,6 @@ func (r *Runtime) Reload(ctx context.Context) error {
 		}
 		r.skillTools = next
 	}
-	r.refreshSystemPrompt()
 	if hasMCP {
 		var failures []error
 		for _, st := range r.MCP.Reload(ctx) {
@@ -535,10 +540,13 @@ func (r *Runtime) Reload(ctx context.Context) error {
 				failures = append(failures, fmt.Errorf("reload MCP %s: %s", st.Name, msg))
 			}
 		}
+		r.refreshSystemPrompt()
 		if len(failures) > 0 {
 			return errors.Join(failures...)
 		}
+		return nil
 	}
+	r.refreshSystemPrompt()
 	return nil
 }
 

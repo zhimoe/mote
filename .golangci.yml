@@ -15,6 +15,6 @@ linters:
   exclusions:
     rules:
       - linters: [errcheck]
-        path-except: 'internal/(config/config|store/[a-z]+|core/engine/[a-z]+|tools/web/web|tools/browser/browser|proc/[a-z_]+|security/audit|tools/coding/fs)\.go$'
+        path-except: 'internal/(config/config|store/[a-z_]+|core/engine/[a-z_]+|tools/web/web|tools/browser/browser|proc/[a-z_]+|security/audit|tools/coding/fs)\.go$'
       - linters: [errcheck]
         path: _test\.go$
