@@ -187,6 +187,8 @@ export function baseEnv(home: string, extra: Record<string, string> = {}): Recor
     HOME: home,
     MOTE_DATA_DIR: home,
     MOTE_CONFIG_DIR: home,
+    // Do not let background package installation race fixture cleanup.
+    MOTE_DISABLE_RUNTIME_ENV: "1",
     DEEPSEEK_API_KEY: "local-fixture",
     ...extra,
   };

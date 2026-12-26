@@ -29,7 +29,7 @@ try {
     $version = Run-Mote -Arguments @("--version")
     if ($version -notmatch "mote") { throw "version output missing: $version" }
     $help = Run-Mote -Arguments @("--help")
-    foreach ($needle in @("-p", "--print", "--json", "--image", "ask | auto | plan | yolo")) {
+    foreach ($needle in @("-p", "--print", "--json", "--image", "auto | yolo (plan is read-only)")) {
         if ($help -notmatch [regex]::Escape($needle)) { throw "help missing $needle" }
     }
     $runHelp = Run-Mote -Arguments @("run", "--help")
