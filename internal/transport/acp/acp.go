@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"sync"
 	"sync/atomic"
@@ -155,8 +156,13 @@ func (s *Server) send(f rpcFrame) error {
 	return err
 }
 
-func (s *Server) sendUpdate(sessionID string, update map[string]any) error {
-	return s.send(rpcFrame{
+func (s *Server) notify(f rpcFrame) {
+	if err := s.send(f); err != nil {
+		slog.Debug("ACP output failed")
+	}
+}
+func (s *Server) sendUpdate(sessionID string, update map[string]any) {
+	s.notify(rpcFrame{
 		Method: "session/update",
 		Params: map[string]any{
 			"sessionId": sessionID,
@@ -169,7 +175,7 @@ func (s *Server) replyResult(id, res any) {
 	if id == nil {
 		return
 	}
-	_ = s.send(rpcFrame{ID: id, Result: res})
+	s.notify(rpcFrame{ID: id, Result: res})
 }
 
 func (s *Server) replyError(id any, err error) {
@@ -184,7 +190,7 @@ func (s *Server) replyError(id any, err error) {
 		msg = ae.Message
 		data = ae.Data
 	}
-	_ = s.send(rpcFrame{ID: id, Error: &rpcError{Code: code, Message: msg, Data: data}})
+	s.notify(rpcFrame{ID: id, Error: &rpcError{Code: code, Message: msg, Data: data}})
 }
 
 func (s *Server) callClient(ctx context.Context, method string, params map[string]any) (rpcFrame, error) {
@@ -230,7 +236,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 		var f rpcFrame
 		if err := json.Unmarshal(raw, &f); err != nil {
-			_ = s.send(rpcFrame{Error: &rpcError{Code: errCodeParse, Message: "parse error"}})
+			s.notify(rpcFrame{Error: &rpcError{Code: errCodeParse, Message: "parse error"}})
 			continue
 		}
 		if f.Method == "" && f.ID != nil {

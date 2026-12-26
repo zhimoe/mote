@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -33,8 +34,8 @@ func declarations(path string, data []byte) []symbol {
 	var out []symbol
 	if filepath.Ext(path) == ".go" {
 		set := token.NewFileSet()
-		f, _ := parser.ParseFile(set, path, data, parser.SkipObjectResolution)
-		if f == nil {
+		f, parseErr := parser.ParseFile(set, path, data, parser.SkipObjectResolution)
+		if parseErr != nil && f == nil {
 			return nil
 		}
 		add := func(n ast.Node, kind, name string) {
@@ -108,7 +109,11 @@ func RegisterSymbols(reg *tools.Registry, ws string, allow func(context.Context,
 		if err != nil {
 			return "", err
 		}
-		defer root.Close()
+		defer func() {
+			if err := root.Close(); err != nil {
+				slog.Debug("failed to close root")
+			}
+		}()
 		terms := strings.Fields(strings.ToLower(stringArg(args, "query")))
 		var hits []symbol
 		budget := 64 << 20
@@ -122,7 +127,11 @@ func RegisterSymbols(reg *tools.Registry, ws string, allow func(context.Context,
 				return nil
 			}
 			info, err := root.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			if err != nil {
+				slog.Debug("skipping inaccessible symbol source")
+				return ctx.Err()
+			}
+			if !info.Mode().IsRegular() || info.Size() > 1<<20 {
 				return nil
 			}
 			if budget < int(info.Size()) || len(hits) > 50000 {
@@ -130,7 +139,8 @@ func RegisterSymbols(reg *tools.Registry, ws string, allow func(context.Context,
 			}
 			img, err := workspace.ReadLimited(root, path, 1<<20)
 			if err != nil {
-				return nil
+				slog.Debug("skipping unreadable symbol source")
+				return ctx.Err()
 			}
 			budget -= len(img.Data)
 			var lines []string

@@ -399,8 +399,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		if trusted && cfg.Web.FetchEnabled {
 			for _, file := range cfg.Agent.OpenAPIFiles {
 				if err := rt.registerAPI(file); err != nil {
-					_ = rt.Close()
-					return nil, fmt.Errorf("load API %s: %w", file, err)
+					return nil, errors.Join(fmt.Errorf("load API %s: %w", file, err), rt.Close())
 				}
 			}
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -43,7 +44,11 @@ func projectCheck(ws, kind, manifest string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer root.Close()
+	defer func() {
+		if err := root.Close(); err != nil {
+			slog.Debug("failed to close root")
+		}
+	}()
 	for _, file := range []string{"go.mod", "Cargo.toml", "package.json", "pyproject.toml"} {
 		if manifest != "" && manifest != file {
 			continue
@@ -87,7 +92,11 @@ func (r *Runtime) WatchStamp(sid, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer root.Close()
+	defer func() {
+		if err := root.Close(); err != nil {
+			slog.Debug("failed to close root")
+		}
+	}()
 	info, err := root.Lstat(path)
 	if os.IsNotExist(err) {
 		return "missing", nil

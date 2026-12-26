@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/url"
 	"os"
@@ -51,7 +52,11 @@ func (r *Runtime) registerAPI(file string) error {
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() {
+		if err := root.Close(); err != nil {
+			slog.Debug("failed to close root")
+		}
+	}()
 	data, err := workspace.ReadLimited(root, file, 1<<20)
 	if err != nil {
 		return err

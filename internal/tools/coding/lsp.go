@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -191,7 +192,11 @@ func RegisterLSP(reg *tools.Registry, ws string, sb *sandbox.Sandbox, allow func
 		if err != nil {
 			return "", err
 		}
-		defer root.Close()
+		defer func() {
+			if err := root.Close(); err != nil {
+				slog.Debug("failed to close root")
+			}
+		}()
 		img, err := workspace.ReadLimited(root, path, 2<<20)
 		if err != nil {
 			return "", err
@@ -215,7 +220,11 @@ func RegisterLSP(reg *tools.Registry, ws string, sb *sandbox.Sandbox, allow func
 		if err != nil {
 			return "", err
 		}
-		defer stdin.Close()
+		defer func() {
+			if err := stdin.Close(); err != nil {
+				slog.Debug("failed to close stdin")
+			}
+		}()
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return "", err
@@ -223,7 +232,15 @@ func RegisterLSP(reg *tools.Registry, ws string, sb *sandbox.Sandbox, allow func
 		if err := cmd.Start(); err != nil {
 			return "", err
 		}
-		defer func() { _ = proc.KillGroup(cmd); _ = cmd.Wait(); proc.ReleaseGroup(cmd) }()
+		defer func() {
+			defer proc.ReleaseGroup(cmd)
+			if err := proc.KillGroup(cmd); err != nil {
+				slog.Debug("language server group cleanup failed")
+			}
+			if err := cmd.Wait(); err != nil {
+				slog.Debug("language server exited after shutdown request")
+			}
+		}()
 		if err := proc.AttachGroup(cmd); err != nil {
 			return "", err
 		}

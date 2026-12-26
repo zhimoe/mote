@@ -186,7 +186,9 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 				fmt.Fprintf(stderr, "\n[tool] %v\n", ev.Payload["tool_name"])
 			case protocol.EventNotice:
 				if msg, ok := ev.Payload["message"].(string); ok && strings.TrimSpace(msg) != "" {
-					fmt.Fprintf(stderr, "\n[notice] %s\n", msg)
+					if _, err := fmt.Fprintf(stderr, "\n[notice] %s\n", msg); err != nil {
+						emitErr = errors.Join(emitErr, err)
+					}
 				}
 			case protocol.EventError:
 				fmt.Fprintf(stderr, "\n[error] %v\n", ev.Payload["error"])
@@ -211,7 +213,8 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 		case "json":
 			_, emitErr = fmt.Fprintln(stdout, string(b))
 		case "text":
-			fmt.Fprintln(stdout)
+			_, writeErr := fmt.Fprintln(stdout)
+			emitErr = errors.Join(emitErr, writeErr)
 		}
 		if err == nil && st.Status != runtime.GoalCompleted {
 			if st.LastError != "" {

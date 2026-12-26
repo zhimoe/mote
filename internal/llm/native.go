@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -100,7 +101,8 @@ func geminiPayload(r Request) object {
 			return
 		}
 		if n := len(contents); n > 0 && contents[n-1]["role"] == role && lastIsFuncResp == isFuncResp {
-			contents[n-1]["parts"] = append(contents[n-1]["parts"].([]object), parts...)
+			previous, _ := contents[n-1]["parts"].([]object)
+			contents[n-1]["parts"] = append(previous, parts...)
 			return
 		}
 		contents = append(contents, object{"role": role, "parts": parts})
@@ -218,9 +220,16 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 	if err != nil {
 		return Response{}, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			slog.Debug("failed to close resp.Body")
+		}
+	}()
 	if resp.StatusCode >= 400 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		if readErr != nil {
+			slog.Debug("incomplete HTTP error response", "status", resp.StatusCode)
+		}
 		return Response{}, ClassifyHTTPStatus(p.Name(), resp.StatusCode, resp.Header, string(data))
 	}
 	out := Response{Metadata: object{}}

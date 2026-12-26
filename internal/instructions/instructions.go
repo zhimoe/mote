@@ -254,7 +254,11 @@ func Scoped(ws, path string) string {
 	if err != nil {
 		return ""
 	}
-	defer root.Close()
+	defer func() {
+		if err := root.Close(); err != nil {
+			slog.Debug("failed to close root")
+		}
+	}()
 	dir := filepath.Clean(path)
 	if info, err := root.Lstat(dir); err != nil || !info.IsDir() {
 		dir = filepath.Dir(dir)

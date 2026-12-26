@@ -432,7 +432,9 @@ func (m *Manager) buildServerTools(ms *managedServer, rawTools []*mcpsdk.Tool) [
 		params := map[string]any{"type": "object", "properties": map[string]any{}}
 		if t.InputSchema != nil {
 			if raw, err := json.Marshal(t.InputSchema); err == nil {
-				_ = json.Unmarshal(raw, &params)
+				if err := json.Unmarshal(raw, &params); err != nil || params == nil {
+					continue
+				}
 			}
 		}
 		origToolName := t.Name
@@ -1119,7 +1121,9 @@ func (m *Manager) Close() {
 		_ = m.registry.ReplaceExtensions(ms.tools, nil, false)
 	}
 	if len(m.helperTools) > 0 {
-		_ = m.registry.ReplaceExtensions(m.helperTools, nil, false)
+		if err := m.registry.ReplaceExtensions(m.helperTools, nil, false); err != nil {
+			slog.Warn("failed to unregister MCP helpers")
+		}
 		m.helperTools = nil
 	}
 	clear(m.servers)

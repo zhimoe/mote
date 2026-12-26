@@ -165,7 +165,10 @@ func (h *v1Handler) Handle(ctx context.Context, req rpcFrame) {
 		}
 		s.cancelSession(sid)
 		s.rt.Engine.Cancel(sid)
-		_, _ = s.rt.CancelTurn(ctx, sid, "")
+		if _, err := s.rt.CancelTurn(ctx, sid, ""); err != nil {
+			s.replyError(req.ID, err)
+			return
+		}
 		if req.ID != nil {
 			s.replyResult(req.ID, map[string]any{})
 		}
@@ -318,13 +321,13 @@ func (h *v1Handler) replayHistory(sid string, sess protocol.Session, msgs []prot
 		switch m.Role {
 		case protocol.RoleUser:
 			if m.Content != "" {
-				_ = s.sendUpdate(sid, map[string]any{
+				s.sendUpdate(sid, map[string]any{
 					"sessionUpdate": "user_message_chunk",
 					"content":       map[string]any{"type": "text", "text": m.Content},
 				})
 			}
 			for _, img := range m.Images {
-				_ = s.sendUpdate(sid, map[string]any{
+				s.sendUpdate(sid, map[string]any{
 					"sessionUpdate": "user_message_chunk",
 					"content": map[string]any{
 						"type":     "image",
@@ -335,13 +338,13 @@ func (h *v1Handler) replayHistory(sid string, sess protocol.Session, msgs []prot
 			}
 		case protocol.RoleAssistant:
 			if m.Thinking != "" {
-				_ = s.sendUpdate(sid, map[string]any{
+				s.sendUpdate(sid, map[string]any{
 					"sessionUpdate": "agent_thought_chunk",
 					"content":       map[string]any{"type": "text", "text": m.Thinking},
 				})
 			}
 			if m.Content != "" {
-				_ = s.sendUpdate(sid, map[string]any{
+				s.sendUpdate(sid, map[string]any{
 					"sessionUpdate": "agent_message_chunk",
 					"content":       map[string]any{"type": "text", "text": m.Content},
 				})
@@ -360,7 +363,7 @@ func (h *v1Handler) replayHistory(sid string, sess protocol.Session, msgs []prot
 				if locs := extractToolLocations(tc.Arguments); len(locs) > 0 {
 					update["locations"] = locs
 				}
-				_ = s.sendUpdate(sid, update)
+				s.sendUpdate(sid, update)
 			}
 		case protocol.RoleTool:
 			if m.ToolRes != nil {
@@ -382,7 +385,7 @@ func (h *v1Handler) replayHistory(sid string, sess protocol.Session, msgs []prot
 					}
 					update["rawOutput"] = map[string]any{"content": m.ToolRes.Content}
 				}
-				_ = s.sendUpdate(sid, update)
+				s.sendUpdate(sid, update)
 			}
 		}
 	}
@@ -435,7 +438,7 @@ func (h *v1Handler) handleSetConfigOption(ctx context.Context, req rpcFrame) {
 
 	opts := h.sessionConfigOptions(sid)
 	s.replyResult(req.ID, map[string]any{"configOptions": opts})
-	_ = s.sendUpdate(sid, map[string]any{
+	s.sendUpdate(sid, map[string]any{
 		"sessionUpdate": "config_option_update",
 		"configOptions": opts,
 	})
@@ -553,12 +556,12 @@ func (h *v1Handler) emitTurnEvent(sid string, ev protocol.Event) {
 	s := h.server
 	switch ev.Type {
 	case protocol.EventTextDelta:
-		_ = s.sendUpdate(sid, map[string]any{
+		s.sendUpdate(sid, map[string]any{
 			"sessionUpdate": "agent_message_chunk",
 			"content":       map[string]any{"type": "text", "text": ev.Payload["text"]},
 		})
 	case protocol.EventThinkingDelta:
-		_ = s.sendUpdate(sid, map[string]any{
+		s.sendUpdate(sid, map[string]any{
 			"sessionUpdate": "agent_thought_chunk",
 			"content":       map[string]any{"type": "text", "text": ev.Payload["text"]},
 		})
@@ -579,13 +582,13 @@ func (h *v1Handler) emitTurnEvent(sid string, ev protocol.Event) {
 		if locs := extractToolLocations(args); len(locs) > 0 {
 			update["locations"] = locs
 		}
-		_ = s.sendUpdate(sid, update)
+		s.sendUpdate(sid, update)
 	case protocol.EventToolOutputDelta:
 		text := stringField(ev.Payload, "text")
 		if text == "" {
 			return
 		}
-		_ = s.sendUpdate(sid, map[string]any{
+		s.sendUpdate(sid, map[string]any{
 			"sessionUpdate": "tool_call_update",
 			"toolCallId":    ev.Payload["call_id"],
 			"status":        "in_progress",
@@ -618,7 +621,7 @@ func (h *v1Handler) emitTurnEvent(sid string, ev protocol.Event) {
 				"is_error": ev.Payload["is_error"],
 			}
 		}
-		_ = s.sendUpdate(sid, update)
+		s.sendUpdate(sid, update)
 	case protocol.EventPlanUpdated:
 		if items, ok := ev.Payload["items"].([]protocol.PlanItem); ok {
 			h.emitPlanUpdate(sid, items)
@@ -642,21 +645,21 @@ func (h *v1Handler) emitPlanUpdate(sid string, items []protocol.PlanItem) {
 			Status:   status,
 		})
 	}
-	_ = h.server.sendUpdate(sid, map[string]any{
+	h.server.sendUpdate(sid, map[string]any{
 		"sessionUpdate": "plan",
 		"entries":       entries,
 	})
 }
 
 func (h *v1Handler) emitModeUpdate(sid, modeID string) {
-	_ = h.server.sendUpdate(sid, map[string]any{
+	h.server.sendUpdate(sid, map[string]any{
 		"sessionUpdate": "current_mode_update",
 		"currentModeId": modeID,
 	})
 }
 
 func (h *v1Handler) emitConfigOptionsUpdate(sid string) {
-	_ = h.server.sendUpdate(sid, map[string]any{
+	h.server.sendUpdate(sid, map[string]any{
 		"sessionUpdate": "config_option_update",
 		"configOptions": h.sessionConfigOptions(sid),
 	})
@@ -667,7 +670,7 @@ func (h *v1Handler) emitAvailableCommands(sid string) {
 	if len(cmds) == 0 {
 		return
 	}
-	_ = h.server.sendUpdate(sid, map[string]any{
+	h.server.sendUpdate(sid, map[string]any{
 		"sessionUpdate":     "available_commands_update",
 		"availableCommands": cmds,
 	})

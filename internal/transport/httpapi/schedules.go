@@ -135,7 +135,9 @@ func (s *Server) dispatchDue(db *store.SQLiteStore, now time.Time) {
 		if err != nil {
 			s.logger.Warn("dispatch schedule failed", "id", j.ID, "session_id", j.SessionID, "error", err)
 			if errors.Is(err, store.ErrNotFound) {
-				_ = db.RemoveSchedule(ctx, j.SessionID, j.ID)
+				if rmErr := db.RemoveSchedule(ctx, j.SessionID, j.ID); rmErr != nil {
+					s.logger.Warn("remove orphaned schedule", "id", j.ID, "error", rmErr)
+				}
 			} else if advErr := db.AdvanceSchedule(ctx, j, now.Add(30*time.Second)); advErr != nil {
 				s.logger.Warn("backoff schedule failed", "id", j.ID, "error", advErr)
 			}

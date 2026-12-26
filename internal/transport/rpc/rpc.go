@@ -695,7 +695,9 @@ func parseAskClientResult(raw any) protocol.AskResponse {
 	if list, ok := m["answers"].([]any); ok && len(list) > 0 {
 		b, err := json.Marshal(list)
 		if err == nil {
-			_ = json.Unmarshal(b, &resp.Answers)
+			if err := json.Unmarshal(b, &resp.Answers); err != nil {
+				resp.Answers = nil
+			}
 		}
 	}
 	return resp

@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"time"
@@ -61,8 +62,10 @@ func exportTrace(ctx context.Context, t protocol.TurnTrace) {
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := telemetryClient.Do(req)
 		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
+			_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			if closeErr := resp.Body.Close(); drainErr != nil || closeErr != nil {
+				slog.Debug("telemetry response cleanup failed")
+			}
 		}
 	}()
 }
