@@ -216,8 +216,10 @@ func TestSecretProfileDirRejected(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	ws := t.TempDir()
-	bin := filepath.Join(ws, "fake-ab")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho ok\n"), 0o700); err != nil {
+	// LookPath requires an executable extension on Windows. The profile
+	// guard must reject this request before trying to run the placeholder.
+	bin := filepath.Join(ws, "fake-ab.exe")
+	if err := os.WriteFile(bin, nil, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	reg := tools.NewRegistry()
