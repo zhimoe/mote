@@ -1209,10 +1209,6 @@ func runningCommandHeartbeat(group []*entry) string {
 	return fmt.Sprintf(" (%s)", dur)
 }
 
-func toolGroupSummary(group []*entry, cat toolCategory, running bool) string {
-	return toolGroupSummaryStyled(group, cat, running, false)
-}
-
 func toolGroupSummaryStyled(group []*entry, cat toolCategory, running, expanded bool) string {
 	labelStyle := toolStyle
 	if expanded {

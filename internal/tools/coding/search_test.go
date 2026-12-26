@@ -113,3 +113,27 @@ func TestGrepCleanOutputWithoutBenchmarkHints(t *testing.T) {
 		}
 	}
 }
+
+func TestGrepFallbackIgnores(t *testing.T) {
+	t.Setenv("PATH", "")
+	t.Setenv("MOTE_TOOLS_DIR", "")
+	ws := t.TempDir()
+	root, err := os.OpenRoot(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.Mkdir("pkg", 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{".gitignore": "*.go\n/pkg/hidden.txt\n", "pkg/.gitignore": "!keep.go\n", "pkg/keep.go": "", "pkg/skip.go": "", "pkg/hidden.txt": ""} {
+		if err := root.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	err = walkSearch(t.Context(), ws, root, "pkg", func(file string) error { got = append(got, filepath.ToSlash(file)); return nil })
+	if err != nil || strings.Join(got, ",") != "pkg/.gitignore,pkg/keep.go" {
+		t.Fatalf("files=%v err=%v", got, err)
+	}
+}

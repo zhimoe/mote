@@ -342,7 +342,11 @@ func (s *Sandbox) isWritablePath(backend, mode, candidate string) bool {
 	roots = append(roots, s.Cfg.WriteRoots...)
 	roots = append(roots, s.writableDirs...)
 	if backend == "bwrap" {
-		roots = append(roots, "/tmp")
+		// A fresh tmpfs hides host subdirectories. Only /tmp itself and
+		// explicitly rebound roots are available inside the sandbox.
+		if cand == resolveSymlinksBestEffort("/tmp") {
+			return true
+		}
 	}
 	for _, r := range roots {
 		root := resolveSymlinksBestEffort(r)

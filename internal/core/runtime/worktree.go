@@ -139,25 +139,27 @@ func (t *agentTree) review() ([]workspace.Change, string, string) {
 func (t *agentTree) remove() error {
 	// Restore only known agent edits. A normal Git removal then refuses
 	// unreviewed files, unlike a forced removal of a dirty checkout.
+	// Keep the private parent open so Windows can delete the checkout
+	// while ApplyBatch can still roll back a refused removal.
+	base := filepath.Dir(t.dir)
 	var undo []workspace.Change
 	for name, c := range t.changes {
 		if !c.After.Exists && !c.Before.Exists {
 			continue
 		}
-		undo = append(undo, workspace.Change{Path: name, Before: c.After, After: c.Before})
+		undo = append(undo, workspace.Change{Path: filepath.Join(filepath.Base(t.dir), name), Before: c.After, After: c.Before})
 	}
-	root, err := os.OpenRoot(t.dir)
+	root, err := os.OpenRoot(base)
 	if err != nil {
 		return err
 	}
-	defer root.Close()
 	err = workspace.ApplyBatch(context.Background(), root, undo, func() error {
 		return t.git(context.Background(), "worktree", "remove", t.dir)
 	})
-	if err != nil {
+	if err = errors.Join(err, root.Close()); err != nil {
 		return err
 	}
-	return os.Remove(filepath.Dir(t.dir))
+	return os.Remove(base)
 }
 
 func (t *agentTree) close(id string) {

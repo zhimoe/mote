@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -28,7 +29,10 @@ func TestPersistentInputHistoryAndSearch(t *testing.T) {
 		t.Fatalf("history file content unexpected: %s", data)
 	}
 	info, err := os.Stat(m.historyPath)
-	if err != nil || info.Mode().Perm() != 0o600 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("history permissions = %v err=%v", info.Mode().Perm(), err)
 	}
 	// A new model over the same workspace data directory reloads history.

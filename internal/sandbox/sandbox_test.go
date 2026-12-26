@@ -21,6 +21,9 @@ func TestEnvironmentPreservesToolchainVars(t *testing.T) {
 		"http_proxy", "https_proxy", "all_proxy", "no_proxy",
 	}
 	for _, key := range keys {
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
 		t.Setenv(key, "keep-"+key)
 	}
 	env := Environment()
@@ -31,6 +34,9 @@ func TestEnvironmentPreservesToolchainVars(t *testing.T) {
 		}
 	}
 	for _, key := range keys {
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
 		if got[key] != "keep-"+key {
 			t.Fatalf("Environment() missing preserved %s=%q (got %q)", key, "keep-"+key, got[key])
 		}

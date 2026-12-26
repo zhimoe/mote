@@ -376,12 +376,25 @@ func walkSearch(ctx context.Context, ws string, root *os.Root, target string, vi
 		}
 	}
 	targetSlash := filepath.ToSlash(target)
+	ignores := searchIgnores{}
 	return fs.WalkDir(root.FS(), targetSlash, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if p != targetSlash {
+			skip, err := ignores.ignored(root, p, d.IsDir())
+			if err != nil {
+				return err
+			}
+			if skip {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
 		}
 		if d.IsDir() {
 			if p != targetSlash {
