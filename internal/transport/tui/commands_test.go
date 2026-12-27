@@ -173,7 +173,7 @@ func TestPickerFilterAndTrustStatus(t *testing.T) {
 
 func TestAgentStatusRequiresTerminalTrace(t *testing.T) {
 	m, rt := newTestModel(t, "fixture-key")
-	child, err := rt.Engine.EnsureSession(t.Context(), "child", "child", m.sessionID, "general")
+	child, err := rt.EnsureSession(t.Context(), "child", "child", m.sessionID, "general")
 	if err != nil {
 		t.Fatal(err)
 	}

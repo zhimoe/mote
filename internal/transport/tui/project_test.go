@@ -40,7 +40,7 @@ func TestLocalInitReview(t *testing.T) {
 	if m.initDraft != nil {
 		t.Fatal("unchanged instructions prompted twice")
 	}
-	c, err := rt.Engine.EstimateContext(m.ctx, m.sessionID, nil)
+	c, err := rt.EstimateContext(m.ctx, m.sessionID, nil)
 	if err != nil || c.Conversation != 0 {
 		t.Fatalf("local command leaked: %+v %v", c, err)
 	}
@@ -113,7 +113,7 @@ func TestContextSourcesAndCompaction(t *testing.T) {
 		}
 		parent = msg.ID
 	}
-	c, err := rt.Engine.EstimateContext(m.ctx, m.sessionID, nil)
+	c, err := rt.EstimateContext(m.ctx, m.sessionID, nil)
 	if err != nil || c.Conversation <= 0 || c.Conversation >= 10000 || c.Results != 100 || c.Instructions == 0 || c.Definitions == 0 || c.Window == 0 {
 		t.Fatalf("%+v %v", c, err)
 	}
@@ -121,7 +121,7 @@ func TestContextSourcesAndCompaction(t *testing.T) {
 	if got := strings.Join(m.entries[len(m.entries)-1].lines, " "); !strings.Contains(got, "/compact") || !strings.Contains(got, "%") {
 		t.Fatal(got)
 	}
-	limited, err := rt.Engine.EstimateContext(m.ctx, m.sessionID, []string{"read_file"})
+	limited, err := rt.EstimateContext(m.ctx, m.sessionID, []string{"read_file"})
 	if err != nil || limited.Definitions >= c.Definitions {
 		t.Fatalf("scope ignored: %+v %v", limited, err)
 	}

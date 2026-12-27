@@ -47,7 +47,7 @@ func TestShellSnapshotRewind(t *testing.T) {
 	if err != nil || len(msgs) == 0 {
 		t.Fatal(err)
 	}
-	if n, err := rt.Engine.Rewind(ctx, "s", msgs[0].ID); err != nil || n != 1 {
+	if n, err := rt.engine.Rewind(ctx, "s", msgs[0].ID); err != nil || n != 1 {
 		t.Fatalf("rewind %d %v %+v", n, err, msgs)
 	}
 	if got, err := os.ReadFile(file); err != nil || string(got) != "before" {

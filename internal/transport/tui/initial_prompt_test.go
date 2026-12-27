@@ -70,7 +70,7 @@ func newPromptTestModel(t *testing.T, p llm.Provider) (*model, *runtime.Runtime,
 		t.Fatalf("runtime.New: %v", err)
 	}
 	t.Cleanup(func() { _ = rt.Close() })
-	sess, err := rt.Engine.EnsureSession(t.Context(), "initial-prompt", "CLI Session", "", "")
+	sess, err := rt.EnsureSession(t.Context(), "initial-prompt", "CLI Session", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

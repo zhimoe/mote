@@ -24,7 +24,7 @@ type LogoutResult struct {
 func (r *Runtime) LogoutProvider(_ context.Context, sessionID, provider string) (LogoutResult, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {
-		provider, _ = r.Engine.SessionModel(sessionID)
+		provider, _ = r.engine.SessionModel(sessionID)
 	}
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {
@@ -66,16 +66,16 @@ func (r *Runtime) LogoutProvider(_ context.Context, sessionID, provider string) 
 		return out, nil
 	}
 
-	active, _ := r.Engine.SessionModel(sessionID)
+	active, _ := r.engine.SessionModel(sessionID)
 	if !strings.EqualFold(active, provider) {
 		return out, nil
 	}
 
 	next := nextUsableProvider(creds)
 	if next == "" {
-		r.Engine.SetProvider("", "", nil)
+		r.engine.SetProvider("", "", nil)
 		if sessionID != "" {
-			r.Engine.SetSessionModel(sessionID, engine.ModelChoice{})
+			r.engine.SetSessionModel(sessionID, engine.ModelChoice{})
 		}
 		return out, nil
 	}

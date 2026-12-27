@@ -30,7 +30,7 @@ func (r *Runtime) switchModel(id, providerName, model string) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	curProv, _ := r.Engine.SessionModel("")
+	curProv, _ := r.engine.SessionModel("")
 	name, prof := r.Config.ActiveProfile(cmp.Or(providerName, curProv))
 	if model != "" {
 		prof.Model = model
@@ -51,8 +51,8 @@ func (r *Runtime) switchModel(id, providerName, model string) error {
 	if r.Redactor != nil {
 		r.Redactor.AddSecrets(apiKey)
 	}
-	r.Engine.SetProfile(name, prof)
-	r.Engine.SetProvider(name, prof.Model, prov)
+	r.engine.SetProfile(name, prof)
+	r.engine.SetProvider(name, prof.Model, prov)
 	r.recordModelSwitch(name + "/" + prof.Model)
 	return nil
 }
@@ -71,7 +71,7 @@ func (r *Runtime) switchSessionModel(id, providerName, model string) error {
 	r.mu.RLock()
 	curProv := cmp.Or(providerName, sess.Provider)
 	if curProv == "" {
-		curProv, _ = r.Engine.SessionModel(id)
+		curProv, _ = r.engine.SessionModel(id)
 	}
 	name, prof := r.Config.ActiveProfile(curProv)
 	if (providerName == "" || name == sess.Provider) && sess.Model != "" {
@@ -103,7 +103,7 @@ func (r *Runtime) switchSessionModel(id, providerName, model string) error {
 	if r.Redactor != nil {
 		r.Redactor.AddSecrets(apiKey)
 	}
-	r.Engine.SetSessionModel(id, engine.ModelChoice{
+	r.engine.SetSessionModel(id, engine.ModelChoice{
 		Provider: prov, Name: name, Model: prof.Model, ThinkingLevel: settings.ThinkingLevel,
 	})
 	r.recordModelSwitch(name + "/" + prof.Model)
@@ -173,7 +173,7 @@ func (r *Runtime) setSessionThinkingLevel(sessionID, level string) (string, erro
 	if !sameWorkspacePath(sess.Workspace, r.Config.Workspace) {
 		return "", store.ErrNotFound
 	}
-	engProv, engModel := r.Engine.SessionModel(sessionID)
+	engProv, engModel := r.engine.SessionModel(sessionID)
 	provName := cmp.Or(sess.Provider, engProv)
 	model := cmp.Or(sess.Model, engModel)
 	r.mu.RLock()
@@ -206,7 +206,7 @@ func (r *Runtime) setSessionThinkingLevel(sessionID, level string) (string, erro
 }
 
 func (r *Runtime) setDefaultThinkingLevel(level string) (string, error) {
-	provName, model := r.Engine.SessionModel("")
+	provName, model := r.engine.SessionModel("")
 	r.mu.RLock()
 	prof := r.Config.Profiles[provName]
 	r.mu.RUnlock()
@@ -246,6 +246,6 @@ func (r *Runtime) setDefaultThinkingLevel(level string) (string, error) {
 			return "", err
 		}
 	}
-	r.Engine.SetProfile(provName, prof)
+	r.engine.SetProfile(provName, prof)
 	return level, nil
 }

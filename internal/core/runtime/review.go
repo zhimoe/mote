@@ -134,6 +134,6 @@ func (r *Runtime) ReviewChange(ctx context.Context, sid, id string, reject bool,
 	if decision, reason := r.Policy.Evaluate(sid, "apply_patch", protocol.RiskWrite, map[string]any{"path": name}); decision == security.DecisionDeny {
 		return "", errors.New(reason)
 	}
-	err = r.Engine.ApplyReviewed(ctx, sid, []workspace.Change{{Path: sn.Path, Before: current, After: target}})
+	err = r.engine.ApplyReviewed(ctx, sid, []workspace.Change{{Path: sn.Path, Before: current, After: target}})
 	return "Restored " + name, err
 }

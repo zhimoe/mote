@@ -147,7 +147,7 @@ func TestPromptFIFO(t *testing.T) {
 func TestExplicitRetry(t *testing.T) {
 	rt := queueRuntime(t, false, echoProvider{})
 	ctx := t.Context()
-	if _, err := rt.Engine.EnsureSession(ctx, "s", "title", "", ""); err != nil {
+	if _, err := rt.EnsureSession(ctx, "s", "title", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	db := rt.Store.(store.JobStore)
@@ -186,7 +186,7 @@ func TestWaitingTurnRecovery(t *testing.T) {
 	ctx := t.Context()
 	p := &heldProvider{make(chan struct{}, 2), make(chan struct{}, 2)}
 	rt := queueRuntime(t, false, p)
-	if _, err := rt.Engine.EnsureSession(ctx, "s", "title", "", ""); err != nil {
+	if _, err := rt.EnsureSession(ctx, "s", "title", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	db := rt.Store.(store.JobStore)

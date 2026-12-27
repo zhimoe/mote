@@ -123,7 +123,7 @@ func (r *Runtime) SendAgent(ctx context.Context, parentID, id, message string, a
 	if err := r.baseCtx.Err(); err != nil {
 		return err
 	}
-	if r.background[id] != nil || r.Engine.Running(id) {
+	if r.background[id] != nil || r.engine.Running(id) {
 		return engine.ErrSessionBusy
 	}
 	scope, ok := r.agentScopes[id]

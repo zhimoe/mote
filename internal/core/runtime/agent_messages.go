@@ -176,7 +176,7 @@ func (r *Runtime) agentSummary(ctx context.Context, sess protocol.Session) (Agen
 		out.Question, _ = r.Redactor.RedactString(run.pending.text)
 	}
 	r.agentMu.Unlock()
-	if run != nil || r.Engine.Running(sess.ID) {
+	if run != nil || r.engine.Running(sess.ID) {
 		return out, nil
 	}
 	traces, err := r.Store.ListTraces(ctx, sess.ID, 1)

@@ -96,7 +96,7 @@ func (r *Runtime) Capabilities(surface CapabilitySurface) CapabilitiesReport {
 	trusted := r.Trusted
 	r.mu.RUnlock()
 
-	prov, model := r.Engine.ActiveModel()
+	prov, model := r.engine.ActiveModel()
 	features := []string{
 		"streaming",
 		"thinking",
@@ -157,7 +157,7 @@ func (r *Runtime) Capabilities(surface CapabilitySurface) CapabilitiesReport {
 
 // ThinkingLevel returns the effective reasoning effort for sessionID (or active default).
 func (r *Runtime) ThinkingLevel(sessionID string) string {
-	prov, model := r.Engine.SessionModel(sessionID)
+	prov, model := r.engine.SessionModel(sessionID)
 	r.mu.RLock()
 	prof := r.Config.Profiles[prov]
 	r.mu.RUnlock()
@@ -165,7 +165,7 @@ func (r *Runtime) ThinkingLevel(sessionID string) string {
 	if kind == "" {
 		kind = config.ProviderType(prov)
 	}
-	level := r.Engine.SessionThinkingLevel(sessionID)
+	level := r.engine.SessionThinkingLevel(sessionID)
 	if level == "" {
 		level = prof.ReasoningEffort
 	}
@@ -179,7 +179,7 @@ func (r *Runtime) ModelsCatalog(sessionID string) ModelsReport {
 	creds := r.Credentials
 	r.mu.RUnlock()
 
-	activeProv, activeModel := r.Engine.SessionModel(sessionID)
+	activeProv, activeModel := r.engine.SessionModel(sessionID)
 	names := make([]string, 0, len(cfg.Profiles))
 	for name := range cfg.Profiles {
 		names = append(names, name)

@@ -201,7 +201,6 @@ var dependencies = map[string][]string{
 	"internal/version":   {},
 	"internal/workspace": {},
 	"pkg/mote": {
-		"internal/core/engine",
 		"internal/core/runtime",
 		"internal/llm",
 		"internal/mcp",
@@ -213,16 +212,16 @@ var dependencies = map[string][]string{
 
 var graphPath = flag.String("architecture.dot", "", "write the verified cross-platform import graph to this DOT file")
 
-func TestImportBoundaries(t *testing.T) {
+func walkProductionFiles(t *testing.T, visit func(rel, pkg, absPath string) error) {
+	t.Helper()
 	root := filepath.Join("..", "..")
-	seen := map[string]map[string]bool{}
-	fset := token.NewFileSet()
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if path != root && slices.Contains([]string{".git", "node_modules", "dist", "dist-test", "bin", "vendor", ".venv"}, d.Name()) {
+			name := d.Name()
+			if path != root && (name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || slices.Contains([]string{"node_modules", "dist", "dist-test", "bin", "vendor"}, name)) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -235,6 +234,17 @@ func TestImportBoundaries(t *testing.T) {
 			return err
 		}
 		pkg := filepath.ToSlash(filepath.Dir(rel))
+		return visit(rel, pkg, path)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImportBoundaries(t *testing.T) {
+	seen := map[string]map[string]bool{}
+	fset := token.NewFileSet()
+	walkProductionFiles(t, func(rel, pkg, path string) error {
 		if seen[pkg] == nil {
 			seen[pkg] = map[string]bool{}
 		}
@@ -243,18 +253,9 @@ func TestImportBoundaries(t *testing.T) {
 			t.Errorf("%s: production package %s has no dependency policy", rel, pkg)
 			return nil
 		}
-		mode := parser.ImportsOnly
-		if checkSelectors(pkg) {
-			mode = parser.SkipObjectResolution
-		}
-		file, err := parser.ParseFile(fset, path, nil, mode)
+		file, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
 		if err != nil {
 			return err
-		}
-		if checkSelectors(pkg) {
-			checkLayerAPI(pkg, file, func(pos token.Pos, msg string) {
-				t.Errorf("%s: %s", fset.Position(pos), msg)
-			})
 		}
 		for _, imp := range file.Imports {
 			name, err := strconv.Unquote(imp.Path.Value)
@@ -272,10 +273,8 @@ func TestImportBoundaries(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for pkg, allowed := range dependencies {
+	for _, pkg := range slices.Sorted(maps.Keys(dependencies)) {
+		allowed := dependencies[pkg]
 		if seen[pkg] == nil {
 			t.Errorf("stale package policy: %s", pkg)
 		}
@@ -324,27 +323,36 @@ func TestLayerPolicy(t *testing.T) {
 			t.Errorf("internal/llm may only depend on config and protocol, got %s", dep)
 		}
 	}
-	for pkg, deps := range dependencies {
-		for _, dep := range deps {
+	for _, dep := range dependencies["internal/memory"] {
+		if dep != "internal/config" && dep != "internal/protocol" && dep != "internal/tools" {
+			t.Errorf("internal/memory may only depend on config, protocol, and tools, got %s", dep)
+		}
+	}
+	for _, pkg := range slices.Sorted(maps.Keys(dependencies)) {
+		for _, dep := range dependencies[pkg] {
 			switch {
 			case (pkg == "cmd/mote" || pkg == "cmd/mote-server") && dep != cliPkg:
 				t.Errorf("%s may only import %s, got %s", pkg, cliPkg, dep)
 			case pkg == "cmd/mote-gateway" && dep != "platform/gateway":
 				t.Errorf("gateway entry point must not import %s", dep)
-			case strings.HasPrefix(dep, "internal/transport/") && pkg != "internal/cli":
+			case strings.HasPrefix(dep, "internal/transport/") && pkg != cliPkg:
 				t.Errorf("%s must not assemble transport %s", pkg, dep)
-			case dep == "internal/cli" && pkg != "cmd/mote" && pkg != "cmd/mote-server":
+			case dep == cliPkg && pkg != "cmd/mote" && pkg != "cmd/mote-server":
 				t.Errorf("%s must not import the CLI", pkg)
-			case dep == "pkg/mote":
+			case dep == sdkPkg:
 				t.Errorf("%s must not depend on the public SDK", pkg)
-			case strings.HasPrefix(pkg, "internal/tools/") && (strings.HasPrefix(dep, "internal/core/") || strings.HasPrefix(dep, "platform/") || strings.HasPrefix(dep, "cmd/") || strings.HasPrefix(dep, "pkg/") || dep == "internal/plugins" || dep == "internal/mcp"):
+			case pkg == sdkPkg && (dep == enginePkg || adapter(dep) || strings.HasPrefix(dep, "internal/tools/") || strings.HasPrefix(dep, "platform/") || strings.HasPrefix(dep, "cmd/")):
+				t.Errorf("%s must not depend on %s", pkg, dep)
+			case (pkg == "internal/tools" || strings.HasPrefix(pkg, "internal/tools/")) && (strings.HasPrefix(dep, "internal/core/") || adapter(dep) || strings.HasPrefix(dep, "platform/") || strings.HasPrefix(dep, "cmd/") || strings.HasPrefix(dep, "pkg/") || isExtensionPkg(dep) || dep == "internal/llm"):
 				t.Errorf("%s must remain a capability leaf, imports %s", pkg, dep)
-			case pkg == "internal/core/engine" && (strings.HasPrefix(dep, "internal/tools/") || dep == "internal/core/runtime"):
+			case pkg == "internal/tools" && strings.HasPrefix(dep, "internal/tools/"):
+				t.Errorf("%s must not import concrete tool package %s", pkg, dep)
+			case pkg == enginePkg && (strings.HasPrefix(dep, "internal/tools/") || dep == runtimePkg || isExtensionPkg(dep)):
 				t.Errorf("engine must not import %s", dep)
-			case pkg == "internal/core/runtime" && (strings.HasPrefix(dep, "platform/") || strings.HasPrefix(dep, "cmd/") || dep == "internal/cli"):
+			case pkg == runtimePkg && (adapter(dep) || strings.HasPrefix(dep, "platform/") || strings.HasPrefix(dep, "cmd/") || strings.HasPrefix(dep, "pkg/")):
 				t.Errorf("runtime must not import %s", dep)
-			case pkg == "platform/gateway" && dep != "internal/protocol":
-				t.Errorf("gateway must not depend on %s", dep)
+			case strings.HasPrefix(pkg, "platform/") && dep != "internal/protocol" && !strings.HasPrefix(dep, "platform/"):
+				t.Errorf("%s must not depend on %s", pkg, dep)
 			}
 		}
 	}

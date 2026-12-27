@@ -124,5 +124,5 @@ func (r *Runtime) PreviewRewind(ctx context.Context, sessionID, targetMsgID stri
 	if !sameWorkspacePath(sess.Workspace, r.Config.Workspace) {
 		return protocol.RewindPreview{}, store.ErrNotFound
 	}
-	return r.Engine.PreviewRewind(ctx, sessionID, targetMsgID)
+	return r.engine.PreviewRewind(ctx, sessionID, targetMsgID)
 }

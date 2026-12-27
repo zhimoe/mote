@@ -34,7 +34,7 @@ func (r *Runtime) registerBuiltinTools() {
 		SpillDir:     tools.ToolOutputDir(r.Config.DataDir),
 		MaxReadBytes: min(60000, max(4096, cmp.Or(r.Config.Agent.MaxToolOutputBytes, 65536)-2048)),
 		Journal: func(ctx context.Context, changes []workspace.Change, apply func() error) error {
-			return r.Engine.Journal(ctx, sessionIDFromCtx(ctx), changes, apply)
+			return r.engine.Journal(ctx, sessionIDFromCtx(ctx), changes, apply)
 		},
 		OnPlanUpdate: func(ctx context.Context, items []protocol.PlanItem) {
 			if state := engine.CurrentTurn(ctx); state != nil {
@@ -49,7 +49,7 @@ func (r *Runtime) registerBuiltinTools() {
 		return tools.Allowed(ctx, "read_file") && dec == security.DecisionAllow && !security.IsSensitiveWorkspacePath(r.Config.Workspace, path)
 	}
 	if r.Trusted {
-		r.Engine.ScopedInstructions = func(path string) string {
+		r.engine.ScopedInstructions = func(path string) string {
 			rel, err := workspace.Relative(cmp.Or(r.logicalWorkspace, r.Config.Workspace), path)
 			if err != nil {
 				rel = path
@@ -65,7 +65,7 @@ func (r *Runtime) registerBuiltinTools() {
 				cfg.NoNetwork = true
 				lspSB = sandbox.New(r.Config.Workspace, cfg)
 			}
-			r.Engine.Diagnostics = coding.RegisterLSP(r.Registry, r.Config.Workspace, lspSB, canReadWorkspaceFile)
+			r.engine.Diagnostics = coding.RegisterLSP(r.Registry, r.Config.Workspace, lspSB, canReadWorkspaceFile)
 		}
 	}
 	if r.filesEnabled {
@@ -159,7 +159,7 @@ func (r *Runtime) registerBuiltinTools() {
 		if state == nil || state.Exhausted() {
 			return "", fmt.Errorf("no active turn with available budget")
 		}
-		res, _ := r.Engine.ExecuteToolGate(ctx, tc.sessionID, state.ID, protocol.ToolCall{
+		res, _ := r.engine.ExecuteToolGate(ctx, tc.sessionID, state.ID, protocol.ToolCall{
 			ID:        "codemode-" + uuid.New().String(),
 			Name:      toolName,
 			Arguments: args,
@@ -361,7 +361,7 @@ func (r *Runtime) registerBuiltinTools() {
 
 			var finalBuf strings.Builder
 			childCtx := withTurnContext(ctx, childTurn)
-			child, err := r.Engine.RunTurn(childCtx, input, func(ev protocol.Event) {
+			child, err := r.engine.RunTurn(childCtx, input, func(ev protocol.Event) {
 				switch ev.Type {
 				case protocol.EventToolCallStart, protocol.EventToolOutputDelta, protocol.EventToolCallResult, protocol.EventError, protocol.EventUsage, protocol.EventPlanUpdated, protocol.EventNotice:
 					ev.Payload["subagent_id"] = childID

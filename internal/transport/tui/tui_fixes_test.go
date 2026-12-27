@@ -98,14 +98,14 @@ func TestEnterAcceptsAutocompleteAndSubdirSpaceQuoting(t *testing.T) {
 	if got := m.input.Value(); got != "/mode " {
 		t.Fatalf("Tab on /mode = %q, want %q", got, "/mode ")
 	}
-	_, origModel := rt.Engine.SessionModel(m.sessionID)
+	_, origModel := rt.SessionModel(m.sessionID)
 	m.input.SetValue("/mode yolo")
 	m.updateAutocomplete()
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if got := rt.Policy.SessionMode(m.sessionID); got != "yolo" {
 		t.Fatalf("after /mode yolo, mode = %q, want yolo", got)
 	}
-	if _, gotModel := rt.Engine.SessionModel(m.sessionID); gotModel != origModel {
+	if _, gotModel := rt.SessionModel(m.sessionID); gotModel != origModel {
 		t.Fatalf("model changed unexpectedly from %q to %q", origModel, gotModel)
 	}
 

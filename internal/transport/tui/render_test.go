@@ -34,7 +34,7 @@ func newTestModel(t *testing.T, envKey string) (*model, *runtime.Runtime) {
 	}
 	t.Cleanup(func() { _ = rt.Close() })
 
-	if _, err := rt.Engine.EnsureSession(t.Context(), "test-session", "CLI Session", "", ""); err != nil {
+	if _, err := rt.EnsureSession(t.Context(), "test-session", "CLI Session", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	m := newModel(t.Context(), rt, "test-session")
@@ -419,7 +419,7 @@ func TestLoginWizardAnthropicFlow(t *testing.T) {
 	if m.login != nil {
 		t.Fatal("wizard did not close after save")
 	}
-	if prov, model := rt.Engine.SessionModel(m.sessionID); prov != "anthropic" || model != "claude-sonnet-4-20250514" {
+	if prov, model := rt.SessionModel(m.sessionID); prov != "anthropic" || model != "claude-sonnet-4-20250514" {
 		t.Fatalf("session model = %s/%s", prov, model)
 	}
 }
@@ -450,7 +450,7 @@ func TestLoginWizardDeepSeekFlow(t *testing.T) {
 	if m.login != nil {
 		t.Fatal("wizard did not close after save")
 	}
-	prov, model := rt.Engine.SessionModel(m.sessionID)
+	prov, model := rt.SessionModel(m.sessionID)
 	if prov != "deepseek" || model != "deepseek-flash" {
 		t.Fatalf("session model = %s/%s", prov, model)
 	}
@@ -568,7 +568,7 @@ func TestLoginWizardCustomKeyless(t *testing.T) {
 	if !prof.Keyless() || prof.BaseURL != "http://127.0.0.1:1234/v1" || prof.Model != "qwen3" {
 		t.Fatalf("profile = %+v", prof)
 	}
-	prov, model := rt.Engine.SessionModel(m.sessionID)
+	prov, model := rt.SessionModel(m.sessionID)
 	if prov != "local" || model != "qwen3" {
 		t.Fatalf("session model = %s/%s", prov, model)
 	}

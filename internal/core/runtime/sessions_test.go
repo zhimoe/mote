@@ -89,11 +89,11 @@ func TestAgentListingAndAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child, err := rt.Engine.EnsureSession(t.Context(), "child", "Subagent", parent.ID, "general")
+	child, err := rt.engine.EnsureSession(t.Context(), "child", "Subagent", parent.ID, "general")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fork, err := rt.Engine.Fork(t.Context(), parent.ID, "", "")
+	fork, err := rt.engine.Fork(t.Context(), parent.ID, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestLogoutProviderSwitchesSession(t *testing.T) {
 	if _, ok := creds.Providers["deepseek"]; ok {
 		t.Fatal("deepseek credential still stored")
 	}
-	if prov, _ := rt.Engine.SessionModel(sess.ID); prov != "openai" {
+	if prov, _ := rt.engine.SessionModel(sess.ID); prov != "openai" {
 		t.Fatalf("session provider = %q, want openai", prov)
 	}
 }

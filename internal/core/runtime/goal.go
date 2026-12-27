@@ -127,7 +127,7 @@ func (r *Runtime) StopGoal(sessionID string) bool {
 		return false
 	}
 	cancel()
-	r.Engine.Cancel(sid)
+	r.engine.Cancel(sid)
 	return true
 }
 
@@ -501,7 +501,7 @@ func (r *Runtime) verifyGoal(ctx context.Context, sid, cmd string, timeout time.
 	defer cancel()
 	ctx = tools.WithScope(ctx, sid, r.allowedToolsForSession(sess.Settings, spec.AllowedTools))
 	ctx = engine.WithApprovalMode(ctx, spec.ApprovalMode)
-	out, _ := r.Engine.ExecuteToolGate(ctx, sid, uuid.New().String(), protocol.ToolCall{ID: uuid.New().String(), Name: "run_command", Arguments: map[string]any{"command": cmd, "timeout_sec": int(timeout.Seconds())}}, spec.ApprovalMode == "plan", spec.ApprovalHook, nil)
+	out, _ := r.engine.ExecuteToolGate(ctx, sid, uuid.New().String(), protocol.ToolCall{ID: uuid.New().String(), Name: "run_command", Arguments: map[string]any{"command": cmd, "timeout_sec": int(timeout.Seconds())}}, spec.ApprovalMode == "plan", spec.ApprovalHook, nil)
 	return !out.IsError, out.Content
 }
 

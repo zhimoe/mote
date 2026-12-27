@@ -25,7 +25,7 @@ func TestResumeRestoresPermissionMode(t *testing.T) {
 	if _, err := rt.SetSessionMode(t.Context(), sess.ID, "plan"); err != nil {
 		t.Fatal(err)
 	}
-	rt.Engine.ForgetSession(sess.ID)
+	rt.ForgetSession(sess.ID)
 	var out bytes.Buffer
 	NewServer(rt, nil, &out).handle(t.Context(), rpcFrame{ID: 1, Method: "session/resume", Params: map[string]any{"session_id": sess.ID}})
 	if !strings.Contains(out.String(), `"mode":"plan"`) || rt.Policy.SessionMode(sess.ID) != "plan" {
@@ -68,12 +68,12 @@ func TestLoadRestoresModelThinkingAndDisabledTools(t *testing.T) {
 	if err := rt.SetSessionDisabledTools(t.Context(), sess.ID, []string{"glob"}); err != nil {
 		t.Fatal(err)
 	}
-	rt.Engine.ForgetSession(sess.ID)
+	rt.ForgetSession(sess.ID)
 
 	var out bytes.Buffer
 	server := NewServer(rt, nil, &out)
 	server.handle(t.Context(), rpcFrame{ID: 1, Method: "session/load", Params: map[string]any{"sessionId": sess.ID}})
-	if prov, model := rt.Engine.SessionModel(sess.ID); prov != "deepseek" || model != "deepseek-flash" {
+	if prov, model := rt.SessionModel(sess.ID); prov != "deepseek" || model != "deepseek-flash" {
 		t.Fatalf("restored model = %s/%s", prov, model)
 	}
 	if got := rt.ThinkingLevel(sess.ID); got != "low" {

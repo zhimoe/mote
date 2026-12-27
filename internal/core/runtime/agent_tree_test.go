@@ -78,7 +78,7 @@ func TestDeleteSessionDrainsAgentTree(t *testing.T) {
 	}
 	middle := onlyChild("parent")
 	leaf := onlyChild(middle)
-	fork, err := rt.Engine.Fork(ctx, "parent", "", "unrelated")
+	fork, err := rt.engine.Fork(ctx, "parent", "", "unrelated")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -133,7 +133,7 @@ func (r *Runtime) ApplyInstructions(ctx context.Context, sid string, d *Instruct
 	if decision, reason := r.Policy.Evaluate(sid, "write_file", protocol.RiskWrite, args); decision == security.DecisionDeny {
 		return errors.New(reason)
 	}
-	if err := r.Engine.ApplyInstructionDraft(ctx, sid, d.change); err != nil {
+	if err := r.engine.ApplyInstructionDraft(ctx, sid, d.change); err != nil {
 		return err
 	}
 	if r.Trusted {

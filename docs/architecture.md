@@ -27,14 +27,14 @@ Mote 是单二进制 Go Agent 运行时，同时服务本地终端 Coding 与外
 | 能力叶子 | `internal/tools/*`、`internal/memory`、`internal/mcp`、`internal/plugins`、`internal/skills` | `internal/tools/*` 禁止导入 `internal/core`、`internal/transport`、`internal/cli`、`internal/mcp`、`internal/plugins`、`platform`、`pkg`、`cmd`；`internal/memory` 仅依赖 `config`、`protocol`、`tools` |
 | 传输面 | `internal/transport/{tui,headless,acp,rpc,httpapi}` | 互为平级，禁止互相导入或导入 `internal/cli`。通过 Runtime 访问 Engine 和 Provider |
 | 组合根 | `internal/cli`、`cmd/mote*` | 仅 `cmd/mote` 与 `cmd/mote-server` 可导入 `internal/cli` |
-| 公开 SDK | `pkg/mote` | 仅依赖 `core/engine`、`core/runtime`、`llm`、`mcp`、`protocol`、`tools`；不得被内部包导入 |
+| 公开 SDK | `pkg/mote` | 仅依赖 `core/runtime`、`llm`、`mcp`、`protocol`、`tools`；不得被内部包导入 |
 | 独立控制面 | `platform/gateway`、`cmd/mote-gateway` | 禁止导入内核 `internal/core`、`internal/transport`、`internal/cli` 或工具包；只允许共享 `internal/protocol` |
 
 ### 如何检查依赖变更
 
-- `go test -count=1 ./internal/architecture` 扫描各平台生产 Go 文件的仓库内导入。新增包、越权依赖、失效包和未使用的白名单项都会失败。测试文件不计入生产依赖。
-- `TestTransitiveLayerBoundaries` 检查跨平台依赖图，报告一条最短违规路径。CLI 与 Transport 到 Engine、LLM 和具体工具的路径必须经过 Runtime。多条路径分别受约束。Engine 可以使用工具注册表和注入的 Hooks，不能经辅助包引入具体工具、插件实现或 Runtime。
-- `TestImportBoundaries` 还检查 Go AST。CLI 与 Transport 不能读取 `.Engine`，会话操作和回合类型统一从 [Runtime](../internal/core/runtime/transport.go) 获取。接入层和 Engine 禁止构造 Provider、工具注册表或依赖具体 SQLite/内存存储类型。HTTP 队列、调度及事件总线仍可使用存储接口。检查覆盖包别名与方法值，按选择器名称保留 `Register` 和 `MustRegister`，不进行动态调用分析。
+- `go test -count=1 ./internal/architecture` 扫描各平台生产 Go 文件的仓库内导入（自动跳过 `testdata`、隐藏目录及构建输出目录）。新增包、越权依赖、失效包和未使用的白名单项都会失败。测试文件不计入生产依赖。
+- `TestTransitiveLayerBoundaries` 检查跨平台依赖图，报告一条最短违规路径。CLI、Transport 与公开 SDK 到 Engine、LLM 和具体工具的路径必须经过 Runtime，多条路径分别受约束；`platform/*` 与 `cmd/mote-gateway` 禁止传递触达除 `internal/protocol` 外的任何内核包；Engine 与 `internal/tools` 不能经辅助包引入具体工具、扩展实现或 Runtime。
+- `TestLayerAPI` 检查 Go AST 级契约：`Runtime.engine` 保持非导出，由编译器强制 CLI、Transport 与 `pkg/mote` 通过 [Runtime](../internal/core/runtime/transport.go) 访问引擎操作与回合类型；接入层、Engine、SessionBus 与 `pkg/mote` 禁止直接构造 Provider（含 `NewProvider` 与具体 Provider 结构体）、工具注册表或依赖具体 SQLite/内存存储类型；接入层与 Engine 禁止注册或变更工具注册表（外部包选择器如 `sql.Register` 除外）。HTTP 队列、调度及事件总线仍可使用存储接口。
 - 评审新增依赖时，先说明为什么需要跨包能力，再核对直接依赖与传递路径。可用以下命令导出全部平台的生产依赖图，箭头从调用包指向被导入包。Graphviz 渲染为可选步骤。
 
 ```sh

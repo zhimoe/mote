@@ -103,7 +103,7 @@ func TestRuntimeTurnAuditAndRewind(t *testing.T) {
 	if len(msgs) < 2 {
 		t.Fatalf("expected >= 2 messages, got %d", len(msgs))
 	}
-	restored, err := rt.Engine.Rewind(t.Context(), "s1", msgs[0].ID)
+	restored, err := rt.engine.Rewind(t.Context(), "s1", msgs[0].ID)
 	if err != nil || restored != 1 {
 		t.Fatalf("Rewind: restored=%d err=%v", restored, err)
 	}
@@ -168,15 +168,15 @@ func TestSameSessionMutualExclusion(t *testing.T) {
 		t.Fatalf("expected ErrSessionBusy, got %v", err2)
 	}
 
-	if _, err := rt.Engine.Rewind(t.Context(), "same-sess", "x"); !errors.Is(err, engine.ErrSessionBusy) {
+	if _, err := rt.engine.Rewind(t.Context(), "same-sess", "x"); !errors.Is(err, engine.ErrSessionBusy) {
 		t.Errorf("rewind busy: %v", err)
 	}
-	if _, err := rt.Engine.Compact(t.Context(), "same-sess", nil); !errors.Is(err, engine.ErrSessionBusy) {
+	if _, err := rt.engine.Compact(t.Context(), "same-sess", nil); !errors.Is(err, engine.ErrSessionBusy) {
 		t.Errorf("compact busy: %v", err)
 	}
 
 	// Cancel the active turn and verify next turn succeeds.
-	rt.Engine.Cancel("same-sess")
+	rt.engine.Cancel("same-sess")
 	wg.Wait()
 	if err1 != nil && !errors.Is(err1, context.Canceled) {
 		t.Fatalf("active turn returned unexpected error after cancel: %v", err1)
@@ -307,7 +307,7 @@ func TestConcurrentCallbackIsolationAndEmptySessionRewind(t *testing.T) {
 	if err != nil || len(msgs) < 2 {
 		t.Fatalf("ListBranch: msgs=%d err=%v", len(msgs), err)
 	}
-	restored, err := rt2.Engine.Rewind(t.Context(), trace.SessionID, msgs[0].ID)
+	restored, err := rt2.engine.Rewind(t.Context(), trace.SessionID, msgs[0].ID)
 	if err != nil || restored != 1 {
 		t.Fatalf("Rewind empty-ID session: restored=%d err=%v", restored, err)
 	}

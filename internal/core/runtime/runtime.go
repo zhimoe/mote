@@ -93,7 +93,7 @@ type Runtime struct {
 	Skills           *skills.Manager
 	Commands         map[string]instructions.CustomCommand
 	Subagents        map[string]instructions.SubagentProfile
-	Engine           *engine.Engine
+	engine           *engine.Engine
 	Trusted          bool
 	httpClient       *http.Client
 	logicalWorkspace string
@@ -197,10 +197,10 @@ func (r *Runtime) DeleteSession(ctx context.Context, id string) error {
 	delete(r.goals, id)
 	r.goalMu.Unlock()
 	for _, child := range children {
-		r.Engine.ForgetSession(child)
+		r.engine.ForgetSession(child)
 		r.forgetSubmitIDs(child)
 	}
-	r.Engine.ForgetSession(id)
+	r.engine.ForgetSession(id)
 	r.forgetSubmitIDs(id)
 	return nil
 }
@@ -379,7 +379,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		baseCtx:        baseCtx, baseCancel: baseCancel,
 	}
 
-	rt.Engine = engine.New(engine.Dependencies{
+	rt.engine = engine.New(engine.Dependencies{
 		Config:           cfg,
 		LogicalWorkspace: logicalWS,
 		Provider:         prov,
@@ -392,7 +392,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		Auditor:          auditor,
 		Plugins:          plugMgr,
 	})
-	rt.Engine.SetCheckpointSource(rt.contextCheckpoint)
+	rt.engine.SetCheckpointSource(rt.contextCheckpoint)
 
 	if !opts.DisableTools {
 		rt.registerBuiltinTools()
@@ -480,7 +480,7 @@ func (r *Runtime) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.
 		depth:        in.Depth,
 	})
 	r.refreshSystemPrompt()
-	trace, err := r.Engine.RunTurn(turnCtx, in, emit)
+	trace, err := r.engine.RunTurn(turnCtx, in, emit)
 	if !r.Config.Sandbox.NoNetwork {
 		exportTrace(ctx, trace)
 	}
@@ -599,7 +599,7 @@ func (r *Runtime) Doctor() DoctorReport {
 	trusted := r.Trusted
 	r.mu.RUnlock()
 
-	prov, model := r.Engine.ActiveModel()
+	prov, model := r.engine.ActiveModel()
 	active, deferred := r.Registry.ListNames()
 	bPath, bOK := browser.Available(cfg.Web.BrowserBinary)
 	return DoctorReport{

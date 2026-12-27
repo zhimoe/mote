@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/llm"
 	"github.com/zhimoe/mote/internal/mcp"
@@ -28,7 +27,7 @@ const (
 )
 
 // ErrSessionBusy is returned when a second turn starts concurrently on a busy session.
-var ErrSessionBusy = engine.ErrSessionBusy
+var ErrSessionBusy = runtime.ErrSessionBusy
 
 // Event is a streaming agent event.
 type Event = protocol.Event
@@ -275,7 +274,7 @@ func (a *Agent) RegisterTool(t Tool) error {
 
 // RunTurn executes a prompt in sessionID, streaming events to emit.
 func (a *Agent) RunTurn(ctx context.Context, sessionID, prompt string, approval ApprovalHook, emit func(Event)) (TurnTrace, error) {
-	return a.rt.RunTurn(ctx, engine.TurnInput{
+	return a.rt.RunTurn(ctx, runtime.TurnInput{
 		SessionID:    sessionID,
 		Prompt:       prompt,
 		ApprovalHook: approval,
@@ -284,7 +283,7 @@ func (a *Agent) RunTurn(ctx context.Context, sessionID, prompt string, approval 
 
 // RunTurnWithImages is RunTurn with image attachments for vision-capable models.
 func (a *Agent) RunTurnWithImages(ctx context.Context, sessionID, prompt string, images []ImageAttachment, approval ApprovalHook, emit func(Event)) (TurnTrace, error) {
-	return a.rt.RunTurn(ctx, engine.TurnInput{
+	return a.rt.RunTurn(ctx, runtime.TurnInput{
 		SessionID:    sessionID,
 		Prompt:       prompt,
 		Images:       images,
@@ -294,22 +293,22 @@ func (a *Agent) RunTurnWithImages(ctx context.Context, sessionID, prompt string,
 
 // RunStructured validates the final response against a JSON Schema and retries one invalid answer.
 func (a *Agent) RunStructured(ctx context.Context, sessionID, prompt, schema string, approval ApprovalHook, emit func(Event)) (TurnTrace, error) {
-	return a.rt.RunTurn(ctx, engine.TurnInput{SessionID: sessionID, Prompt: prompt, OutputSchema: schema, ApprovalHook: approval}, emit)
+	return a.rt.RunTurn(ctx, runtime.TurnInput{SessionID: sessionID, Prompt: prompt, OutputSchema: schema, ApprovalHook: approval}, emit)
 }
 
 // RunStructuredWithImages is RunStructured with image attachments.
 func (a *Agent) RunStructuredWithImages(ctx context.Context, sessionID, prompt, schema string, images []ImageAttachment, approval ApprovalHook, emit func(Event)) (TurnTrace, error) {
-	return a.rt.RunTurn(ctx, engine.TurnInput{SessionID: sessionID, Prompt: prompt, Images: images, OutputSchema: schema, ApprovalHook: approval}, emit)
+	return a.rt.RunTurn(ctx, runtime.TurnInput{SessionID: sessionID, Prompt: prompt, Images: images, OutputSchema: schema, ApprovalHook: approval}, emit)
 }
 
 // Steer injects a mid-turn instruction into an active session.
 func (a *Agent) Steer(sessionID, instruction string) {
-	a.rt.Engine.Steer(sessionID, instruction)
+	a.rt.Steer(sessionID, instruction)
 }
 
 // Cancel aborts an active turn in sessionID.
 func (a *Agent) Cancel(sessionID string) bool {
-	return a.rt.Engine.Cancel(sessionID)
+	return a.rt.Cancel(sessionID)
 }
 
 // Close shuts down the agent runtime and all child processes.
@@ -336,12 +335,12 @@ func (a *Agent) ListMessages(ctx context.Context, id string) ([]Message, error) 
 }
 
 func (a *Agent) Fork(ctx context.Context, id, messageID, title string) (Session, error) {
-	return a.rt.Engine.Fork(ctx, id, messageID, title)
+	return a.rt.Fork(ctx, id, messageID, title)
 }
 
 // Rewind returns the number of restored files, including partial progress on error.
 func (a *Agent) Rewind(ctx context.Context, id, messageID string) (int, error) {
-	return a.rt.Engine.Rewind(ctx, id, messageID)
+	return a.rt.Rewind(ctx, id, messageID)
 }
 
 // Upload requires EnableFiles and the built-in tools.
@@ -365,12 +364,12 @@ func (a *Agent) GetArtifact(ctx context.Context, id, artifactID string) (Artifac
 
 // EnsureSession opens an existing session or creates one with the requested id.
 func (a *Agent) EnsureSession(ctx context.Context, id, title string) (Session, error) {
-	return a.rt.Engine.EnsureSession(ctx, id, title, "", "")
+	return a.rt.EnsureSession(ctx, id, title, "", "")
 }
 
 // Compact summarizes older turns and returns the new branch head.
 func (a *Agent) Compact(ctx context.Context, id string) (string, error) {
-	return a.rt.Engine.Compact(ctx, id, nil)
+	return a.rt.Compact(ctx, id)
 }
 
 type DoctorReport = runtime.DoctorReport

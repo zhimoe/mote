@@ -49,13 +49,13 @@ func TestSessionSettingsIsolationAndRestart(t *testing.T) {
 	if got := rt.Config.Profiles["deepseek"].ReasoningEffort; got == "high" {
 		t.Fatalf("session thinking level mutated global profile: %q", got)
 	}
-	if prov, model := rt.Engine.SessionModel(a.ID); prov != "openai" || model != "o4-mini" {
+	if prov, model := rt.engine.SessionModel(a.ID); prov != "openai" || model != "o4-mini" {
 		t.Fatalf("A live model = %s/%s", prov, model)
 	}
 	if got := rt.ThinkingLevel(a.ID); got != "low" {
 		t.Fatalf("A live thinking = %q", got)
 	}
-	if prov, model := rt.Engine.SessionModel(b.ID); prov != "deepseek" || model != "deepseek-flash" {
+	if prov, model := rt.engine.SessionModel(b.ID); prov != "deepseek" || model != "deepseek-flash" {
 		t.Fatalf("B live model = %s/%s", prov, model)
 	}
 	if got := rt.ThinkingLevel(b.ID); got != "high" {
@@ -73,13 +73,13 @@ func TestSessionSettingsIsolationAndRestart(t *testing.T) {
 	if _, _, err := reopened.LoadSession(t.Context(), b.ID); err != nil {
 		t.Fatalf("load B: %v", err)
 	}
-	if prov, model := reopened.Engine.SessionModel(a.ID); prov != "openai" || model != "o4-mini" {
+	if prov, model := reopened.engine.SessionModel(a.ID); prov != "openai" || model != "o4-mini" {
 		t.Fatalf("restored A model = %s/%s", prov, model)
 	}
 	if got := reopened.ThinkingLevel(a.ID); got != "low" {
 		t.Fatalf("restored A thinking = %q", got)
 	}
-	if prov, model := reopened.Engine.SessionModel(b.ID); prov != "deepseek" || model != "deepseek-flash" {
+	if prov, model := reopened.engine.SessionModel(b.ID); prov != "deepseek" || model != "deepseek-flash" {
 		t.Fatalf("restored B model = %s/%s", prov, model)
 	}
 	if got := reopened.ThinkingLevel(b.ID); got != "high" {
@@ -89,7 +89,7 @@ func TestSessionSettingsIsolationAndRestart(t *testing.T) {
 	if err := reopened.SwitchSessionModel(a.ID, "deepseek", "deepseek-flash"); err != nil {
 		t.Fatalf("switch A again: %v", err)
 	}
-	if prov, model := reopened.Engine.SessionModel(b.ID); prov != "deepseek" || model != "deepseek-flash" {
+	if prov, model := reopened.engine.SessionModel(b.ID); prov != "deepseek" || model != "deepseek-flash" {
 		t.Fatalf("B changed by A: %s/%s", prov, model)
 	}
 	if got := reopened.ThinkingLevel(b.ID); got != "high" {
@@ -127,7 +127,7 @@ func TestMissingCredentialForStoredSessionIsDeterministic(t *testing.T) {
 	if _, _, err := reopened.LoadSession(t.Context(), sess.ID); err != nil {
 		t.Fatalf("transcript should remain readable without a key: %v", err)
 	}
-	if prov, model := reopened.Engine.SessionModel(sess.ID); prov != "openai" || model != "gpt-4.1" {
+	if prov, model := reopened.engine.SessionModel(sess.ID); prov != "openai" || model != "gpt-4.1" {
 		t.Fatalf("stored model not visible: %s/%s", prov, model)
 	}
 	_, err = reopened.RunTurn(t.Context(), engine.TurnInput{SessionID: sess.ID, Prompt: "hi"}, nil)

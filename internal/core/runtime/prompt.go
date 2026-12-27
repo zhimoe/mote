@@ -181,11 +181,11 @@ func (r *Runtime) writeToolGuide(b *strings.Builder) {
 
 // refreshSystemPrompt rebuilds and installs the stable/dynamic prompt parts.
 func (r *Runtime) refreshSystemPrompt() {
-	if r.Engine == nil {
+	if r.engine == nil {
 		return
 	}
 	stable, dynamic := r.buildSystemPromptParts()
-	r.Engine.SetSystemPromptParts(stable, dynamic)
+	r.engine.SetSystemPromptParts(stable, dynamic)
 }
 
 // contextCheckpoint supplies deterministic context for compaction summaries:

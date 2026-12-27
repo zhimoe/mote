@@ -105,8 +105,8 @@ func (r *Runtime) ActiveTurnInfo(sessionID string) (turnID string, busy, cancell
 		return turnID, true, cancelling
 	}
 	r.turnMu.Unlock()
-	if r.Engine != nil && r.Engine.Running(sessionID) {
-		return r.Engine.ActiveTurnID(sessionID), true, false
+	if r.engine != nil && r.engine.Running(sessionID) {
+		return r.engine.ActiveTurnID(sessionID), true, false
 	}
 	return "", false, false
 }
@@ -123,7 +123,7 @@ func (r *Runtime) ClaimTurn(sessionID, turnID string) bool {
 	if slot, exists := r.turnSlots[sessionID]; exists {
 		return slot.turnID == turnID
 	}
-	if r.Engine != nil && r.Engine.Running(sessionID) {
+	if r.engine != nil && r.engine.Running(sessionID) {
 		return false
 	}
 	r.turnSlots[sessionID] = &turnSlot{turnID: turnID}
@@ -179,8 +179,8 @@ func (r *Runtime) CancelTurn(ctx context.Context, sessionID, expectedTurnID stri
 		slot.cancelling = true
 		cancel = slot.cancel
 		found = true
-	} else if expectedTurnID != "" {
-		if active := r.Engine.ActiveTurnID(sessionID); active != "" && active != expectedTurnID {
+	} else if expectedTurnID != "" && r.engine != nil {
+		if active := r.engine.ActiveTurnID(sessionID); active != "" && active != expectedTurnID {
 			r.turnMu.Unlock()
 			return false, ErrStaleTurn
 		}
@@ -190,7 +190,7 @@ func (r *Runtime) CancelTurn(ctx context.Context, sessionID, expectedTurnID stri
 		cancel()
 		found = true
 	}
-	if r.Engine != nil && r.Engine.Cancel(sessionID) {
+	if r.engine != nil && r.engine.Cancel(sessionID) {
 		found = true
 	}
 	if !found {

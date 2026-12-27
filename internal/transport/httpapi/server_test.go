@@ -269,7 +269,7 @@ func TestWebSocketResumeAndPendingInteractions(t *testing.T) {
 	}
 	t.Cleanup(func() { rt.Close() })
 	for _, sid := range []string{"main", "other", "shutdown"} {
-		if _, err := rt.Engine.EnsureSession(ctx, sid, sid, "", ""); err != nil {
+		if _, err := rt.EnsureSession(ctx, sid, sid, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -667,7 +667,7 @@ func TestWorkerResumesOnlyUnclaimedJob(t *testing.T) {
 		return rt
 	}
 	first := open()
-	if _, err := first.Engine.EnsureSession(ctx, "s", "test", "", ""); err != nil {
+	if _, err := first.EnsureSession(ctx, "s", "test", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	job := store.Job{Run: protocol.TurnRun{SessionID: "s", TurnID: "queued", Status: protocol.TurnRunRunning, CreatedAt: time.Now().UTC()}, Prompt: "test", Key: digest("retry"), Digest: jobRequestDigest("test", "", nil)}
@@ -718,7 +718,7 @@ func TestSessionSettingsSnapshotAndLimits(t *testing.T) {
 	}
 	defer rt.Close()
 	for _, id := range []string{"a", "b"} {
-		if _, err := rt.Engine.EnsureSession(t.Context(), id, id, "", ""); err != nil {
+		if _, err := rt.EnsureSession(t.Context(), id, id, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}

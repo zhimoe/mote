@@ -30,7 +30,7 @@ func (r *Runtime) QueueSteer(ctx context.Context, sessionID, text string) (proto
 	if text == "" {
 		return protocol.QueuedPrompt{}, errors.New("instruction is required")
 	}
-	item, err := r.Engine.QueueSteerItem(ctx, sessionID, text)
+	item, err := r.engine.QueueSteerItem(ctx, sessionID, text)
 	if err != nil {
 		return protocol.QueuedPrompt{}, err
 	}
@@ -101,7 +101,7 @@ func (r *Runtime) QueueState(ctx context.Context, sid string) (QueueState, error
 
 // ListQueue returns pending steering instructions and follow-up prompts for sessionID.
 func (r *Runtime) ListQueue(ctx context.Context, sessionID string) (steering, followUp []protocol.QueuedPrompt, err error) {
-	steering, err = r.Engine.PendingSteers(ctx, sessionID)
+	steering, err = r.engine.PendingSteers(ctx, sessionID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -195,7 +195,7 @@ func (r *Runtime) EditQueue(ctx context.Context, sid, id string, patch QueuePatc
 
 // RemoveQueued deletes one queued steer or follow-up item by ID.
 func (r *Runtime) RemoveQueued(ctx context.Context, sessionID, id string) (bool, error) {
-	if removed, err := r.Engine.RemoveSteer(ctx, sessionID, id); err != nil || removed {
+	if removed, err := r.engine.RemoveSteer(ctx, sessionID, id); err != nil || removed {
 		if removed {
 			r.publishQueueUpdate(ctx, sessionID)
 		}
@@ -213,7 +213,7 @@ func (r *Runtime) RemoveQueued(ctx context.Context, sessionID, id string) (bool,
 
 // ClearQueue clears all pending steers and follow-ups for sessionID.
 func (r *Runtime) ClearQueue(ctx context.Context, sessionID string) error {
-	if err := r.Engine.ClearSteers(ctx, sessionID); err != nil {
+	if err := r.engine.ClearSteers(ctx, sessionID); err != nil {
 		return err
 	}
 	if fq, ok := r.Store.(store.FollowUpQueue); ok {

@@ -25,7 +25,7 @@ func (r *Runtime) invoke(ctx context.Context, name string, args map[string]any) 
 	if state == nil || state.Exhausted() {
 		return "", errors.New("no active turn with available budget")
 	}
-	result, _ := r.Engine.ExecuteToolGate(ctx, tc.sessionID, state.ID, protocol.ToolCall{ID: uuid.New().String(), Name: name, Arguments: args}, tc.readOnly, tc.approvalHook, state.Send)
+	result, _ := r.engine.ExecuteToolGate(ctx, tc.sessionID, state.ID, protocol.ToolCall{ID: uuid.New().String(), Name: name, Arguments: args}, tc.readOnly, tc.approvalHook, state.Send)
 	if result.IsError {
 		return "", errors.New(result.Content)
 	}

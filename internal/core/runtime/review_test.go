@@ -69,7 +69,7 @@ func TestReviewHunksAndRewind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := rt.Engine.Rewind(ctx, "s", branch[0].ID); err != nil || n != 2 {
+	if n, err := rt.engine.Rewind(ctx, "s", branch[0].ID); err != nil || n != 2 {
 		t.Fatal(n, err)
 	}
 	if b, err := os.ReadFile(path); err != nil || string(b) != base {

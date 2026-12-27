@@ -36,7 +36,10 @@ func (r *Runtime) RenameSession(ctx context.Context, id, title string) error {
 // EnsureSession returns an existing session or creates one and restores its
 // persisted provider, model, thinking level, and permission mode.
 func (r *Runtime) EnsureSession(ctx context.Context, sessionID, title, parentSession, agentProfile string) (protocol.Session, error) {
-	sess, err := r.Engine.EnsureSession(ctx, sessionID, title, parentSession, agentProfile)
+	if !r.HasEngine() {
+		return protocol.Session{}, ErrEngineUnavailable
+	}
+	sess, err := r.engine.EnsureSession(ctx, sessionID, title, parentSession, agentProfile)
 	if err != nil {
 		return protocol.Session{}, err
 	}
@@ -81,7 +84,7 @@ func (r *Runtime) hydrateSession(_ context.Context, sess protocol.Session) error
 	r.mu.RUnlock()
 
 	var provider llm.Provider
-	fallback := r.Engine.DefaultChoice()
+	fallback := r.engine.DefaultChoice()
 	if custom && fallback.Provider != nil && fallback.Name == name {
 		provider = fallback.Provider
 	} else if apiKey != "" || prof.Keyless() {
@@ -99,7 +102,7 @@ func (r *Runtime) hydrateSession(_ context.Context, sess protocol.Session) error
 		kind = config.ProviderType(name)
 	}
 	level := config.ClampThinkingLevel(kind, model, sess.Settings.ThinkingLevel)
-	r.Engine.SetSessionModel(sess.ID, engine.ModelChoice{
+	r.engine.SetSessionModel(sess.ID, engine.ModelChoice{
 		Provider: provider, Name: name, Model: model, ThinkingLevel: level,
 	})
 	return nil
@@ -165,7 +168,7 @@ func (r *Runtime) UpdateSessionSettings(ctx context.Context, id string, mutate f
 	if err := r.Store.UpdateSessionSettings(ctx, r.Config.Workspace, id, sess.Provider, sess.Model, sess.Settings); err != nil {
 		return protocol.SessionSettings{}, err
 	}
-	r.Engine.SetSessionThinkingLevel(id, sess.Settings.ThinkingLevel)
+	r.engine.SetSessionThinkingLevel(id, sess.Settings.ThinkingLevel)
 	return sess.Settings.Clone(), nil
 }
 

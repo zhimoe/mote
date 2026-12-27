@@ -206,7 +206,7 @@ func (r *Runtime) agentTreeLocked(ctx context.Context, parent, id string) (*agen
 	if tree == nil {
 		return nil, errors.New("no pending worktree for this child")
 	}
-	if r.background[id] != nil || r.Engine.Running(id) {
+	if r.background[id] != nil || r.engine.Running(id) {
 		return nil, engine.ErrSessionBusy
 	}
 	return tree, nil
@@ -257,7 +257,7 @@ func (r *Runtime) ResolveAgent(ctx context.Context, parent, id, key string, merg
 	r.agentMu.Unlock()
 
 	if merge && len(batch) > 0 {
-		if err := r.Engine.ApplyReviewed(ctx, parent, batch); err != nil {
+		if err := r.engine.ApplyReviewed(ctx, parent, batch); err != nil {
 			if hadScope {
 				r.agentMu.Lock()
 				r.agentScopes[id] = scope

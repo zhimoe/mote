@@ -34,7 +34,7 @@ Package dependencies flow strictly downward and are enforced by [dependencies_te
 - `internal/core/engine` must not import `core/runtime`, concrete tool subpackages, transports, or `cli`.
 - `internal/core/runtime` assembles engine/tools/MCP/plugins/skills/memory/runtimeenv; it must not import transports, `cli`, `cmd`, or `platform`.
 - `internal/tools/*` must not import `internal/core`, `internal/transport`, `internal/cli`, `internal/mcp`, `internal/plugins`, `platform`, `pkg`, or `cmd`.
-- Transports (`tui`, `headless`, `acp`, `rpc`, `httpapi`) are siblings and must not import each other or `internal/cli`. Transports and CLI must use Runtime for engine operations and turn types. Do not access `rt.Engine` or concrete storage implementations there.
+- Transports (`tui`, `headless`, `acp`, `rpc`, `httpapi`) are siblings and must not import each other or `internal/cli`. Transports, CLI, and `pkg/mote` must use Runtime for engine operations and turn types; keep `Runtime.engine` unexported and avoid concrete storage implementations there.
 - `platform/gateway` is isolated from kernel internals; it may only share `internal/protocol`.
 
 ## Core Invariants & Explicit Non-Goals

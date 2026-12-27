@@ -63,17 +63,17 @@ func (r *Runtime) SteerAgent(ctx context.Context, parentID, childID, instruction
 	if strings.TrimSpace(instruction) == "" {
 		return errors.New("instruction is required")
 	}
-	if !r.Engine.Running(childID) {
+	if !r.engine.Running(childID) {
 		return errors.New("agent is not running")
 	}
-	return r.Engine.QueueSteer(ctx, childID, instruction)
+	return r.engine.QueueSteer(ctx, childID, instruction)
 }
 
 // AgentRunning reports whether a child session currently has a running turn.
 func (r *Runtime) AgentRunning(childID string) bool {
 	r.agentMu.Lock()
 	defer r.agentMu.Unlock()
-	return r.background[childID] != nil || r.Engine.Running(childID)
+	return r.background[childID] != nil || r.engine.Running(childID)
 }
 
 func (r *Runtime) agentSession(ctx context.Context, parentID, childID string) (protocol.Session, error) {
@@ -114,9 +114,9 @@ func (r *Runtime) prepareAgent(ctx context.Context, parent *engine.TurnState, pa
 	}
 	choice := parent.ModelChoice
 	choice.Model = cmp.Or(in.Model, choice.Model)
-	r.Engine.SetSessionModel(id, choice)
+	r.engine.SetSessionModel(id, choice)
 	if _, err := r.EnsureSession(ctx, id, "Subagent: "+profile, parentID, profile); err != nil {
-		r.Engine.ForgetSession(id)
+		r.engine.ForgetSession(id)
 		return err
 	}
 	if r.agentScopes == nil {
@@ -129,7 +129,7 @@ func (r *Runtime) prepareAgent(ctx context.Context, parent *engine.TurnState, pa
 		return nil
 	}); err != nil {
 		delete(r.agentScopes, id)
-		r.Engine.ForgetSession(id)
+		r.engine.ForgetSession(id)
 		return err
 	}
 	if background {
@@ -159,7 +159,7 @@ func (r *Runtime) startAgentLocked(budget *engine.TurnBudget, in engine.TurnInpu
 			close(run.done)
 			r.agentMu.Unlock()
 		}()
-		_, _ = r.Engine.RunTurn(withTurnContext(detached, child), in, nil)
+		_, _ = r.engine.RunTurn(withTurnContext(detached, child), in, nil)
 	})
 }
 
@@ -170,7 +170,7 @@ func (r *Runtime) cancelAgent(id string) bool {
 		run.cancel()
 		return true
 	}
-	return r.Engine.Cancel(id)
+	return r.engine.Cancel(id)
 }
 
 // An admitted background agent may still be waiting to enter Engine.RunTurn.
@@ -186,7 +186,7 @@ func (r *Runtime) reserveIdle(id string) (func(), error) {
 	if goalBusy {
 		return nil, engine.ErrSessionBusy
 	}
-	return r.Engine.ReserveSession(id)
+	return r.engine.ReserveSession(id)
 }
 
 // The root is reserved by DeleteSession. Cancel all detached descendants
