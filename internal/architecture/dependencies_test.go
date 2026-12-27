@@ -1,9 +1,13 @@
 package architecture
 
 import (
+	"flag"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -50,7 +54,6 @@ var dependencies = map[string][]string{
 	"internal/core/engine": {
 		"internal/config",
 		"internal/llm",
-		"internal/plugins",
 		"internal/protocol",
 		"internal/security",
 		"internal/store",
@@ -163,19 +166,16 @@ var dependencies = map[string][]string{
 	},
 	"internal/transport/acp": {
 		"internal/config",
-		"internal/core/engine",
 		"internal/core/runtime",
 		"internal/protocol",
 		"internal/version",
 	},
 	"internal/transport/headless": {
 		"internal/config",
-		"internal/core/engine",
 		"internal/core/runtime",
 		"internal/protocol",
 	},
 	"internal/transport/httpapi": {
-		"internal/core/engine",
 		"internal/core/runtime",
 		"internal/core/sessionbus",
 		"internal/protocol",
@@ -183,7 +183,6 @@ var dependencies = map[string][]string{
 		"internal/version",
 	},
 	"internal/transport/rpc": {
-		"internal/core/engine",
 		"internal/core/runtime",
 		"internal/core/sessionbus",
 		"internal/protocol",
@@ -192,7 +191,6 @@ var dependencies = map[string][]string{
 	"internal/transport/tui": {
 		"internal/clipboard",
 		"internal/config",
-		"internal/core/engine",
 		"internal/core/runtime",
 		"internal/protocol",
 		"internal/security",
@@ -210,14 +208,14 @@ var dependencies = map[string][]string{
 		"internal/protocol",
 		"internal/tools",
 	},
-	"platform/gateway": {
-		"internal/protocol",
-	},
+	"platform/gateway": {},
 }
+
+var graphPath = flag.String("architecture.dot", "", "write the verified cross-platform import graph to this DOT file")
 
 func TestImportBoundaries(t *testing.T) {
 	root := filepath.Join("..", "..")
-	seen := map[string]bool{}
+	seen := map[string]map[string]bool{}
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -237,15 +235,26 @@ func TestImportBoundaries(t *testing.T) {
 			return err
 		}
 		pkg := filepath.ToSlash(filepath.Dir(rel))
-		seen[pkg] = true
+		if seen[pkg] == nil {
+			seen[pkg] = map[string]bool{}
+		}
 		allowed, ok := dependencies[pkg]
 		if !ok {
 			t.Errorf("%s: production package %s has no dependency policy", rel, pkg)
 			return nil
 		}
-		file, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		mode := parser.ImportsOnly
+		if checkSelectors(pkg) {
+			mode = parser.SkipObjectResolution
+		}
+		file, err := parser.ParseFile(fset, path, nil, mode)
 		if err != nil {
 			return err
+		}
+		if checkSelectors(pkg) {
+			checkLayerAPI(pkg, file, func(pos token.Pos, msg string) {
+				t.Errorf("%s: %s", fset.Position(pos), msg)
+			})
 		}
 		for _, imp := range file.Imports {
 			name, err := strconv.Unquote(imp.Path.Value)
@@ -253,7 +262,11 @@ func TestImportBoundaries(t *testing.T) {
 				return err
 			}
 			dep, local := strings.CutPrefix(name, modulePrefix)
-			if local && !slices.Contains(allowed, dep) {
+			if !local {
+				continue
+			}
+			seen[pkg][dep] = true
+			if !slices.Contains(allowed, dep) {
 				t.Errorf("%s:%d: %s imports %s outside its dependency policy (allowed %v)", rel, fset.Position(imp.Pos()).Line, pkg, dep, allowed)
 			}
 		}
@@ -263,13 +276,29 @@ func TestImportBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	for pkg, allowed := range dependencies {
-		if !seen[pkg] {
+		if seen[pkg] == nil {
 			t.Errorf("stale package policy: %s", pkg)
 		}
 		for _, dep := range allowed {
-			if !seen[dep] {
+			if seen[dep] == nil {
 				t.Errorf("%s allows unknown package %s", pkg, dep)
+			} else if !seen[pkg][dep] {
+				t.Errorf("%s no longer imports %s on any platform, remove unused permission", pkg, dep)
 			}
+		}
+	}
+	if *graphPath != "" && !t.Failed() {
+		var dot strings.Builder
+		dot.WriteString("digraph mote {\n  rankdir=LR;\n")
+		for _, pkg := range slices.Sorted(maps.Keys(seen)) {
+			fmt.Fprintf(&dot, "  %q;\n", pkg)
+			for _, dep := range slices.Sorted(maps.Keys(seen[pkg])) {
+				fmt.Fprintf(&dot, "  %q -> %q;\n", pkg, dep)
+			}
+		}
+		dot.WriteString("}\n")
+		if err := os.WriteFile(*graphPath, []byte(dot.String()), 0o644); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -298,6 +327,10 @@ func TestLayerPolicy(t *testing.T) {
 	for pkg, deps := range dependencies {
 		for _, dep := range deps {
 			switch {
+			case (pkg == "cmd/mote" || pkg == "cmd/mote-server") && dep != cliPkg:
+				t.Errorf("%s may only import %s, got %s", pkg, cliPkg, dep)
+			case pkg == "cmd/mote-gateway" && dep != "platform/gateway":
+				t.Errorf("gateway entry point must not import %s", dep)
 			case strings.HasPrefix(dep, "internal/transport/") && pkg != "internal/cli":
 				t.Errorf("%s must not assemble transport %s", pkg, dep)
 			case dep == "internal/cli" && pkg != "cmd/mote" && pkg != "cmd/mote-server":

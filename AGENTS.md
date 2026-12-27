@@ -27,14 +27,14 @@ MOTE_TEST_BIN="$PWD/bin/mote" PYTHONPATH=sdk/python python3 -m unittest discover
 
 ## Architecture & Dependency Rules
 
-Package dependencies flow strictly downward and are enforced by [dependencies_test.go](internal/architecture/dependencies_test.go) on every `go test ./...`. Never bypass a boundary; review any new import against that table.
+Package dependencies flow strictly downward and are enforced by [dependencies_test.go](internal/architecture/dependencies_test.go) on every `go test ./...`. Never bypass a boundary. Review every new import against that table and [transitive and API boundaries](internal/architecture/layers_test.go). Remove unused permissions.
 
 - `internal/protocol`, `internal/config`, `internal/runtimeenv`, `internal/diff`, `internal/proc`, `internal/clipboard` are leaf packages.
 - `internal/llm` depends only on `config` and `protocol`.
 - `internal/core/engine` must not import `core/runtime`, concrete tool subpackages, transports, or `cli`.
 - `internal/core/runtime` assembles engine/tools/MCP/plugins/skills/memory/runtimeenv; it must not import transports, `cli`, `cmd`, or `platform`.
 - `internal/tools/*` must not import `internal/core`, `internal/transport`, `internal/cli`, `internal/mcp`, `internal/plugins`, `platform`, `pkg`, or `cmd`.
-- Transports (`tui`, `headless`, `acp`, `rpc`, `httpapi`) are siblings and must not import each other or `internal/cli`.
+- Transports (`tui`, `headless`, `acp`, `rpc`, `httpapi`) are siblings and must not import each other or `internal/cli`. Transports and CLI must use Runtime for engine operations and turn types. Do not access `rt.Engine` or concrete storage implementations there.
 - `platform/gateway` is isolated from kernel internals; it may only share `internal/protocol`.
 
 ## Core Invariants & Explicit Non-Goals

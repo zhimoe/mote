@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -13,10 +14,18 @@ import (
 	"github.com/zhimoe/mote/internal/store"
 )
 
+type scheduleStore interface {
+	GetSession(context.Context, string) (protocol.Session, error)
+	AddSchedule(context.Context, store.Schedule) error
+	RemoveSchedule(context.Context, string, string) error
+	Schedules(context.Context, string, time.Time) ([]store.Schedule, error)
+	AdvanceSchedule(context.Context, store.Schedule, time.Time) error
+}
+
 const maxSchedulesPerSession = 64
 
 func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
-	db, ok := s.rt.Store.(*store.SQLiteStore)
+	db, ok := s.rt.Store.(scheduleStore)
 	if !ok {
 		http.Error(w, "SQLite required", 501)
 		return
@@ -91,7 +100,7 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 201, j)
 	}
 }
-func (s *Server) scheduleLoop(db *store.SQLiteStore) {
+func (s *Server) scheduleLoop(db scheduleStore) {
 	tick := time.NewTicker(3 * time.Second)
 	defer tick.Stop()
 	for {
@@ -103,7 +112,7 @@ func (s *Server) scheduleLoop(db *store.SQLiteStore) {
 		}
 	}
 }
-func (s *Server) dispatchDue(db *store.SQLiteStore, now time.Time) {
+func (s *Server) dispatchDue(db scheduleStore, now time.Time) {
 	ctx := s.lifetime
 	jobs, err := db.Schedules(ctx, "", now)
 	if err != nil {

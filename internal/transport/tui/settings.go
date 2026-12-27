@@ -105,7 +105,7 @@ func (m *model) currentThemeName() string {
 }
 
 func (m *model) openSettings() {
-	prov, mod := m.rt.Engine.SessionModel(m.sessionID)
+	prov, mod := m.rt.SessionModel(m.sessionID)
 	thinking := m.rt.ThinkingLevel(m.sessionID)
 	mode := m.rt.Policy.SessionMode(m.sessionID)
 	draft := settingsDraft{
@@ -267,7 +267,7 @@ func (m *model) handleSettings(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *model) applySettings(s *settingsState) error {
 	draft := s.draft
-	oldProv, oldModel := m.rt.Engine.SessionModel(m.sessionID)
+	oldProv, oldModel := m.rt.SessionModel(m.sessionID)
 	oldThinking := m.rt.ThinkingLevel(m.sessionID)
 	oldMode := m.rt.Policy.SessionMode(m.sessionID)
 	revertRuntime := func() {

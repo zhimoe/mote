@@ -14,7 +14,6 @@ import (
 	"uuid"
 
 	"github.com/zhimoe/mote/internal/config"
-	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/version"
@@ -164,7 +163,6 @@ func (h *v1Handler) Handle(ctx context.Context, req rpcFrame) {
 			return
 		}
 		s.cancelSession(sid)
-		s.rt.Engine.Cancel(sid)
 		if _, err := s.rt.CancelTurn(ctx, sid, ""); err != nil {
 			s.replyError(req.ID, err)
 			return
@@ -196,7 +194,7 @@ func (h *v1Handler) Handle(ctx context.Context, req rpcFrame) {
 			s.replyError(req.ID, invalidParams("sessionId and messageId are required"))
 			return
 		}
-		n, err := s.rt.Engine.Rewind(ctx, sid, mid)
+		n, err := s.rt.Rewind(ctx, sid, mid)
 		if err != nil {
 			s.replyError(req.ID, err)
 			return
@@ -514,7 +512,7 @@ func (h *v1Handler) handleSessionPrompt(ctx context.Context, req rpcFrame) {
 		}
 	})
 
-	outputSchema := engine.SchemaText(p["output_schema"])
+	outputSchema := runtime.SchemaText(p["output_schema"])
 	decision, subErr := s.rt.SubmitInput(turnCtx, runtime.SubmitInput{
 		SessionID:    sid,
 		Text:         promptText,
@@ -531,7 +529,7 @@ func (h *v1Handler) handleSessionPrompt(ctx context.Context, req rpcFrame) {
 	defer s.clearSessionCancel(sid, decision.TurnID)
 	s.rt.AttachTurnCancel(sid, decision.TurnID, cancel)
 
-	trace, err := s.rt.RunTurn(turnCtx, engine.TurnInput{
+	trace, err := s.rt.RunTurn(turnCtx, runtime.TurnInput{
 		SessionID:    sid,
 		TurnID:       decision.TurnID,
 		Prompt:       promptText,

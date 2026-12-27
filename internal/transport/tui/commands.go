@@ -62,7 +62,7 @@ func (m *model) resumeSessionTitle(sess protocol.Session) string {
 
 func (m *model) cmdStatus() {
 	d := m.rt.Doctor()
-	provider, modelName := m.rt.Engine.SessionModel(m.sessionID)
+	provider, modelName := m.rt.SessionModel(m.sessionID)
 	mode := m.rt.Policy.SessionMode(m.sessionID)
 	thinking := m.rt.ThinkingLevel(m.sessionID)
 	if thinking == "" {
@@ -256,7 +256,7 @@ func (m *model) cmdRewind(arg string) {
 }
 
 func (m *model) rewindTo(id string) {
-	restored, err := m.rt.Engine.Rewind(m.ctx, m.sessionID, id)
+	restored, err := m.rt.Rewind(m.ctx, m.sessionID, id)
 	if err != nil {
 		m.appendError(err.Error())
 		return
@@ -557,7 +557,7 @@ func (m *model) cmdLogout(arg string) {
 	}
 	provider := strings.ToLower(strings.TrimSpace(arg))
 	if provider == "" {
-		provider, _ = m.rt.Engine.SessionModel(m.sessionID)
+		provider, _ = m.rt.SessionModel(m.sessionID)
 	}
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {

@@ -424,7 +424,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 }
 
 // RunTurn runs an agent turn on the Runtime, binding immutable per-turn callbacks and session identity into ctx.
-func (r *Runtime) RunTurn(ctx context.Context, in engine.TurnInput, emit func(protocol.Event)) (protocol.TurnTrace, error) {
+func (r *Runtime) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.Event)) (protocol.TurnTrace, error) {
 	sessionID := strings.TrimSpace(in.SessionID)
 	if sessionID == "" {
 		sessionID = uuid.New().String()

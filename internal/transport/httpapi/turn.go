@@ -10,7 +10,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/zhimoe/mote/internal/core/engine"
+	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/store"
 )
@@ -144,7 +144,7 @@ func (s *Server) startLocked(ctx context.Context, broker *sessionBroker, job sto
 	} else if persistErr == nil {
 		job.Run = runRecord
 		job.Mode = s.rt.Policy.SessionMode(sid)
-		job.Provider, job.Model = s.rt.Engine.SessionModel(sid)
+		job.Provider, job.Model = s.rt.SessionModel(sid)
 		persistErr = s.persistJob(ctx, job)
 	}
 	if err := persistErr; err != nil {
@@ -172,7 +172,7 @@ func (s *Server) startLocked(ctx context.Context, broker *sessionBroker, job sto
 		defer s.metrics.active.Add(-1)
 		s.logTurn(job, "turn started")
 		var done protocol.Event
-		trace, err := s.rt.RunTurn(runCtx, engine.TurnInput{
+		trace, err := s.rt.RunTurn(runCtx, runtime.TurnInput{
 			SessionID:    sid,
 			TurnID:       turnID,
 			OutputSchema: job.Schema, Prompt: prompt, Images: job.Images, Model: job.Model, ExpectedProvider: job.Provider, ApprovalMode: job.Mode,

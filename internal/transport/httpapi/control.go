@@ -6,7 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"github.com/zhimoe/mote/internal/core/engine"
+	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/core/sessionbus"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/store"
@@ -108,7 +108,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return s.rt.DeleteSession(r.Context(), id)
 	})
 	switch {
-	case errors.Is(err, sessionbus.ErrSessionBusy), errors.Is(err, engine.ErrSessionBusy):
+	case errors.Is(err, sessionbus.ErrSessionBusy), errors.Is(err, runtime.ErrSessionBusy):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "session busy"})
 		return
 	case errors.Is(err, store.ErrNotFound):

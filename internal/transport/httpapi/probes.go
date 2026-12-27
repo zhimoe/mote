@@ -81,7 +81,7 @@ func (s *Server) probes(mux *http.ServeMux) {
 }
 
 func (s *Server) ready(ctx context.Context) bool {
-	if s.lifetime.Err() != nil || s.rt.Engine == nil || s.rt.Store == nil {
+	if s.lifetime.Err() != nil || !s.rt.HasEngine() || s.rt.Store == nil {
 		return false
 	}
 	if db, ok := s.rt.Store.(interface{ Ping(context.Context) error }); ok && db.Ping(ctx) != nil {

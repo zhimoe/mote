@@ -9,7 +9,6 @@ import (
 	"strings"
 	"uuid"
 
-	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/store"
@@ -38,7 +37,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	sid := cmp.Or(body.ID, uuid.New().String())
 	create := s.rt.EnsureSession
 	if r.Header.Get("If-None-Match") == "*" {
-		create = s.rt.Engine.CreateSession
+		create = s.rt.CreateSession
 	}
 	sess, err := create(r.Context(), sid, body.Title, "", "")
 	if errors.Is(err, store.ErrSessionExists) {
@@ -94,14 +93,14 @@ func (s *Server) handleSessionState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := s.brokerFor(sid).state()
-	if s.rt.Engine != nil {
-		state.Provider, state.Model = s.rt.Engine.SessionModel(sid)
+	if s.rt.HasEngine() {
+		state.Provider, state.Model = s.rt.SessionModel(sid)
 		state.ThinkingLevel = s.rt.ThinkingLevel(sid)
 	}
 	if s.rt.Policy != nil {
 		state.Mode = s.rt.Policy.SessionMode(sid)
 	}
-	if s.rt.Engine != nil {
+	if s.rt.HasEngine() {
 		if steering, followUp, err := s.rt.ListQueue(r.Context(), sid); err == nil {
 			state.Steering = steering
 			state.FollowUp = followUp
@@ -191,8 +190,8 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid queue_mode"})
 		return
 	}
-	schema := engine.SchemaText(body.Schema)
-	if _, err := engine.ResolveSchema(schema); err != nil {
+	schema := runtime.SchemaText(body.Schema)
+	if err := runtime.ValidateSchema(schema); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
@@ -224,7 +223,7 @@ func (s *Server) steer(w http.ResponseWriter, r *http.Request, text string) {
 	})
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, runtime.ErrStaleTurn) || errors.Is(err, runtime.ErrTurnCancelling) || errors.Is(err, engine.ErrSessionBusy) {
+		if errors.Is(err, runtime.ErrStaleTurn) || errors.Is(err, runtime.ErrTurnCancelling) || errors.Is(err, runtime.ErrSessionBusy) {
 			status = http.StatusConflict
 		}
 		writeJSON(w, status, map[string]string{"error": decision.Reason})
@@ -276,9 +275,6 @@ func (s *Server) cancelTurn(sid string) bool {
 	if broker := s.bus.Get(sid); broker != nil && broker.Cancel() {
 		ok = true
 	}
-	if s.rt.Engine.Cancel(sid) {
-		ok = true
-	}
 	if cancelled, _ := s.rt.CancelTurn(context.Background(), sid, ""); cancelled {
 		ok = true
 	}
@@ -287,7 +283,7 @@ func (s *Server) cancelTurn(sid string) bool {
 
 func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
-	head, err := s.rt.Engine.Compact(r.Context(), sid, nil)
+	head, err := s.rt.Compact(r.Context(), sid)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -307,7 +303,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	forked, err := s.rt.Engine.Fork(r.Context(), sid, body.MessageID, body.Title)
+	forked, err := s.rt.Fork(r.Context(), sid, body.MessageID, body.Title)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -324,7 +320,7 @@ func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	n, err := s.rt.Engine.Rewind(r.Context(), sid, body.MessageID)
+	n, err := s.rt.Rewind(r.Context(), sid, body.MessageID)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "restored_files": n})
 		return

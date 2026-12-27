@@ -252,7 +252,7 @@ func buildBanner(rt *runtime.Runtime, sessionID string, width int) []string {
 	}
 	out = append(out, "")
 
-	prov, model := rt.Engine.SessionModel(sessionID)
+	prov, model := rt.SessionModel(sessionID)
 	prof := rt.Config.Profiles[prov]
 	keyOK := prof.Keyless() || rt.Config.ResolveAPIKey(rt.Credentials, prov) != ""
 	modelText := prov + "/" + model

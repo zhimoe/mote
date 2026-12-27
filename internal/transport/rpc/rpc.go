@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"uuid"
 
-	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/core/sessionbus"
 	"github.com/zhimoe/mote/internal/protocol"
@@ -343,7 +342,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCMessage) {
 			return
 		}
 		state := s.bus.For(sid).State()
-		prov, model := s.rt.Engine.SessionModel(sid)
+		prov, model := s.rt.SessionModel(sid)
 		state.Provider = prov
 		state.Model = model
 		state.ThinkingLevel = s.rt.ThinkingLevel(sid)
@@ -422,7 +421,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCMessage) {
 		broker.Lock()
 		if broker.ClosedLocked() || broker.ActiveTurnLocked() != "" {
 			broker.Unlock()
-			reply(nil, engine.ErrSessionBusy)
+			reply(nil, runtime.ErrSessionBusy)
 			return
 		}
 		broker.SetTurnLocked(id, cancel)
@@ -451,7 +450,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCMessage) {
 			reply(nil, err)
 			return
 		}
-		trace, err := s.runTurnLoop(ctx, sid, str("prompt"), engine.SchemaText(req.Params["output_schema"]), images)
+		trace, err := s.runTurnLoop(ctx, sid, str("prompt"), runtime.SchemaText(req.Params["output_schema"]), images)
 		reply(map[string]any{"session_id": sid, "trace": trace}, err)
 
 	case "turn.steer":
@@ -544,21 +543,19 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCMessage) {
 		if broker := s.bus.Get(sid); broker != nil && broker.Cancel() {
 			ok = true
 		}
-		if s.rt.Engine.Cancel(sid) {
-			ok = true
-		}
-		reply(map[string]any{"cancelled": ok}, nil)
+		cancelled, err := s.rt.CancelTurn(ctx, sid, "")
+		reply(map[string]any{"cancelled": ok || cancelled}, err)
 
 	case "session.compact":
-		headID, err := s.rt.Engine.Compact(ctx, str("session_id"), nil)
+		headID, err := s.rt.Compact(ctx, str("session_id"))
 		reply(map[string]any{"head_event_id": headID}, err)
 
 	case "session.rewind":
-		n, err := s.rt.Engine.Rewind(ctx, str("session_id"), str("message_id"))
+		n, err := s.rt.Rewind(ctx, str("session_id"), str("message_id"))
 		reply(map[string]any{"restored_files": n}, err)
 
 	case "session.fork":
-		forked, err := s.rt.Engine.Fork(ctx, str("session_id"), str("message_id"), str("title"))
+		forked, err := s.rt.Fork(ctx, str("session_id"), str("message_id"), str("title"))
 		reply(forked, err)
 
 	case "model.switch":
@@ -651,7 +648,7 @@ func (s *Server) runSingleTurn(ctx context.Context, sid, prompt, outputSchema st
 	}
 	if broker.ActiveTurnLocked() != "" {
 		broker.Unlock()
-		return protocol.TurnTrace{}, engine.ErrSessionBusy
+		return protocol.TurnTrace{}, runtime.ErrSessionBusy
 	}
 	broker.SetTurnLocked(turnID, cancel)
 	broker.Unlock()
@@ -665,7 +662,7 @@ func (s *Server) runSingleTurn(ctx context.Context, sid, prompt, outputSchema st
 	}()
 
 	approvalHook, askHook := s.interactionHooks(sid, turnID, broker)
-	trace, err := s.rt.RunTurn(runCtx, engine.TurnInput{
+	trace, err := s.rt.RunTurn(runCtx, runtime.TurnInput{
 		SessionID:    sid,
 		TurnID:       turnID,
 		OutputSchema: outputSchema,

@@ -127,7 +127,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	broker := s.brokerFor(sid)
 	ch, replay, resync, state, unsub := broker.subscribe(lastSeq)
 	defer unsub()
-	if s.rt.Engine != nil {
+	if s.rt.HasEngine() {
 		if steering, follow, err := s.rt.ListQueue(ctx, sid); err == nil {
 			state.Steering = steering
 			state.FollowUp = follow
@@ -215,13 +215,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			job := store.Job{RequestID: r.Header.Get("X-Request-ID"), Run: protocol.TurnRun{SessionID: sid}, Prompt: cmd.Prompt, AllowQueue: cmd.QueueMode == "enqueue"}
 			if _, status, err := s.startTurn(ctx, job, false); err != nil {
 				// Older WS clients expect a busy prompt to steer the active turn.
-				if status == http.StatusConflict && cmd.QueueMode == "" && s.rt.Engine.QueueSteer(ctx, sid, cmd.Prompt) == nil {
-					continue
+				if status == http.StatusConflict && cmd.QueueMode == "" {
+					if _, steerErr := s.rt.QueueSteer(ctx, sid, cmd.Prompt); steerErr == nil {
+						continue
+					}
 				}
 				_ = sendJSON(map[string]any{"type": "command_error", "error": "prompt rejected"})
 			}
 		case "steer":
-			if err := s.rt.Engine.QueueSteer(ctx, sid, cmd.Instruction); err != nil {
+			if _, err := s.rt.QueueSteer(ctx, sid, cmd.Instruction); err != nil {
 				_ = sendJSON(map[string]any{"type": "command_error", "error": "steer rejected"})
 			}
 		case "cancel":

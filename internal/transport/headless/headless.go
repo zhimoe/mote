@@ -15,7 +15,6 @@ import (
 	"uuid"
 
 	"github.com/zhimoe/mote/internal/config"
-	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/protocol"
 	"golang.org/x/term"
@@ -242,7 +241,7 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rt.AttachTurnCancel(sid, decision.TurnID, cancel)
-	trace, err := rt.RunTurn(turnCtx, engine.TurnInput{
+	trace, err := rt.RunTurn(turnCtx, runtime.TurnInput{
 		OutputSchema: schema, SessionID: sid, TurnID: decision.TurnID, ApprovalMode: opts.ApprovalMode,
 		Prompt:         opts.Prompt,
 		Images:         opts.Images,

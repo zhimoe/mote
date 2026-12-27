@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 files=$(git ls-files -z -- '*.go' | xargs -0 gofmt -l)
 if [[ -n "$files" ]]; then printf '%s\n' "$files"; exit 1; fi
-go test ./internal/architecture ./internal/protocol ./internal/config
+go test -count=1 ./internal/architecture
+go test ./internal/protocol ./internal/config
 route_test=TestDocumentedRoutesRequireAuth
 go test ./internal/transport/httpapi -list "^$route_test$" | grep -Fx "$route_test"
 go test ./internal/transport/httpapi -run "^$route_test$"

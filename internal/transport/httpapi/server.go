@@ -94,10 +94,10 @@ func NewServerWithLogger(rt *runtime.Runtime, bearerToken string, enableWebUI bo
 		asks:        make(map[string]pendingReply[protocol.AskResponse]),
 		tickets:     make(map[string]socketTicket),
 	}
-	if q, ok := rt.Store.(store.JobStore); ok && rt.Engine != nil {
+	if q, ok := rt.Store.(store.JobStore); ok && rt.HasEngine() {
 		s.jobs = q
 		s.recoverQueue(q)
-		if db, ok := s.rt.Store.(*store.SQLiteStore); ok {
+		if db, ok := s.rt.Store.(scheduleStore); ok {
 			s.turns.Go(func() { s.scheduleLoop(db) })
 		}
 		s.turns.Go(func() {
@@ -301,7 +301,7 @@ func (s *Server) handleSwitchModel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	p, m := s.rt.Engine.SessionModel(body.Session)
+	p, m := s.rt.SessionModel(body.Session)
 	writeJSON(w, http.StatusOK, map[string]any{"provider": p, "model": m})
 }
 

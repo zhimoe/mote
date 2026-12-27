@@ -375,6 +375,12 @@ func TestWebSocketResumeAndPendingInteractions(t *testing.T) {
 
 	conn := dial("main", 0)
 	read(conn, "session_state")
+	// WS steering uses the same validation as other Runtime clients.
+	write(conn, `{"type":"steer","instruction":"   "}`)
+	read(conn, "command_error")
+	if len(getState("main").Steering) != 0 {
+		t.Fatal("blank steer was queued")
+	}
 	promptReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/sessions/main/prompt", strings.NewReader(`{"prompt":"make a report"}`))
 	if err != nil {
 		t.Fatal(err)

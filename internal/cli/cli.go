@@ -682,7 +682,7 @@ func runSessions(ctx context.Context, args []string, stdout, stderr io.Writer) i
 			fmt.Fprintln(stderr, "usage: mote sessions fork <session_id>")
 			return 2
 		}
-		f, err := rt.Engine.Fork(ctx, rest[1], "", "")
+		f, err := rt.Fork(ctx, rest[1], "", "")
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
@@ -693,7 +693,7 @@ func runSessions(ctx context.Context, args []string, stdout, stderr io.Writer) i
 			fmt.Fprintln(stderr, "usage: mote sessions rewind <session_id> <message_id>")
 			return 2
 		}
-		n, err := rt.Engine.Rewind(ctx, rest[1], rest[2])
+		n, err := rt.Rewind(ctx, rest[1], rest[2])
 		if err != nil {
 			fmt.Fprintf(stderr, "rewind failed after restoring %d files: %v\n", n, err)
 			return 1

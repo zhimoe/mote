@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/zhimoe/mote/internal/core/engine"
+	"github.com/zhimoe/mote/internal/core/runtime"
 )
 
 func (m *model) cmdContext() {
-	c, err := m.rt.Engine.EstimateContext(m.ctx, m.sessionID, m.allowedTools())
+	c, err := m.rt.EstimateContext(m.ctx, m.sessionID, m.allowedTools())
 	if err != nil {
 		m.appendError(err.Error())
 		return
@@ -20,7 +20,7 @@ func (m *model) cmdContext() {
 	m.appendEntry(entry{kind: entryRaw, lines: lines})
 }
 
-func contextLines(c engine.ContextEstimate) []string {
+func contextLines(c runtime.ContextEstimate) []string {
 	total := c.Instructions + c.Definitions + c.Conversation + c.Results
 	summary := fmt.Sprintf("~%d tokens · window unknown", total)
 	if c.Window > 0 {

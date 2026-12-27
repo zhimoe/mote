@@ -22,7 +22,6 @@ import (
 	"charm.land/lipgloss/v2"
 	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/zhimoe/mote/internal/config"
-	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/security"
@@ -1796,7 +1795,7 @@ func (m *model) startTurnWithOptions(prompt string, opts turnOptions) tea.Cmd {
 				return ans, nil
 			}
 		})
-		trace, err := m.rt.RunTurn(turnCtx, engine.TurnInput{
+		trace, err := m.rt.RunTurn(turnCtx, runtime.TurnInput{
 			SessionID:      sessionID,
 			TurnID:         turnID,
 			Prompt:         prompt,
@@ -2086,7 +2085,7 @@ func (m *model) openModelPicker() {
 		provider string
 		model    string
 	}
-	curProv, curModel := m.rt.Engine.SessionModel(m.sessionID)
+	curProv, curModel := m.rt.SessionModel(m.sessionID)
 	seen := map[string]bool{}
 	var items []pickerItem
 	add := func(prov, mod, desc string) {
@@ -2401,12 +2400,12 @@ func (m *model) handleSlash(line string) (quit bool) {
 			return false
 		}
 		m.selection = nil
-		prov, _ := m.rt.Engine.SessionModel(m.sessionID)
+		prov, _ := m.rt.SessionModel(m.sessionID)
 		m.login = newLoginWizard(m.contentWidth(), prov)
 		return false
 	case "/thinking":
 		if arg == "" {
-			prov, model := m.rt.Engine.SessionModel(m.sessionID)
+			prov, model := m.rt.SessionModel(m.sessionID)
 			levels := config.ThinkingLevelsFor(providerKind(m.rt, prov), model)
 			current := cmp.Or(m.rt.ThinkingLevel(m.sessionID), "default")
 			if len(levels) == 0 {
@@ -2426,7 +2425,7 @@ func (m *model) handleSlash(line string) (quit bool) {
 		m.nextCmd = m.showToast("Thinking level set to "+level, false)
 	case "/model":
 		if len(fields) == 1 {
-			p, mod := m.rt.Engine.SessionModel(m.sessionID)
+			p, mod := m.rt.SessionModel(m.sessionID)
 			m.appendNotice(fmt.Sprintf("Active model: %s / %s", p, mod))
 			m.openModelPicker()
 		} else if len(fields) == 2 {
@@ -2481,7 +2480,7 @@ func (m *model) handleSlash(line string) (quit bool) {
 		}
 		sid := m.sessionID
 		m.nextCmd = m.startAsync("Compacting conversation", func(ctx context.Context) tea.Msg {
-			_, err := m.rt.Engine.Compact(ctx, sid, nil)
+			_, err := m.rt.Compact(ctx, sid)
 			return asyncCmdDoneMsg{op: "compact", notice: "Conversation compacted", err: err}
 		})
 	case "/fork":
@@ -2489,7 +2488,7 @@ func (m *model) handleSlash(line string) (quit bool) {
 			m.appendError("Finish or cancel the current operation before forking")
 			return
 		}
-		if f, err := m.rt.Engine.Fork(m.ctx, m.sessionID, "", arg); err != nil {
+		if f, err := m.rt.Fork(m.ctx, m.sessionID, "", arg); err != nil {
 			m.appendError(err.Error())
 		} else {
 			msgs, err := m.rt.Store.ListBranch(m.ctx, f.ID, "")
@@ -2866,7 +2865,7 @@ func (m *model) inputLines(width int) ([]string, int, int) {
 }
 
 func (m *model) footerLine(width int) string {
-	prov, modelName := m.rt.Engine.SessionModel(m.sessionID)
+	prov, modelName := m.rt.SessionModel(m.sessionID)
 	prof := m.rt.Config.Profiles[prov]
 	model := modelName
 	if level := profileThinking(prof); level != "" {
