@@ -20,6 +20,25 @@ func (s *Server) handleStopGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]bool{"stopped": s.rt.StopGoal(sid)})
 }
+
+func (s *Server) handleGoalRecovery(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	sess, err := s.rt.Store.GetSession(r.Context(), sid)
+	if err != nil || sess.AgentProfile != "" {
+		http.NotFound(w, r)
+		return
+	}
+	rep, ok, err := s.rt.GoalRecovery(r.Context(), sid)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
 func (s *Server) handleGoal(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	sess, err := s.rt.Store.GetSession(r.Context(), sid)

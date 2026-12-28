@@ -84,7 +84,7 @@ func (r *Runtime) registerBuiltinTools() {
 		DataDir: r.Config.DataDir,
 		Handoff: func(ctx context.Context, message string) (string, error) {
 			tc := turnContextFrom(ctx)
-			if tc.askHook == nil {
+			if tc.askHook == nil || tc.background != nil {
 				return "", errors.New("browser handoff unavailable in non-interactive mode")
 			}
 			req := protocol.AskRequest{
@@ -376,6 +376,9 @@ func (r *Runtime) registerBuiltinTools() {
 				}
 			})
 			parent.Account(child.Usage)
+			if tree != nil {
+				r.persistAgentWorktreeSnapshot(childID, tree, false)
+			}
 			if err != nil {
 				return "", err
 			}

@@ -53,6 +53,7 @@ curl -fsS -H "$auth" "$api/sessions/$sid/state"
 |---|---|
 | `POST /api/v1/sessions`、`GET /api/v1/sessions` | 创建或列出会话（最多 100 条，含子代理会话）。 |
 | `POST /api/v1/sessions/{id}/cancel` | 取消当前轮次；已排队的后续请求保留。 |
+| `GET /api/v1/pending` | 列出当前实例所有待审批与待回答事项（含后台子代理，附工作区、来源会话、父会话与过期时间）。 |
 | `POST /api/v1/approvals/{id}` | 提交 `{"approved":true,"always_allow":false}`；过期或重复返回 409。 |
 | `POST /api/v1/asks/{id}` | 提交 `{"answer":"答复内容"}`；过期或重复返回 409。 |
 | `POST /api/v1/sessions/{id}/prompt` | `wait: false` 返回 `202` 与 `trace.turn_id`，执行与 HTTP 连接生命周期解耦。支持 `queue_mode`（`reject`/`enqueue`/`steer`）、`output_schema` 与 `Idempotency-Key`。 |
@@ -93,7 +94,7 @@ curl -fsS -H "$auth" "$api/sessions/$sid/state"
 | `POST /api/v1/sessions/{id}/rename`、`POST /api/v1/sessions/{id}/effort`、`GET /api/v1/sessions/{id}/usage` | 重命名、会话级推理强度（`low|medium|high|max|off`）与累计用量。 |
 | `GET /api/v1/sessions/{id}/changes`、`GET /api/v1/sessions/{id}/diff`、`POST /api/v1/sessions/{id}/rewind/preview`、`GET /api/v1/sessions/{id}/export` | 文件变更快照、diff 预览、无副作用回退预检与脱敏导出（`?format=markdown\|json`）。 |
 | `POST /api/v1/sessions/{id}/followup` | 旧版 follow-up 入队（新客户端优先用 `prompt` 的 `queue_mode=enqueue`）。 |
-| `GET /api/v1/sessions/{id}/agents`、`GET /api/v1/sessions/{id}/agents/{agentID}`、`POST /api/v1/sessions/{id}/agents/{agentID}/steer`、`POST /api/v1/sessions/{id}/agents/{agentID}/stop` | 子代理列表、报告读取、纠正与停止。 |
+| `GET /api/v1/sessions/{id}/agents`、`GET /api/v1/sessions/{id}/agents/{agentID}`、`GET /api/v1/sessions/{id}/agents/{agentID}/patch`、`POST /api/v1/sessions/{id}/agents/{agentID}/steer`、`POST /api/v1/sessions/{id}/agents/{agentID}/stop` | 子代理列表、报告读取（含工作树元数据）、隔离工作树补丁找回（跨重启保留）、纠正与停止。 |
 
 ---
 
@@ -155,6 +156,7 @@ curl -fsS -H "$auth" "$api/sessions/$sid/state"
 |---|---|
 | `POST /api/v1/sessions/{id}/goal` | 请求体 `{"goal":"修复测试","verify":"auto","max_cycles":4,"max_cost_usd":2}`，仅 goal 必填。返回 202 和 run_id、goal_id。会话忙时返回 409。 |
 | `GET /api/v1/sessions/{id}/goal` | 获取最近一次目标状态。进程中断的 SQLite 检查点标为 interrupted，不自动重放。 |
+| `GET /api/v1/sessions/{id}/goal/recovery` | 只读核对最近目标检查点与当前工作区现场（HEAD 变更、未提交文件、剩余预算与外部副作用提示），不自动重放。 |
 | `POST /api/v1/sessions/{id}/goal/stop` | 取消目标并返回 stopped。 |
 | `POST /api/v1/sessions/{id}/schedules` | SQLite 模式下创建任务。给出 prompt 和 RFC3339 格式的 at，或用 watch 指定工作区相对文件路径。可选 every_sec 为 60 到 31536000。 |
 | `GET /api/v1/sessions/{id}/schedules` | 按下一次检查时间列出最多 256 项。 |

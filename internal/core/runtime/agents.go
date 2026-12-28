@@ -90,6 +90,18 @@ func (r *Runtime) agentSession(ctx context.Context, parentID, childID string) (p
 	return sess, nil
 }
 
+// BackgroundInteractionFactory creates transport-owned approval/ask hooks for
+// detached background subagents so user authorization survives parent turn exit.
+type BackgroundInteractionFactory func(parentSessionID, childSessionID, profile string) (protocol.ApprovalHook, protocol.AskHook)
+
+// SetBackgroundInteractionFactory registers a transport hook factory for
+// detached background subagents.
+func (r *Runtime) SetBackgroundInteractionFactory(fn BackgroundInteractionFactory) {
+	r.agentMu.Lock()
+	r.bgInteractionFactory = fn
+	r.agentMu.Unlock()
+}
+
 type backgroundRun struct {
 	pending *agentQuestion
 	changed chan struct{}
@@ -122,10 +134,13 @@ func (r *Runtime) prepareAgent(ctx context.Context, parent *engine.TurnState, pa
 	if r.agentScopes == nil {
 		r.agentScopes = make(map[string]agentScope)
 	}
-	scope := agentScope{tree: tree, budget: parent.Budget(), allowed: in.AllowedTools, mode: parent.Mode, readOnly: in.ReadOnly, depth: in.Depth}
+	scope := agentScope{tree: tree, budget: parent.Budget(), allowed: in.AllowedTools, mode: parent.Mode, readOnly: in.ReadOnly, depth: in.Depth, parentID: parentID, profile: profile}
 	r.agentScopes[id] = scope
 	if _, err := r.UpdateSessionSettings(ctx, id, func(settings *protocol.SessionSettings) error {
 		persistAgentScope(settings, scope, in.AllowedTools != nil)
+		if tree != nil && tree.baseCommit != "" {
+			settings.AgentBaseCommit = tree.baseCommit
+		}
 		return nil
 	}); err != nil {
 		delete(r.agentScopes, id)
@@ -133,12 +148,12 @@ func (r *Runtime) prepareAgent(ctx context.Context, parent *engine.TurnState, pa
 		return err
 	}
 	if background {
-		r.startAgentLocked(parent.Budget(), in, release)
+		r.startAgentLocked(parentID, profile, parent.Budget(), in, release)
 	}
 	return nil
 }
 
-func (r *Runtime) startAgentLocked(budget *engine.TurnBudget, in engine.TurnInput, release func()) {
+func (r *Runtime) startAgentLocked(parentID, profile string, budget *engine.TurnBudget, in engine.TurnInput, release func()) {
 	id := in.SessionID
 	child := turnContext{sessionID: id, allowed: in.AllowedTools, depth: in.Depth, readOnly: in.ReadOnly}
 	if r.background == nil {
@@ -149,9 +164,20 @@ func (r *Runtime) startAgentLocked(budget *engine.TurnBudget, in engine.TurnInpu
 	child.background = run
 	r.background[id] = run
 	// Parent transports can disappear as soon as the spawning turn returns.
+	// Route background authorization through the transport's detached interaction
+	// factory when available; keep AskHook nil so browser handoff stays blocked.
 	in.ApprovalHook, in.AskHook = nil, nil
+	if r.bgInteractionFactory != nil {
+		approval, _ := r.bgInteractionFactory(parentID, id, profile)
+		in.ApprovalHook = approval
+		child.approvalHook = approval
+	}
+	tree := r.agentScopes[id].tree
 	r.agentWG.Go(func() {
 		defer func() {
+			if tree != nil {
+				r.persistAgentWorktreeSnapshot(id, tree, false)
+			}
 			cancel()
 			release()
 			r.agentMu.Lock()

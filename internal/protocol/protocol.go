@@ -145,19 +145,24 @@ func (u *Usage) Add(other Usage) {
 // SessionSettings holds session-scoped overrides that must survive restarts
 // and stay isolated from other sessions using the same provider profile.
 type SessionSettings struct {
-	ThinkingLevel     string     `json:"thinking_level,omitempty"`
-	DisabledTools     []string   `json:"disabled_tools,omitempty"`
-	PlanActive        bool       `json:"plan_active,omitzero"`
-	PlanPrevMode      string     `json:"plan_prev_mode,omitempty"`
-	PlanDraft         string     `json:"plan_draft,omitempty"`
-	PlanItems         []PlanItem `json:"plan_items,omitempty"`
-	AgentScopeSet     bool       `json:"agent_scope_set,omitzero"`
-	AgentAllowedSet   bool       `json:"agent_allowed_set,omitzero"`
-	AgentAllowedTools []string   `json:"agent_allowed_tools,omitempty"`
-	AgentMode         string     `json:"agent_mode,omitempty"`
-	AgentReadOnly     bool       `json:"agent_read_only,omitzero"`
-	AgentDepth        int        `json:"agent_depth,omitzero"`
-	AgentIsolated     bool       `json:"agent_isolated,omitzero"`
+	ThinkingLevel       string     `json:"thinking_level,omitempty"`
+	DisabledTools       []string   `json:"disabled_tools,omitempty"`
+	PlanActive          bool       `json:"plan_active,omitzero"`
+	PlanPrevMode        string     `json:"plan_prev_mode,omitempty"`
+	PlanDraft           string     `json:"plan_draft,omitempty"`
+	PlanItems           []PlanItem `json:"plan_items,omitempty"`
+	AgentScopeSet       bool       `json:"agent_scope_set,omitzero"`
+	AgentAllowedSet     bool       `json:"agent_allowed_set,omitzero"`
+	AgentAllowedTools   []string   `json:"agent_allowed_tools,omitempty"`
+	AgentMode           string     `json:"agent_mode,omitempty"`
+	AgentReadOnly       bool       `json:"agent_read_only,omitzero"`
+	AgentDepth          int        `json:"agent_depth,omitzero"`
+	AgentIsolated       bool       `json:"agent_isolated,omitzero"`
+	AgentBaseCommit     string     `json:"agent_base_commit,omitempty"`
+	AgentChangedFiles   []string   `json:"agent_changed_files,omitempty"`
+	AgentPatch          string     `json:"agent_patch,omitempty"`
+	AgentPatchTruncated bool       `json:"agent_patch_truncated,omitzero"`
+	AgentWorktreeMerged bool       `json:"agent_worktree_merged,omitzero"`
 }
 
 // Clone returns a copy that does not share slices with the receiver.
@@ -165,6 +170,7 @@ func (s SessionSettings) Clone() SessionSettings {
 	s.DisabledTools = slices.Clone(s.DisabledTools)
 	s.PlanItems = slices.Clone(s.PlanItems)
 	s.AgentAllowedTools = slices.Clone(s.AgentAllowedTools)
+	s.AgentChangedFiles = slices.Clone(s.AgentChangedFiles)
 	return s
 }
 

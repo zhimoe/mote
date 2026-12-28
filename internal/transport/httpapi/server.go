@@ -25,16 +25,43 @@ import (
 var webUIHTML []byte
 
 const (
-	ringBufferSize   = 512
-	subQueueSize     = 128
-	maxSocketTickets = 512
-	socketTicketTTL  = 30 * time.Second
+	ringBufferSize        = 512
+	subQueueSize          = 128
+	maxSocketTickets      = 512
+	socketTicketTTL       = 30 * time.Second
+	defaultInteractionTTL = 10 * time.Minute
 )
+
+// PendingInteraction describes an active approval or question waiting for user action.
+type PendingInteraction struct {
+	ID              string                 `json:"id"`
+	Kind            string                 `json:"kind"`
+	Workspace       string                 `json:"workspace"`
+	SessionID       string                 `json:"session_id"`
+	ParentSessionID string                 `json:"parent_session_id,omitempty"`
+	SessionTitle    string                 `json:"session_title,omitempty"`
+	AgentProfile    string                 `json:"agent_profile,omitempty"`
+	TurnID          string                 `json:"turn_id,omitempty"`
+	ToolName        string                 `json:"tool_name,omitempty"`
+	RiskLevel       string                 `json:"risk_level,omitempty"`
+	Summary         string                 `json:"summary,omitempty"`
+	Reason          string                 `json:"reason,omitempty"`
+	Diff            string                 `json:"diff,omitempty"`
+	Args            map[string]any         `json:"args,omitempty"`
+	Question        string                 `json:"question,omitempty"`
+	Options         []string               `json:"options,omitempty"`
+	Multiple        bool                   `json:"multiple,omitzero"`
+	AllowOther      bool                   `json:"allow_other,omitzero"`
+	Questions       []protocol.AskQuestion `json:"questions,omitempty"`
+	CreatedAt       time.Time              `json:"created_at"`
+	ExpiresAt       time.Time              `json:"expires_at,omitzero"`
+}
 
 type pendingReply[T any] struct {
 	sessionID string
 	ch        chan T
 	done      <-chan struct{}
+	item      PendingInteraction
 }
 
 type socketTicket struct {
@@ -94,6 +121,7 @@ func NewServerWithLogger(rt *runtime.Runtime, bearerToken string, enableWebUI bo
 		asks:        make(map[string]pendingReply[protocol.AskResponse]),
 		tickets:     make(map[string]socketTicket),
 	}
+	rt.SetBackgroundInteractionFactory(s.backgroundInteractionHooks)
 	if q, ok := rt.Store.(store.JobStore); ok && rt.HasEngine() {
 		s.jobs = q
 		s.recoverQueue(q)
@@ -120,6 +148,7 @@ func NewServerWithLogger(rt *runtime.Runtime, bearerToken string, enableWebUI bo
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.turnsMu.Lock()
 	if s.lifetime.Err() == nil {
+		s.rt.SetBackgroundInteractionFactory(nil)
 		s.stop()
 		go func() {
 			s.turns.Wait()
@@ -152,6 +181,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}/schedules/{task}", s.auth(s.handleSchedules))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/goal", s.auth(s.handleGoal))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/goal", s.auth(s.handleGoal))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/goal/recovery", s.auth(s.handleGoalRecovery))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/goal/stop", s.auth(s.handleStopGoal))
 	if s.bearerToken != "" {
 		mux.HandleFunc("GET /metrics", s.auth(s.handleMetrics))
@@ -194,6 +224,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/sessions/{id}/ws-ticket", s.auth(s.handleSocketTicket))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/ws", s.auth(s.handleWS))
 
+	mux.HandleFunc("GET /api/v1/pending", s.auth(s.handlePendingInteractions))
 	mux.HandleFunc("POST /api/v1/approvals/{id}", s.auth(s.handleApproval))
 	mux.HandleFunc("POST /api/v1/asks/{id}", s.auth(s.handleAsk))
 

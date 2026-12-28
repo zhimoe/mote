@@ -548,7 +548,7 @@ func TestHTTPBoundaries(t *testing.T) {
 	ch := make(chan protocol.AskResponse)
 	expired := make(chan struct{})
 	close(expired)
-	srv.asks["busy"] = pendingReply[protocol.AskResponse]{"s", ch, expired}
+	srv.asks["busy"] = pendingReply[protocol.AskResponse]{sessionID: "s", ch: ch, done: expired}
 	if got := request("POST", "asks/busy", `{"answer":"test"}`).Code; got != 409 {
 		t.Error("duplicate reply", got)
 	}

@@ -31,7 +31,7 @@ func TestHTTPCapabilitiesMatchTransport(t *testing.T) {
 	if slices.Contains(report.Features, "audit.stream") {
 		t.Fatalf("HTTP capabilities must not advertise RPC-only audit.stream: %+v", report.Features)
 	}
-	if !slices.Contains(report.Features, "streaming") {
+	if !slices.Contains(report.Features, "streaming") || !slices.Contains(report.Features, "goal") {
 		t.Fatalf("HTTP capabilities missing common features: %+v", report.Features)
 	}
 }

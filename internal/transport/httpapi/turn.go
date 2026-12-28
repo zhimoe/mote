@@ -277,65 +277,221 @@ func jobRequestDigest(prompt, schema string, images []protocol.ImageAttachment) 
 }
 
 func (s *Server) interactionHooks(sid, turnID string, broker *sessionBroker) (protocol.ApprovalHook, protocol.AskHook) {
+	return s.interactionHooksFor(sid, sid, "", "", turnID, broker)
+}
+
+func (s *Server) backgroundInteractionHooks(parentID, childID, profile string) (protocol.ApprovalHook, protocol.AskHook) {
+	rootID := s.rootSessionID(s.lifetime, parentID)
+	approval, _ := s.interactionHooksFor(rootID, childID, rootID, profile, "", s.brokerFor(rootID))
+	return approval, nil
+}
+
+func (s *Server) interactionHooksFor(brokerSessionID, sourceSessionID, parentSessionID, agentProfile, turnID string, broker *sessionBroker) (protocol.ApprovalHook, protocol.AskHook) {
+	resolveTitle := func() string {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if sess, err := s.rt.Store.GetSession(ctx, sourceSessionID); err == nil && strings.TrimSpace(sess.Title) != "" {
+			return sess.Title
+		}
+		if parentSessionID != "" {
+			if sess, err := s.rt.Store.GetSession(ctx, parentSessionID); err == nil && strings.TrimSpace(sess.Title) != "" {
+				return sess.Title
+			}
+		}
+		return ""
+	}
+
 	approvalHook := protocol.ApprovalHookFunc(func(aCtx context.Context, req protocol.ApprovalRequest) (decision protocol.ApprovalDecision, err error) {
+		now := time.Now().UTC()
+		waitCtx := aCtx
+		cancelWait := func() {}
+		expiresAt := now.Add(defaultInteractionTTL)
+		if dl, ok := aCtx.Deadline(); ok && dl.Before(expiresAt) {
+			expiresAt = dl.UTC()
+		} else {
+			waitCtx, cancelWait = context.WithTimeout(aCtx, defaultInteractionTTL)
+		}
+		defer cancelWait()
+
+		redactedPayload := s.rt.Redactor.RedactMap(map[string]any{
+			"approval_id":       req.ID,
+			"tool_name":         req.ToolName,
+			"risk_level":        req.RiskLevel,
+			"summary":           req.Summary,
+			"reason":            req.Reason,
+			"diff":              req.Diff,
+			"args":              req.Args,
+			"workspace":         s.rt.Config.Workspace,
+			"source_session_id": sourceSessionID,
+			"parent_session_id": parentSessionID,
+			"agent_profile":     agentProfile,
+			"expires_at":        expiresAt.Format(time.RFC3339),
+		})
+		summary, _ := redactedPayload["summary"].(string)
+		reason, _ := redactedPayload["reason"].(string)
+		diffText, _ := redactedPayload["diff"].(string)
+		argsMap, _ := redactedPayload["args"].(map[string]any)
+		effectiveTurnID := cmp.Or(req.TurnID, turnID)
+
+		item := PendingInteraction{
+			ID:              req.ID,
+			Kind:            "approval",
+			Workspace:       s.rt.Config.Workspace,
+			SessionID:       sourceSessionID,
+			ParentSessionID: parentSessionID,
+			SessionTitle:    resolveTitle(),
+			AgentProfile:    agentProfile,
+			TurnID:          effectiveTurnID,
+			ToolName:        req.ToolName,
+			RiskLevel:       req.RiskLevel,
+			Summary:         summary,
+			Reason:          reason,
+			Diff:            diffText,
+			Args:            argsMap,
+			CreatedAt:       now,
+			ExpiresAt:       expiresAt,
+		}
+
 		ch := make(chan protocol.ApprovalDecision)
 		s.approvalsMu.Lock()
-		s.approvals[req.ID] = pendingReply[protocol.ApprovalDecision]{sid, ch, aCtx.Done()}
+		s.approvals[req.ID] = pendingReply[protocol.ApprovalDecision]{
+			sessionID: brokerSessionID,
+			ch:        ch,
+			done:      waitCtx.Done(),
+			item:      item,
+		}
 		s.approvalsMu.Unlock()
 		broker.publishPending(req.ID, protocol.Event{
-			SessionID: sid,
-			TurnID:    req.TurnID,
+			SessionID: brokerSessionID,
+			TurnID:    effectiveTurnID,
 			Type:      protocol.EventApprovalRequired,
-			Payload: s.rt.Redactor.RedactMap(map[string]any{
-				"approval_id": req.ID, "tool_name": req.ToolName, "risk_level": req.RiskLevel,
-				"summary": req.Summary, "diff": req.Diff, "args": req.Args,
-			}),
+			Payload:   redactedPayload,
 		})
 		defer func() {
 			s.approvalsMu.Lock()
 			delete(s.approvals, req.ID)
 			s.approvalsMu.Unlock()
+			resolvedPayload := map[string]any{
+				"approval_id":       req.ID,
+				"approved":          err == nil && decision.Approved,
+				"always":            decision.AlwaysAllow,
+				"source_session_id": sourceSessionID,
+				"parent_session_id": parentSessionID,
+				"agent_profile":     agentProfile,
+			}
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					resolvedPayload["expired_reason"] = "timeout"
+				} else {
+					resolvedPayload["expired_reason"] = "cancelled"
+				}
+			}
 			broker.resolvePending(req.ID, protocol.Event{
-				SessionID: sid, TurnID: req.TurnID, Type: protocol.EventApprovalResolved,
-				Payload: map[string]any{"approval_id": req.ID, "approved": err == nil && decision.Approved, "always": decision.AlwaysAllow},
+				SessionID: brokerSessionID,
+				TurnID:    effectiveTurnID,
+				Type:      protocol.EventApprovalResolved,
+				Payload:   resolvedPayload,
 			})
 		}()
 		select {
-		case <-aCtx.Done():
-			return protocol.ApprovalDecision{Approved: false, Reason: "timeout/cancelled"}, aCtx.Err()
+		case <-waitCtx.Done():
+			reason := "cancelled"
+			if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+				reason = "timeout"
+			}
+			return protocol.ApprovalDecision{Approved: false, Reason: reason}, waitCtx.Err()
 		case dec := <-ch:
 			return dec, nil
 		}
 	})
 
-	askHook := protocol.AskHookFunc(func(aCtx context.Context, req protocol.AskRequest) (protocol.AskResponse, error) {
+	askHook := protocol.AskHookFunc(func(aCtx context.Context, req protocol.AskRequest) (resp protocol.AskResponse, err error) {
+		now := time.Now().UTC()
+		waitCtx := aCtx
+		cancelWait := func() {}
+		expiresAt := now.Add(defaultInteractionTTL)
+		if dl, ok := aCtx.Deadline(); ok && dl.Before(expiresAt) {
+			expiresAt = dl.UTC()
+		} else {
+			waitCtx, cancelWait = context.WithTimeout(aCtx, defaultInteractionTTL)
+		}
+		defer cancelWait()
+
+		redactedPayload := s.rt.Redactor.RedactMap(map[string]any{
+			"ask_id":            req.ID,
+			"question":          req.Question,
+			"options":           req.Options,
+			"multiple":          req.Multiple,
+			"allow_other":       req.AllowOther,
+			"questions":         req.Questions,
+			"workspace":         s.rt.Config.Workspace,
+			"source_session_id": sourceSessionID,
+			"parent_session_id": parentSessionID,
+			"agent_profile":     agentProfile,
+			"expires_at":        expiresAt.Format(time.RFC3339),
+		})
+		question, _ := redactedPayload["question"].(string)
+
+		item := PendingInteraction{
+			ID:              req.ID,
+			Kind:            "ask",
+			Workspace:       s.rt.Config.Workspace,
+			SessionID:       sourceSessionID,
+			ParentSessionID: parentSessionID,
+			SessionTitle:    resolveTitle(),
+			AgentProfile:    agentProfile,
+			TurnID:          turnID,
+			Question:        question,
+			Options:         req.Options,
+			Multiple:        req.Multiple,
+			AllowOther:      req.AllowOther,
+			Questions:       req.Questions,
+			CreatedAt:       now,
+			ExpiresAt:       expiresAt,
+		}
+
 		ch := make(chan protocol.AskResponse)
 		s.asksMu.Lock()
-		s.asks[req.ID] = pendingReply[protocol.AskResponse]{sid, ch, aCtx.Done()}
+		s.asks[req.ID] = pendingReply[protocol.AskResponse]{
+			sessionID: brokerSessionID,
+			ch:        ch,
+			done:      waitCtx.Done(),
+			item:      item,
+		}
 		s.asksMu.Unlock()
 		defer func() {
 			s.asksMu.Lock()
 			delete(s.asks, req.ID)
 			s.asksMu.Unlock()
+			resolvedPayload := map[string]any{
+				"ask_id":            req.ID,
+				"source_session_id": sourceSessionID,
+				"parent_session_id": parentSessionID,
+				"agent_profile":     agentProfile,
+			}
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					resolvedPayload["expired_reason"] = "timeout"
+				} else {
+					resolvedPayload["expired_reason"] = "cancelled"
+				}
+			}
 			broker.resolvePending(req.ID, protocol.Event{
-				SessionID: sid, TurnID: turnID, Type: protocol.EventAskResolved, Payload: map[string]any{"ask_id": req.ID},
+				SessionID: brokerSessionID,
+				TurnID:    turnID,
+				Type:      protocol.EventAskResolved,
+				Payload:   resolvedPayload,
 			})
 		}()
 		broker.publishPending(req.ID, protocol.Event{
-			SessionID: sid,
-			TurnID:    turnID, Type: protocol.EventAskRequired,
-			Payload: s.rt.Redactor.RedactMap(map[string]any{
-				"ask_id":      req.ID,
-				"question":    req.Question,
-				"options":     req.Options,
-				"multiple":    req.Multiple,
-				"allow_other": req.AllowOther,
-				"questions":   req.Questions,
-			}),
+			SessionID: brokerSessionID,
+			TurnID:    turnID,
+			Type:      protocol.EventAskRequired,
+			Payload:   redactedPayload,
 		})
 		select {
-		case <-aCtx.Done():
-			return protocol.AskResponse{Cancelled: true}, aCtx.Err()
+		case <-waitCtx.Done():
+			return protocol.AskResponse{Cancelled: true}, waitCtx.Err()
 		case ans := <-ch:
 			return ans, nil
 		}

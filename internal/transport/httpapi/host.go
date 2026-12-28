@@ -37,6 +37,7 @@ func (s *Server) hostRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/v1/sessions/{id}/agents", s.auth(s.handleListAgents))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/agents/{agentID}", s.auth(s.handleAgentReport))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/agents/{agentID}/patch", s.auth(s.handleAgentPatch))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/agents/{agentID}/steer", s.auth(s.handleSteerAgent))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/agents/{agentID}/stop", s.auth(s.handleStopAgent))
 }
@@ -341,7 +342,8 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAgentReport(w http.ResponseWriter, r *http.Request) {
-	sess, msgs, err := s.rt.AgentReport(r.Context(), r.PathValue("id"), r.PathValue("agentID"))
+	parentID, agentID := r.PathValue("id"), r.PathValue("agentID")
+	sess, msgs, err := s.rt.AgentReport(r.Context(), parentID, agentID)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, store.ErrNotFound) {
@@ -350,7 +352,24 @@ func (s *Server) handleAgentReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"session": sess, "messages": msgs})
+	out := map[string]any{"session": sess, "messages": msgs}
+	if wt, werr := s.rt.AgentWorktreeInfo(r.Context(), parentID, agentID); werr == nil {
+		out["worktree"] = wt
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleAgentPatch(w http.ResponseWriter, r *http.Request) {
+	info, err := s.rt.AgentWorktreeInfo(r.Context(), r.PathValue("id"), r.PathValue("agentID"))
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handleSteerAgent(w http.ResponseWriter, r *http.Request) {

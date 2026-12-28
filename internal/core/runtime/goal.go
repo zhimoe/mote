@@ -57,25 +57,42 @@ type GoalSpec struct {
 
 // GoalState is the immutable-copy snapshot of a session's active or most recent goal.
 type GoalState struct {
-	ID                string         `json:"id"`
-	SessionID         string         `json:"session_id"`
-	Goal              string         `json:"goal"`
-	VerifyCommand     string         `json:"verify_command,omitempty"`
-	Status            GoalStatus     `json:"status"`
-	Cycle             int            `json:"cycle"`
-	MaxCycles         int            `json:"max_cycles"`
-	TotalSteps        int            `json:"total_steps"`
-	TotalToolCalls    int            `json:"total_tool_calls"`
-	TotalCostUSD      float64        `json:"total_cost_usd"`
-	Usage             protocol.Usage `json:"usage"`
-	Milestones        []string       `json:"milestones,omitempty"`
-	DeadEnds          []string       `json:"dead_ends,omitempty"`
-	LastVerifyOK      bool           `json:"last_verify_ok"`
-	LastVerifySummary string         `json:"last_verify_summary,omitempty"`
-	LastError         string         `json:"last_error,omitempty"`
-	StartedAt         time.Time      `json:"started_at"`
-	UpdatedAt         time.Time      `json:"updated_at"`
-	FinishedAt        time.Time      `json:"finished_at,omitempty"`
+	ID                 string         `json:"id"`
+	SessionID          string         `json:"session_id"`
+	Goal               string         `json:"goal"`
+	VerifyCommand      string         `json:"verify_command,omitempty"`
+	Status             GoalStatus     `json:"status"`
+	Cycle              int            `json:"cycle"`
+	MaxCycles          int            `json:"max_cycles"`
+	MaxCostUSD         float64        `json:"max_cost_usd,omitzero"`
+	TotalSteps         int            `json:"total_steps"`
+	TotalToolCalls     int            `json:"total_tool_calls"`
+	TotalCostUSD       float64        `json:"total_cost_usd"`
+	Usage              protocol.Usage `json:"usage"`
+	BaseCommit         string         `json:"base_commit,omitempty"`
+	ChangedFiles       []string       `json:"changed_files,omitempty"`
+	LastExternalAction string         `json:"last_external_action,omitempty"`
+	Milestones         []string       `json:"milestones,omitempty"`
+	DeadEnds           []string       `json:"dead_ends,omitempty"`
+	LastVerifyOK       bool           `json:"last_verify_ok"`
+	LastVerifySummary  string         `json:"last_verify_summary,omitempty"`
+	LastError          string         `json:"last_error,omitempty"`
+	StartedAt          time.Time      `json:"started_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
+	FinishedAt         time.Time      `json:"finished_at,omitempty"`
+}
+
+// GoalRecoveryReport compares a persisted GoalState checkpoint against the
+// live workspace so users can verify site state before explicitly resuming.
+type GoalRecoveryReport struct {
+	Goal             GoalState `json:"goal"`
+	CurrentHead      string    `json:"current_head,omitempty"`
+	HeadChanged      bool      `json:"head_changed,omitzero"`
+	DirtyFiles       []string  `json:"dirty_files,omitempty"`
+	RemainingCostUSD float64   `json:"remaining_cost_usd,omitzero"`
+	RemainingCycles  int       `json:"remaining_cycles,omitzero"`
+	CanResume        bool      `json:"can_resume"`
+	Warnings         []string  `json:"warnings,omitempty"`
 }
 
 type goalRun struct {
@@ -86,6 +103,7 @@ type goalRun struct {
 func (g GoalState) clone() GoalState {
 	g.Milestones = slices.Clone(g.Milestones)
 	g.DeadEnds = slices.Clone(g.DeadEnds)
+	g.ChangedFiles = slices.Clone(g.ChangedFiles)
 	return g
 }
 
@@ -111,6 +129,62 @@ func (r *Runtime) GoalStatus(sessionID string) (GoalState, bool) {
 		}
 	}
 	return GoalState{}, false
+}
+
+// GoalRecovery inspects the workspace against the persisted goal checkpoint
+// without mutating files or replaying any action.
+func (r *Runtime) GoalRecovery(ctx context.Context, sessionID string) (GoalRecoveryReport, bool, error) {
+	st, ok := r.GoalStatus(sessionID)
+	if !ok {
+		return GoalRecoveryReport{}, false, nil
+	}
+	rep := GoalRecoveryReport{
+		Goal:            st,
+		RemainingCycles: max(0, st.MaxCycles-st.Cycle),
+		CanResume:       st.Status != GoalRunning && st.Status != GoalCompleted && !r.engine.Running(sessionID),
+	}
+	if st.MaxCostUSD > 0 {
+		rep.RemainingCostUSD = max(0, st.MaxCostUSD-st.TotalCostUSD)
+	}
+	if head, err := gitOutput(ctx, r.Config.Workspace, "rev-parse", "HEAD"); err == nil && head != "" {
+		rep.CurrentHead = head
+		if st.BaseCommit != "" && st.BaseCommit != head {
+			rep.HeadChanged = true
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("工作区 HEAD 已变化（检查点 %s → 当前 %s），请先核对差异再继续。", shortCommit(st.BaseCommit), shortCommit(head)))
+		}
+	}
+	if rawStatus, err := gitOutput(ctx, r.Config.Workspace, "status", "--porcelain"); err == nil && rawStatus != "" {
+		for line := range strings.SplitSeq(rawStatus, "\n") {
+			if len(line) < 4 {
+				continue
+			}
+			path := strings.TrimSpace(line[3:])
+			if path != "" {
+				rep.DirtyFiles = append(rep.DirtyFiles, path)
+			}
+			if len(rep.DirtyFiles) >= 32 {
+				break
+			}
+		}
+	}
+	if st.Status == GoalInterrupted {
+		rep.Warnings = append(rep.Warnings, "上次进程中断，目标未自动重放；请核对工作区改动后再手动继续或重建。")
+	}
+	if st.LastExternalAction != "" {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("中断前最后记录的外部/命令操作：%s。请先确认外部状态，避免重复副作用。", st.LastExternalAction))
+	}
+	if st.MaxCostUSD > 0 && rep.RemainingCostUSD <= 0 {
+		rep.Warnings = append(rep.Warnings, "原目标预算已用尽；如需继续请显式提高费用上限或开启新目标。")
+	}
+	return rep, true, nil
+}
+
+func shortCommit(h string) string {
+	h = strings.TrimSpace(h)
+	if len(h) > 8 {
+		return h[:8]
+	}
+	return h
 }
 
 // StopGoal cancels an active goal loop (and its active turn) for sessionID.
@@ -222,6 +296,7 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 
 	goalCtx, cancel := context.WithCancel(ctx)
 	now := time.Now().UTC()
+	baseCommit, _ := gitOutput(ctx, r.Config.Workspace, "rev-parse", "HEAD")
 	run := &goalRun{
 		state: GoalState{
 			ID:            uuid.New().String(),
@@ -230,6 +305,8 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 			VerifyCommand: verifyCmd,
 			Status:        GoalRunning,
 			MaxCycles:     maxCycles,
+			MaxCostUSD:    spec.MaxCostUSD,
+			BaseCommit:    baseCommit,
 			StartedAt:     now,
 			UpdatedAt:     now,
 		},
@@ -355,6 +432,8 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 		}, emit)
 
 		mutated := traceHadMutation(trace)
+		changedPaths := traceChangedFiles(trace)
+		lastExternal := traceLastExternalAction(trace)
 		completedSteps := r.completedPlanSteps(goalCtx, sid)
 		planAdvanced := completedSteps > prevCompletedSteps
 		prevCompletedSteps = completedSteps
@@ -369,6 +448,14 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 			s.TotalToolCalls += trace.ToolCalls
 			s.Usage.Add(trace.Usage)
 			s.TotalCostUSD += trace.Usage.CostUSD
+			for _, p := range changedPaths {
+				if !slices.Contains(s.ChangedFiles, p) {
+					s.ChangedFiles = appendBounded(s.ChangedFiles, p, 32)
+				}
+			}
+			if lastExternal != "" {
+				s.LastExternalAction = lastExternal
+			}
 			if mutated {
 				s.Milestones = appendBounded(s.Milestones, fmt.Sprintf("cycle %d: edited workspace (%d tools)", cycle, trace.ToolCalls), 12)
 			}
@@ -553,6 +640,56 @@ func traceHadMutation(trace protocol.TurnTrace) bool {
 		}
 	}
 	return false
+}
+
+func traceChangedFiles(trace protocol.TurnTrace) []string {
+	var out []string
+	for _, t := range trace.Tools {
+		if t.Status != "ok" {
+			continue
+		}
+		switch t.ToolName {
+		case "write_file", "edit_file", "delete_file":
+			if p, _ := t.Args["path"].(string); strings.TrimSpace(p) != "" && !slices.Contains(out, p) {
+				out = append(out, p)
+			}
+		case "move_file":
+			for _, key := range []string{"from", "to", "source", "destination"} {
+				if p, _ := t.Args[key].(string); strings.TrimSpace(p) != "" && !slices.Contains(out, p) {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func traceLastExternalAction(trace protocol.TurnTrace) string {
+	last := ""
+	for _, t := range trace.Tools {
+		switch t.ToolName {
+		case "run_command":
+			if cmd, _ := t.Args["command"].(string); strings.TrimSpace(cmd) != "" {
+				lower := strings.ToLower(cmd)
+				if strings.Contains(lower, "push") || strings.Contains(lower, "publish") || strings.Contains(lower, "deploy") || strings.Contains(lower, "curl ") || strings.Contains(lower, "gh pr") || strings.Contains(lower, "release") {
+					last = "run_command: " + compactLine(cmd, 90)
+				}
+			}
+		case "web_fetch":
+			if u, _ := t.Args["url"].(string); strings.TrimSpace(u) != "" {
+				last = "web_fetch: " + compactLine(u, 90)
+			}
+		case "browser":
+			if act, _ := t.Args["action"].(string); act == "click" || act == "act" || act == "upload" || act == "eval" || act == "download" {
+				last = "browser." + act
+			}
+		default:
+			if strings.HasPrefix(t.ToolName, "mcp_") {
+				last = t.ToolName
+			}
+		}
+	}
+	return last
 }
 
 func appendBounded(list []string, item string, maxLen int) []string {

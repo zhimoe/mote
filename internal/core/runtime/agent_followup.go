@@ -20,6 +20,8 @@ type agentScope struct {
 	mode     string
 	depth    int
 	readOnly bool
+	parentID string
+	profile  string
 }
 
 func persistAgentScope(settings *protocol.SessionSettings, scope agentScope, allowedSet bool) {
@@ -185,7 +187,7 @@ func (r *Runtime) SendAgent(ctx context.Context, parentID, id, message string, a
 	if scope.tree != nil {
 		scope.tree.bind(&in)
 	}
-	r.startAgentLocked(scope.budget, in, release)
+	r.startAgentLocked(parentID, sess.AgentProfile, scope.budget, in, release)
 	started = true
 	return nil
 }

@@ -32,9 +32,43 @@ import (
 // whose working directory or writable resources belong to the parent.
 type agentTree struct {
 	parent, dir string
+	baseCommit  string
 	registry    *tools.Registry
 	mu          sync.Mutex
 	changes     map[string]workspace.Change
+}
+
+const maxPersistedAgentPatchBytes = 256 << 10
+
+// AgentWorktreeInfo describes an isolated subagent's worktree baseline, live
+// availability, and recoverable diff patch (surviving process restarts).
+type AgentWorktreeInfo struct {
+	Isolated            bool     `json:"isolated"`
+	BaseCommit          string   `json:"base_commit,omitempty"`
+	IncludesUncommitted bool     `json:"includes_uncommitted"`
+	WorktreeAlive       bool     `json:"worktree_alive"`
+	Running             bool     `json:"running"`
+	CanFollowUp         bool     `json:"can_followup"`
+	Merged              bool     `json:"merged,omitzero"`
+	ChangedFiles        []string `json:"changed_files,omitempty"`
+	Patch               string   `json:"patch,omitempty"`
+	PatchTruncated      bool     `json:"patch_truncated,omitzero"`
+	RecoveryNote        string   `json:"recovery_note,omitempty"`
+}
+
+func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-C", dir}, args...)...)
+	cmd.Env = append(sandbox.Environment(), "GIT_TERMINAL_PROMPT=0")
+	cmd.WaitDelay = time.Second
+	proc.ConfigureGroup(cmd)
+	out := proc.NewBoundedBuffer(64 << 10)
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out.String()), nil
 }
 
 func (t *agentTree) git(ctx context.Context, args ...string) error {
@@ -61,6 +95,9 @@ func (r *Runtime) newAgentTree(ctx context.Context) (*agentTree, error) {
 		return nil, err
 	}
 	t := &agentTree{parent: r.Config.Workspace, dir: filepath.Join(base, "tree"), changes: make(map[string]workspace.Change), registry: tools.NewRegistry()}
+	if head, err := gitOutput(ctx, r.Config.Workspace, "rev-parse", "HEAD"); err == nil {
+		t.baseCommit = head
+	}
 	if err := t.git(ctx, "worktree", "add", "--detach", t.dir, "HEAD"); err != nil {
 		if _, statErr := os.Lstat(filepath.Join(t.dir, ".git")); statErr == nil {
 			err = errors.Join(err, t.remove())
@@ -136,6 +173,117 @@ func (t *agentTree) review() ([]workspace.Change, string, string) {
 	return batch, out.String(), store.HashBytes([]byte(hash.String()))
 }
 
+func (t *agentTree) snapshot() (changedFiles []string, patch string, truncated bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(t.changes)) {
+		c := t.changes[name]
+		if c.Before.Exists == c.After.Exists && bytes.Equal(c.Before.Data, c.After.Data) && c.Before.Mode == c.After.Mode {
+			continue
+		}
+		changedFiles = append(changedFiles, name)
+		if truncated {
+			continue
+		}
+		section := diff.Unified(name, string(c.Before.Data), string(c.After.Data))
+		if out.Len()+len(section) > maxPersistedAgentPatchBytes {
+			remain := max(0, maxPersistedAgentPatchBytes-out.Len())
+			if remain > 0 {
+				out.WriteString(section[:remain])
+			}
+			truncated = true
+			continue
+		}
+		out.WriteString(section)
+	}
+	return changedFiles, out.String(), truncated
+}
+
+func (r *Runtime) persistAgentWorktreeSnapshot(childID string, tree *agentTree, merged bool) {
+	if r == nil || tree == nil || strings.TrimSpace(childID) == "" {
+		return
+	}
+	files, patch, truncated := tree.snapshot()
+	if r.Redactor != nil && patch != "" {
+		patch, _ = r.Redactor.RedactString(patch)
+	}
+	saveCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := r.UpdateSessionSettings(saveCtx, childID, func(settings *protocol.SessionSettings) error {
+		settings.AgentIsolated = true
+		if tree.baseCommit != "" {
+			settings.AgentBaseCommit = tree.baseCommit
+		}
+		settings.AgentChangedFiles = files
+		settings.AgentPatch = patch
+		settings.AgentPatchTruncated = truncated
+		if merged {
+			settings.AgentWorktreeMerged = true
+		}
+		return nil
+	})
+	if err != nil {
+		slog.Warn("persist agent worktree snapshot", "agent", childID, "error", err)
+	}
+}
+
+// AgentWorktreeInfo returns live or persisted worktree baseline and patch data
+// for a child subagent, allowing users to inspect or extract unmerged edits
+// even after a process restart.
+func (r *Runtime) AgentWorktreeInfo(ctx context.Context, parentID, childID string) (AgentWorktreeInfo, error) {
+	sess, err := r.agentSession(ctx, parentID, childID)
+	if err != nil {
+		return AgentWorktreeInfo{}, err
+	}
+	r.agentMu.Lock()
+	scope, hasScope := r.agentScopes[childID]
+	tree := scope.tree
+	running := r.background[childID] != nil || r.engine.Running(childID)
+	r.agentMu.Unlock()
+
+	isolated := sess.Settings.AgentIsolated || tree != nil
+	info := AgentWorktreeInfo{
+		Isolated:            isolated,
+		BaseCommit:          sess.Settings.AgentBaseCommit,
+		IncludesUncommitted: false,
+		WorktreeAlive:       tree != nil,
+		Running:             running,
+		Merged:              sess.Settings.AgentWorktreeMerged,
+		ChangedFiles:        slices.Clone(sess.Settings.AgentChangedFiles),
+		Patch:               sess.Settings.AgentPatch,
+		PatchTruncated:      sess.Settings.AgentPatchTruncated,
+	}
+	if !isolated {
+		info.CanFollowUp = !running && (hasScope || sess.Settings.AgentScopeSet)
+		return info, nil
+	}
+	if tree != nil {
+		if tree.baseCommit != "" {
+			info.BaseCommit = tree.baseCommit
+		}
+		files, patch, truncated := tree.snapshot()
+		if r.Redactor != nil && patch != "" {
+			patch, _ = r.Redactor.RedactString(patch)
+		}
+		info.ChangedFiles = files
+		info.Patch = patch
+		info.PatchTruncated = truncated
+		info.CanFollowUp = !running
+		info.RecoveryNote = "运行于基于已提交 HEAD 的隔离工作树（不含父目录未提交改动）。可随时查看补丁并在父会话审查后合并。"
+		return info, nil
+	}
+	info.CanFollowUp = false
+	if info.Merged {
+		info.RecoveryNote = "隔离工作树改动已合并到工作区，以下为归档补丁记录。"
+	} else if len(info.ChangedFiles) > 0 || info.Patch != "" {
+		info.RecoveryNote = "隔离工作树已随进程退出或清理失效，不可继续续跑；仍可查看、复制或导出已保存的补丁后重新委派。"
+	} else {
+		info.RecoveryNote = "隔离工作树已失效且未记录到文件改动；如需继续请重新委派子代理。"
+	}
+	return info, nil
+}
+
 func (t *agentTree) remove() error {
 	// Restore only known agent edits. A normal Git removal then refuses
 	// unreviewed files, unlike a forced removal of a dirty checkout.
@@ -187,15 +335,23 @@ func (r *Runtime) releaseTree(id string) {
 
 func (r *Runtime) closeTrees() {
 	r.agentMu.Lock()
-	defer r.agentMu.Unlock()
-	for id, scope := range r.agentScopes {
-		scope.tree.close(id)
-	}
-	for id, t := range r.retiredTrees {
-		t.close(id)
-	}
+	scopes := maps.Clone(r.agentScopes)
+	retired := maps.Clone(r.retiredTrees)
 	clear(r.retiredTrees)
 	clear(r.agentScopes)
+	r.agentMu.Unlock()
+	for id, scope := range scopes {
+		if scope.tree != nil {
+			r.persistAgentWorktreeSnapshot(id, scope.tree, false)
+			scope.tree.close(id)
+		}
+	}
+	for id, t := range retired {
+		if t != nil {
+			r.persistAgentWorktreeSnapshot(id, t, false)
+			t.close(id)
+		}
+	}
 }
 
 func (r *Runtime) agentTreeLocked(ctx context.Context, parent, id string) (*agentTree, error) {
@@ -266,6 +422,7 @@ func (r *Runtime) ResolveAgent(ctx context.Context, parent, id, key string, merg
 			return err
 		}
 	}
+	r.persistAgentWorktreeSnapshot(id, tree, merge)
 	r.Shells.CloseSession(id)
 	if err := tree.remove(); err != nil {
 		return fmt.Errorf("decision applied; worktree cleanup failed at %s: %w", tree.dir, err)
