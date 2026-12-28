@@ -227,14 +227,20 @@ func (e *Engine) ExecuteToolGate(
 		}
 		if err != nil || !dec.Approved {
 			r := cmp.Or(dec.Reason, "user rejected tool execution")
+			prefix := "Denied by user: "
 			if err != nil {
 				r = err.Error()
+				if cause := context.Cause(ctx); cause != nil {
+					r = cause.Error()
+				}
+				// The approval prompt was interrupted (turn timeout or cancel), not rejected.
+				prefix = "Approval not completed: "
 			}
 			e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "prompt_deny", effectiveRisk, r, tc.Arguments, provDetails)
 			tTrace.Status = "denied"
 			tTrace.Error = r
 			tTrace.DurationMS = time.Since(start).Milliseconds()
-			return protocol.ToolResult{ToolCallID: tc.ID, Name: tc.Name, Content: "Denied by user: " + r, IsError: true, DurationMS: tTrace.DurationMS}, tTrace
+			return protocol.ToolResult{ToolCallID: tc.ID, Name: tc.Name, Content: prefix + r, IsError: true, DurationMS: tTrace.DurationMS}, tTrace
 		}
 		if dec.AlwaysAllow {
 			e.policy.GrantSession(sessionID, tc.Name, tc.Arguments)
