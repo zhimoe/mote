@@ -748,8 +748,9 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		}
 		toolBatchStart := time.Now()
 		results, toolTraces := e.executeToolBatch(turnCtx, sess.ID, turnID, headID, resp.ToolCalls, in, send)
+		nestedTraces := state.DrainNestedTools()
 		trace.ToolDurationMS += time.Since(toolBatchStart).Milliseconds()
-		trace.ToolCalls += len(toolTraces)
+		trace.ToolCalls += len(toolTraces) + len(nestedTraces)
 		if trace.TimeToFirstUsefulResultMS == 0 {
 			for _, tr := range results {
 				if !tr.IsError {
@@ -759,6 +760,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			}
 		}
 		trace.Tools = append(trace.Tools, toolTraces...)
+		trace.Tools = append(trace.Tools, nestedTraces...)
 		loopStopped := false
 		for i, tr := range results {
 			toolMsg := protocol.Message{

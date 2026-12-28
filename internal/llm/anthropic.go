@@ -12,16 +12,18 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/zhimoe/mote/internal/protocol"
 )
 
 // AnthropicProvider implements streaming Anthropic Messages API (/v1/messages).
 type AnthropicProvider struct {
-	BaseURL string
-	APIKey  string
-	Headers map[string]string
-	Client  *http.Client
+	BaseURL           string
+	APIKey            string
+	Headers           map[string]string
+	Client            *http.Client
+	StreamIdleTimeout time.Duration
 }
 
 func (p *AnthropicProvider) Name() string { return "anthropic" }
@@ -249,7 +251,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 		return Response{}, fmt.Errorf("marshal anthropic request: %w", err)
 	}
 
-	wd := newStreamWatchdog(ctx, defaultStreamIdleTimeout)
+	wd := newStreamWatchdog(ctx, resolveStreamIdleTimeout(p.StreamIdleTimeout))
 	defer wd.stop()
 
 	url := strings.TrimRight(p.BaseURL, "/") + "/v1/messages"

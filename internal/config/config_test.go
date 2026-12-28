@@ -155,6 +155,7 @@ func TestDocumentedDefaults(t *testing.T) {
 			want.Permissions.Deny = []string{"write_file(.env*)"}
 			want.Web.BrowserHeaded = true
 			want.Agent.OpenAPIFiles = []string{}
+			want.Agent.compactThresholdSet = true
 			want.Web.AllowedDomains = []string{}
 			want.Web.DeniedDomains = []string{}
 			want.MCPServers = map[string]MCPServerConfig{
@@ -284,5 +285,52 @@ func TestBrowserPersistenceAndDisabledSkillsConfig(t *testing.T) {
 	}
 	if !slices.Equal(cfg.DisabledSkills, []string{"skill-a", "skill-b"}) {
 		t.Fatalf("DisabledSkills = %v", cfg.DisabledSkills)
+	}
+}
+
+func TestExplicitCompactThresholdAndStreamIdleTimeoutValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+
+	// Omitted compact_threshold stays implicit and preserves AgentConfig defaults.
+	if err := os.WriteFile(path, []byte(`{"agent":{"max_turns":10}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Load(t.TempDir(), path, false)
+	if err != nil {
+		t.Fatalf("Load omitted compact_threshold: %v", err)
+	}
+	if cfg.Agent.ExplicitCompactThreshold() {
+		t.Fatal("omitted compact_threshold must report ExplicitCompactThreshold()=false")
+	}
+	if cfg.Agent.CompactThreshold != 100000 || cfg.Agent.MaxToolOutputBytes != 65536 {
+		t.Fatalf("defaults lost during AgentConfig unmarshal: %+v", cfg.Agent)
+	}
+
+	// Explicit compact_threshold=100000 is tracked as explicit.
+	if err := os.WriteFile(path, []byte(`{"agent":{"compact_threshold":100000}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err = Load(t.TempDir(), path, false)
+	if err != nil {
+		t.Fatalf("Load explicit compact_threshold: %v", err)
+	}
+	if !cfg.Agent.ExplicitCompactThreshold() {
+		t.Fatal("explicit compact_threshold=100000 must report ExplicitCompactThreshold()=true")
+	}
+
+	// Profile stream_idle_timeout_sec accepts positive and rejects negative.
+	if err := os.WriteFile(path, []byte(`{"profiles":{"openai":{"provider":"openai","model":"o3-pro","stream_idle_timeout_sec":900}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err = Load(t.TempDir(), path, false)
+	if err != nil || cfg.Profiles["openai"].StreamIdleTimeoutSec != 900 {
+		t.Fatalf("valid stream_idle_timeout_sec: cfg=%+v err=%v", cfg.Profiles["openai"], err)
+	}
+	if err := os.WriteFile(path, []byte(`{"profiles":{"openai":{"provider":"openai","model":"o3-pro","stream_idle_timeout_sec":-5}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Load(t.TempDir(), path, false); err == nil || !strings.Contains(err.Error(), "stream_idle_timeout_sec") {
+		t.Fatalf("expected negative stream_idle_timeout_sec rejection, got %v", err)
 	}
 }

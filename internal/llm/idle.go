@@ -10,10 +10,18 @@ import (
 )
 
 // defaultStreamIdleTimeout bounds how long an LLM HTTP request may wait for
-// response headers or go without receiving any streaming bytes. Active streams
-// reset the timer on every chunk read, so long turns and long responses never
-// time out while making progress.
-var defaultStreamIdleTimeout = 5 * time.Minute
+// response headers or go without receiving any streaming bytes when the profile
+// does not specify stream_idle_timeout_sec. Active streams reset the timer on
+// every chunk read, so long turns and long responses never time out while
+// making progress.
+const defaultStreamIdleTimeout = 5 * time.Minute
+
+func resolveStreamIdleTimeout(d time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return defaultStreamIdleTimeout
+}
 
 type streamIdleError struct {
 	timeout time.Duration

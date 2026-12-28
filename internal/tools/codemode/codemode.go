@@ -4,12 +4,88 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moejs"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/tools"
 )
+
+type pauseableTimer struct {
+	mu        sync.Mutex
+	remaining time.Duration
+	started   time.Time
+	timer     *time.Timer
+	paused    bool
+	stopped   bool
+	onExpire  func()
+}
+
+func newPauseableTimer(d time.Duration, onExpire func()) *pauseableTimer {
+	p := &pauseableTimer{
+		remaining: d,
+		started:   time.Now(),
+		onExpire:  onExpire,
+	}
+	p.timer = time.AfterFunc(d, func() {
+		p.mu.Lock()
+		fire := !p.stopped && !p.paused
+		p.mu.Unlock()
+		if fire {
+			onExpire()
+		}
+	})
+	return p
+}
+
+func (p *pauseableTimer) pause() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped || p.paused {
+		return
+	}
+	p.paused = true
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+	p.remaining -= time.Since(p.started)
+	if p.remaining < 0 {
+		p.remaining = 0
+	}
+}
+
+func (p *pauseableTimer) resume() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped || !p.paused {
+		return
+	}
+	p.paused = false
+	if p.remaining <= 0 {
+		p.stopped = true
+		p.onExpire()
+		return
+	}
+	p.started = time.Now()
+	p.timer = time.AfterFunc(p.remaining, func() {
+		p.mu.Lock()
+		fire := !p.stopped && !p.paused
+		p.mu.Unlock()
+		if fire {
+			p.onExpire()
+		}
+	})
+}
+
+func (p *pauseableTimer) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopped = true
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+}
 
 // ToolInvoker executes an inner tool call through the engine's policy/approval/audit gate.
 type ToolInvoker func(ctx context.Context, toolName string, args map[string]any) (string, error)
@@ -63,8 +139,14 @@ func RegisterWithTaint(reg *tools.Registry, invoker TaintAwareInvoker, memoryLim
 			if f, ok := args["timeout_sec"].(float64); ok && f > 0 && f <= 120 {
 				timeoutSec = int(f)
 			}
-			runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-			defer cancel()
+			// Bound JS execution time while pausing the timer during inner callTool
+			// invocations (which enforce their own timeouts and may wait on user approval).
+			runCtx, cancelRun := context.WithCancelCause(ctx)
+			defer cancelRun(nil)
+			jsTimer := newPauseableTimer(time.Duration(timeoutSec)*time.Second, func() {
+				cancelRun(context.DeadlineExceeded)
+			})
+			defer jsTimer.stop()
 
 			script, err := moejs.CompileFunctionTS("codemode.ts", "", code, moejs.FunctionOptions{})
 			if err != nil {
@@ -130,7 +212,9 @@ func RegisterWithTaint(reg *tools.Registry, invoker TaintAwareInvoker, memoryLim
 						}
 					}
 				}
+				jsTimer.pause()
 				out, tainted, err := invoker(runCtx, toolName, callArgs)
+				jsTimer.resume()
 				if tainted {
 					anyTainted = true
 				}

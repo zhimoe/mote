@@ -79,13 +79,13 @@ func (e *Engine) activeContextWindow(sessionID string) int {
 
 // effectiveCompactThreshold scales the default 100k compaction threshold up
 // for large-context models (e.g. 1M context window -> 240k) while honoring any
-// explicit non-default CompactThreshold configured by the user or tests.
+// explicit CompactThreshold configured in JSON or overridden programmatically.
 func (e *Engine) effectiveCompactThreshold(sessionID string) int {
 	threshold := e.cfg.Agent.CompactThreshold
 	if threshold <= 0 {
 		return 0
 	}
-	if threshold != defaultCompactThreshold {
+	if e.cfg.Agent.ExplicitCompactThreshold() || threshold != defaultCompactThreshold {
 		return threshold
 	}
 	if cw := e.activeContextWindow(sessionID); cw > defaultCompactThreshold*2 {
@@ -130,12 +130,13 @@ func summarizeToolCallLabel(tc protocol.ToolCall) string {
 			return 0, false
 		}
 	}
-	clip := func(s string, maxLen int) string {
-		s = strings.Join(strings.Fields(s), " ")
-		if len(s) <= maxLen {
+	clip := func(s string, maxRunes int) string {
+		s = strings.ToValidUTF8(strings.Join(strings.Fields(s), " "), "\uFFFD")
+		runes := []rune(s)
+		if len(runes) <= maxRunes {
 			return s
 		}
-		return s[:maxLen] + "..."
+		return string(runes[:maxRunes]) + "..."
 	}
 	switch name {
 	case "read_file":

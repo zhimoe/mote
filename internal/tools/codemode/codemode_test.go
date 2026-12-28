@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zhimoe/mote/internal/tools"
 )
@@ -80,5 +81,31 @@ func TestCodemodeTaintPropagation(t *testing.T) {
 	}
 	if !taintedOut.Tainted || !strings.Contains(taintedOut.Text, "untrusted web payload") {
 		t.Fatalf("expected tainted output when any inner call is tainted, got %+v", taintedOut)
+	}
+}
+
+func TestCodemodePausesTimeoutDuringInnerToolCall(t *testing.T) {
+	reg := tools.NewRegistry()
+	RegisterWithTaint(reg, func(_ context.Context, toolName string, _ map[string]any) (string, bool, error) {
+		if toolName == "slow_approval" {
+			time.Sleep(1200 * time.Millisecond)
+			return "approved-and-ran", false, nil
+		}
+		return "", false, nil
+	}, 32)
+
+	cm, ok := reg.Get("codemode")
+	if !ok {
+		t.Fatal("codemode tool missing")
+	}
+	out, err := cm.Execute(t.Context(), map[string]any{
+		"timeout_sec": float64(1),
+		"code":        `return callTool("slow_approval", {});`,
+	})
+	if err != nil {
+		t.Fatalf("codemode should pause JS timeout while waiting on inner tool/approval: %v", err)
+	}
+	if !strings.Contains(out, "approved-and-ran") {
+		t.Fatalf("unexpected output: %q", out)
 	}
 }

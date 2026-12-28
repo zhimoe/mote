@@ -109,13 +109,14 @@ func (s *Server) handleGoal(w http.ResponseWriter, r *http.Request) {
 				didStart = true
 				started <- st.ID
 			},
-			SessionID:     sid,
-			Goal:          in.Goal,
-			VerifyCommand: in.Verify,
-			MaxCycles:     in.Cycles,
-			MaxCostUSD:    in.Budget,
-			ApprovalHook:  approval,
-			AskHook:       ask,
+			SessionID:      sid,
+			Goal:           in.Goal,
+			VerifyCommand:  in.Verify,
+			MaxCycles:      in.Cycles,
+			MaxCostUSD:     in.Budget,
+			TurnTimeoutSec: s.rt.UnattendedTurnTimeoutSec(),
+			ApprovalHook:   approval,
+			AskHook:        ask,
 		}, func(ev protocol.Event) {
 			if ev.Type != protocol.EventApprovalRequired && ev.Type != protocol.EventApprovalResolved {
 				broker.publish(ev)

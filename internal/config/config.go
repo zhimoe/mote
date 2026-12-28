@@ -81,20 +81,21 @@ type Prices struct {
 	CacheWrite float64 `json:"cache_write"`
 }
 type ProviderProfile struct {
-	Capabilities    *ModelCapabilities `json:"capabilities,omitempty"`
-	Fallback        *ProviderProfile   `json:"fallback,omitempty"`
-	RequiresAPIKey  *bool              `json:"requires_api_key,omitempty"`
-	ThinkingBudget  int                `json:"thinking_budget,omitzero"`
-	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
-	Prices          *Prices            `json:"prices_per_million,omitempty"`
-	Provider        ProviderType       `json:"provider"`
-	BaseURL         string             `json:"base_url,omitempty"`
-	Model           string             `json:"model"`
-	APIKeyEnv       string             `json:"api_key_env,omitempty"`
-	Headers         map[string]string  `json:"headers,omitempty"`
-	MaxTokens       int                `json:"max_tokens,omitzero"`
-	ContextWindow   int                `json:"context_window,omitzero"`
-	Temperature     *float64           `json:"temperature,omitempty"`
+	Capabilities         *ModelCapabilities `json:"capabilities,omitempty"`
+	Fallback             *ProviderProfile   `json:"fallback,omitempty"`
+	RequiresAPIKey       *bool              `json:"requires_api_key,omitempty"`
+	ThinkingBudget       int                `json:"thinking_budget,omitzero"`
+	ReasoningEffort      string             `json:"reasoning_effort,omitempty"`
+	Prices               *Prices            `json:"prices_per_million,omitempty"`
+	Provider             ProviderType       `json:"provider"`
+	BaseURL              string             `json:"base_url,omitempty"`
+	Model                string             `json:"model"`
+	APIKeyEnv            string             `json:"api_key_env,omitempty"`
+	Headers              map[string]string  `json:"headers,omitempty"`
+	MaxTokens            int                `json:"max_tokens,omitzero"`
+	ContextWindow        int                `json:"context_window,omitzero"`
+	StreamIdleTimeoutSec int                `json:"stream_idle_timeout_sec,omitzero"`
+	Temperature          *float64           `json:"temperature,omitempty"`
 }
 
 // MCPOAuthConfig configures OAuth 2.1 authorization for a remote MCP server.
@@ -219,6 +220,36 @@ type AgentConfig struct {
 	MaxParallelAgents      int     `json:"max_parallel_agents,omitzero"`
 	MaxSubagentDepth       int     `json:"max_subagent_depth,omitzero"`
 	MaxParallelTools       int     `json:"max_parallel_tools,omitzero"`
+
+	compactThresholdSet bool
+}
+
+// UnmarshalJSONFrom decodes AgentConfig while tracking whether
+// compact_threshold was explicitly configured in JSON.
+func (c *AgentConfig) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	raw, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	type plain AgentConfig
+	p := plain(*c)
+	if err := json.Unmarshal(raw, &p, json.RejectUnknownMembers(true)); err != nil {
+		return err
+	}
+	var fields map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &fields); err == nil {
+		if _, ok := fields["compact_threshold"]; ok {
+			p.compactThresholdSet = true
+		}
+	}
+	*c = AgentConfig(p)
+	return nil
+}
+
+// ExplicitCompactThreshold reports whether compact_threshold was explicitly
+// specified in JSON config rather than inherited from Default().
+func (c AgentConfig) ExplicitCompactThreshold() bool {
+	return c.compactThresholdSet
 }
 
 // WebToolsConfig configures web_fetch, web_search, and agent-browser.
@@ -699,6 +730,12 @@ func (c *Config) Validate() error {
 			if err := validateProviderProfile(name+".fallback", f); err != nil {
 				return err
 			}
+		}
+		if p.StreamIdleTimeoutSec < 0 {
+			return fmt.Errorf("invalid profile %q stream_idle_timeout_sec %d: must be >= 0", name, p.StreamIdleTimeoutSec)
+		}
+		if p.Fallback != nil && p.Fallback.StreamIdleTimeoutSec < 0 {
+			return fmt.Errorf("invalid profile %q fallback stream_idle_timeout_sec %d: must be >= 0", name, p.Fallback.StreamIdleTimeoutSec)
 		}
 		c.Profiles[name] = p
 	}

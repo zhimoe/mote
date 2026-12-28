@@ -12,17 +12,19 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/zhimoe/mote/internal/protocol"
 )
 
 // OpenAIProvider implements streaming Chat Completions for OpenAI, DeepSeek, and compatible APIs.
 type OpenAIProvider struct {
-	ProviderName string
-	BaseURL      string
-	APIKey       string
-	Headers      map[string]string
-	Client       *http.Client
+	ProviderName      string
+	BaseURL           string
+	APIKey            string
+	Headers           map[string]string
+	Client            *http.Client
+	StreamIdleTimeout time.Duration
 }
 
 func (p *OpenAIProvider) Name() string {
@@ -286,7 +288,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 		return Response{}, fmt.Errorf("marshal openai request: %w", err)
 	}
 
-	wd := newStreamWatchdog(ctx, defaultStreamIdleTimeout)
+	wd := newStreamWatchdog(ctx, resolveStreamIdleTimeout(p.StreamIdleTimeout))
 	defer wd.stop()
 
 	url := strings.TrimRight(p.BaseURL, "/") + "/chat/completions"

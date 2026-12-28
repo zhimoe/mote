@@ -84,35 +84,39 @@ func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http
 	if client == nil {
 		client = &http.Client{Timeout: 0} // streaming governed by caller context and per-stream idle watchdog
 	}
+	idleTimeout := time.Duration(profile.StreamIdleTimeoutSec) * time.Second
 	var base Provider
 	switch profile.Provider {
 	case config.ProviderResponses, config.ProviderGemini:
-		base = &nativeProvider{profile, apiKey, client}
+		base = &nativeProvider{profile: profile, key: apiKey, client: client, streamIdleTimeout: idleTimeout}
 	case config.ProviderAnthropic:
 		baseURL := cmp.Or(strings.TrimRight(profile.BaseURL, "/"), "https://api.anthropic.com")
 		base = &AnthropicProvider{
-			BaseURL: baseURL,
-			APIKey:  apiKey,
-			Headers: profile.Headers,
-			Client:  client,
+			BaseURL:           baseURL,
+			APIKey:            apiKey,
+			Headers:           profile.Headers,
+			Client:            client,
+			StreamIdleTimeout: idleTimeout,
 		}
 	case config.ProviderDeepSeek:
 		baseURL := cmp.Or(strings.TrimRight(profile.BaseURL, "/"), "https://api.deepseek.com/v1")
 		base = &OpenAIProvider{
-			ProviderName: "deepseek",
-			BaseURL:      baseURL,
-			APIKey:       apiKey,
-			Headers:      profile.Headers,
-			Client:       client,
+			ProviderName:      "deepseek",
+			BaseURL:           baseURL,
+			APIKey:            apiKey,
+			Headers:           profile.Headers,
+			Client:            client,
+			StreamIdleTimeout: idleTimeout,
 		}
 	case config.ProviderOpenAI, "":
 		baseURL := cmp.Or(strings.TrimRight(profile.BaseURL, "/"), "https://api.openai.com/v1")
 		base = &OpenAIProvider{
-			ProviderName: "openai",
-			BaseURL:      baseURL,
-			APIKey:       apiKey,
-			Headers:      profile.Headers,
-			Client:       client,
+			ProviderName:      "openai",
+			BaseURL:           baseURL,
+			APIKey:            apiKey,
+			Headers:           profile.Headers,
+			Client:            client,
+			StreamIdleTimeout: idleTimeout,
 		}
 	default:
 		// OpenAI-compatible fallback
@@ -121,11 +125,12 @@ func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http
 			return nil, fmt.Errorf("custom provider %q requires base_url", profile.Provider)
 		}
 		base = &OpenAIProvider{
-			ProviderName: string(profile.Provider),
-			BaseURL:      baseURL,
-			APIKey:       apiKey,
-			Headers:      profile.Headers,
-			Client:       client,
+			ProviderName:      string(profile.Provider),
+			BaseURL:           baseURL,
+			APIKey:            apiKey,
+			Headers:           profile.Headers,
+			Client:            client,
+			StreamIdleTimeout: idleTimeout,
 		}
 	}
 	if profile.Prices != nil {

@@ -430,6 +430,20 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	return rt, nil
 }
 
+// DefaultUnattendedTurnTimeoutSec is the default per-turn wall-clock cap (45
+// minutes) applied to non-interactive entry points (headless, HTTP API, and
+// scheduled tasks) when agent.turn_timeout_sec is left at 0 (unlimited).
+const DefaultUnattendedTurnTimeoutSec = 45 * 60
+
+// UnattendedTurnTimeoutSec returns the default timeout for unattended runs
+// when agent.turn_timeout_sec is 0, or 0 so an explicit config value takes precedence.
+func (r *Runtime) UnattendedTurnTimeoutSec() int {
+	if r != nil && r.Config.Agent.TurnTimeoutSec > 0 {
+		return 0
+	}
+	return DefaultUnattendedTurnTimeoutSec
+}
+
 // RunTurn runs an agent turn on the Runtime, binding immutable per-turn callbacks and session identity into ctx.
 func (r *Runtime) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.Event)) (protocol.TurnTrace, error) {
 	sessionID := strings.TrimSpace(in.SessionID)

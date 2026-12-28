@@ -176,6 +176,7 @@ func (s *Server) startLocked(ctx context.Context, broker *sessionBroker, job sto
 			SessionID:    sid,
 			TurnID:       turnID,
 			OutputSchema: job.Schema, Prompt: prompt, Images: job.Images, Model: job.Model, ExpectedProvider: job.Provider, ApprovalMode: job.Mode,
+			TimeoutSec:     s.rt.UnattendedTurnTimeoutSec(),
 			ObserveRequest: s.observeRequest,
 			ApprovalHook:   approvalHook,
 			AskHook:        askHook,

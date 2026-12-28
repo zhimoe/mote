@@ -203,7 +203,7 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 		if len(opts.Images) > 0 || schema != "" {
 			return protocol.TurnTrace{}, fmt.Errorf("goal mode requires text input without output schema")
 		}
-		st, err := rt.RunGoal(ctx, runtime.GoalSpec{SessionID: sid, Goal: opts.Prompt, VerifyCommand: opts.Verify, ApprovalMode: opts.ApprovalMode, NoBackground: true, ApprovalHook: approvalHook}, emit)
+		st, err := rt.RunGoal(ctx, runtime.GoalSpec{SessionID: sid, Goal: opts.Prompt, VerifyCommand: opts.Verify, ApprovalMode: opts.ApprovalMode, NoBackground: true, TurnTimeoutSec: rt.UnattendedTurnTimeoutSec(), ApprovalHook: approvalHook}, emit)
 		b, encodeErr := json.Marshal(st)
 		if encodeErr != nil {
 			return protocol.TurnTrace{}, encodeErr
@@ -247,6 +247,7 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 		Images:         opts.Images,
 		ExpandMentions: true,
 		NoBackground:   true,
+		TimeoutSec:     rt.UnattendedTurnTimeoutSec(),
 		ApprovalHook:   approvalHook,
 	}, emit)
 

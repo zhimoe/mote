@@ -160,11 +160,12 @@ func (r *Runtime) registerBuiltinTools() {
 		if state == nil || state.Exhausted() {
 			return "", false, fmt.Errorf("no active turn with available budget")
 		}
-		res, _ := r.engine.ExecuteToolGate(ctx, tc.sessionID, state.ID, protocol.ToolCall{
+		res, tr := r.engine.ExecuteToolGate(ctx, tc.sessionID, state.ID, protocol.ToolCall{
 			ID:        "codemode-" + uuid.New().String(),
 			Name:      toolName,
 			Arguments: args,
 		}, tc.readOnly, tc.approvalHook, state.Send)
+		state.RecordNestedTool(tr)
 		if res.IsError {
 			return "", res.Tainted, fmt.Errorf("%s", res.Content)
 		}

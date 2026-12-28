@@ -48,6 +48,7 @@ type GoalSpec struct {
 	MaxCostUSD       float64
 	NoProgressLimit  int
 	VerifyTimeoutSec int
+	TurnTimeoutSec   int
 	ApprovalMode     string
 	AllowedTools     []string
 	NoBackground     bool
@@ -440,6 +441,7 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 			AskHook:        spec.AskHook,
 			ExpandMentions: cycle == 1,
 			MaxTurns:       maxSteps,
+			TimeoutSec:     spec.TurnTimeoutSec,
 			MaxCostUSD:     remainingBudget,
 			SystemExtra:    ledgerExtra,
 		}, emit)
@@ -644,7 +646,7 @@ func traceHadMutation(trace protocol.TurnTrace) bool {
 			continue
 		}
 		switch t.ToolName {
-		case "write_file", "edit_file", "apply_patch", "delete_file", "move_file", "git_commit", "codemode", "spawn_agent":
+		case "write_file", "edit_file", "apply_patch", "delete_file", "move_file", "git_commit", "spawn_agent":
 			return true
 		case "project_check":
 			if act, _ := t.Args["action"].(string); act == "format" {

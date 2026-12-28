@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 	"uuid"
 
 	"github.com/zhimoe/mote/internal/config"
@@ -20,9 +21,10 @@ import (
 )
 
 type nativeProvider struct {
-	profile config.ProviderProfile
-	key     string
-	client  *http.Client
+	profile           config.ProviderProfile
+	key               string
+	client            *http.Client
+	streamIdleTimeout time.Duration
 }
 
 func (p *nativeProvider) Name() string { return string(p.profile.Provider) }
@@ -198,7 +200,7 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 	if err != nil {
 		return Response{}, err
 	}
-	wd := newStreamWatchdog(ctx, defaultStreamIdleTimeout)
+	wd := newStreamWatchdog(ctx, resolveStreamIdleTimeout(p.streamIdleTimeout))
 	defer wd.stop()
 
 	req, err := http.NewRequestWithContext(wd.ctx, "POST", endpoint, bytes.NewReader(body))

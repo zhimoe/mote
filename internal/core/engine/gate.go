@@ -228,6 +228,7 @@ func (e *Engine) ExecuteToolGate(
 		if err != nil || !dec.Approved {
 			r := cmp.Or(dec.Reason, "user rejected tool execution")
 			prefix := "Denied by user: "
+			outcome := "prompt_deny"
 			if err != nil {
 				r = err.Error()
 				if cause := context.Cause(ctx); cause != nil {
@@ -235,8 +236,9 @@ func (e *Engine) ExecuteToolGate(
 				}
 				// The approval prompt was interrupted (turn timeout or cancel), not rejected.
 				prefix = "Approval not completed: "
+				outcome = "prompt_interrupted"
 			}
-			e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "prompt_deny", effectiveRisk, r, tc.Arguments, provDetails)
+			e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, outcome, effectiveRisk, r, tc.Arguments, provDetails)
 			tTrace.Status = "denied"
 			tTrace.Error = r
 			tTrace.DurationMS = time.Since(start).Milliseconds()

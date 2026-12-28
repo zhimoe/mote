@@ -133,6 +133,7 @@ func (r *RetryProvider) Stream(ctx context.Context, req Request, onDelta func(De
 	}
 
 	var lastErr error
+	idleRetries := 0
 	for attempt := range attempts {
 		emitted := false
 		wrappedDelta := func(d Delta) {
@@ -156,6 +157,13 @@ func (r *RetryProvider) Stream(ctx context.Context, req Request, onDelta func(De
 				return resp, err
 			}
 			delay = apiErr.RetryAfter
+		} else if _, ok := errors.AsType[*streamIdleError](err); ok {
+			// Cap pre-header idle stall retries at 1 to avoid repeated billing
+			// when a slow reasoning model exceeds stream_idle_timeout_sec.
+			if idleRetries >= 1 {
+				return resp, err
+			}
+			idleRetries++
 		} else if !isTransientNetErr(err) {
 			return resp, err
 		}

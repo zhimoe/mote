@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/llm"
@@ -493,6 +495,34 @@ func TestEffectiveCompactThresholdAndReadFilePlaceholder(t *testing.T) {
 				t.Fatalf("expected %q in pruned placeholder, got %q", want, m.ToolRes.Content)
 			}
 		}
+	}
+
+	// Explicit compact_threshold=100000 in JSON must NOT auto-scale even on 1M window.
+	cfgDir := t.TempDir()
+	cfgFile := filepath.Join(cfgDir, "config.json")
+	if err := os.WriteFile(cfgFile, []byte(`{"agent":{"compact_threshold":100000}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedCfg, _, err := config.Load(t.TempDir(), cfgFile, false)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	e.cfg.Agent = loadedCfg.Agent
+	if got := e.effectiveCompactThreshold("s-scale"); got != 100000 {
+		t.Fatalf("explicit JSON compact_threshold=100000 scaled to %d, want 100000", got)
+	}
+
+	// CJK / multi-byte UTF-8 tool args must clip on rune boundaries and marshal cleanly under json/v2.
+	cjkPattern := strings.Repeat("审批流程验证边界", 10)
+	cjkLabel := summarizeToolCallLabel(protocol.ToolCall{
+		Name:      "grep",
+		Arguments: map[string]any{"pattern": cjkPattern, "path": strings.Repeat("中文目录/", 20) + "测试文件.go"},
+	})
+	if !utf8.ValidString(cjkLabel) {
+		t.Fatalf("clipped CJK label contains invalid UTF-8: %q", cjkLabel)
+	}
+	if _, err := json.Marshal(map[string]string{"content": formatOmittedToolPlaceholder(cjkLabel, "m1", 1024, "")}); err != nil {
+		t.Fatalf("json/v2 marshal failed on CJK pruned placeholder: %v", err)
 	}
 }
 

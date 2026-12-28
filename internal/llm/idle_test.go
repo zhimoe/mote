@@ -15,15 +15,7 @@ import (
 	"github.com/zhimoe/mote/internal/protocol"
 )
 
-func setTestIdleTimeout(t *testing.T, d time.Duration) {
-	t.Helper()
-	prev := defaultStreamIdleTimeout
-	defaultStreamIdleTimeout = d
-	t.Cleanup(func() { defaultStreamIdleTimeout = prev })
-}
-
 func TestStreamIdleWatchdogAllowsActiveLongStream(t *testing.T) {
-	setTestIdleTimeout(t, 120*time.Millisecond)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		rc := http.NewResponseController(w)
@@ -42,9 +34,10 @@ func TestStreamIdleWatchdogAllowsActiveLongStream(t *testing.T) {
 	defer srv.Close()
 
 	p := &OpenAIProvider{
-		ProviderName: "openai",
-		BaseURL:      srv.URL,
-		Client:       srv.Client(),
+		ProviderName:      "openai",
+		BaseURL:           srv.URL,
+		Client:            srv.Client(),
+		StreamIdleTimeout: 120 * time.Millisecond,
 	}
 	resp, err := p.Stream(t.Context(), Request{
 		Model:    "gpt-4.1",
@@ -59,7 +52,6 @@ func TestStreamIdleWatchdogAllowsActiveLongStream(t *testing.T) {
 }
 
 func TestStreamIdleWatchdogAbortsMidStreamStall(t *testing.T) {
-	setTestIdleTimeout(t, 80*time.Millisecond)
 	done := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -74,22 +66,19 @@ func TestStreamIdleWatchdogAbortsMidStreamStall(t *testing.T) {
 	defer srv.Close()
 	defer close(done)
 
-	p, err := NewProvider(config.ProviderProfile{
-		Provider: config.ProviderOpenAI,
-		BaseURL:  srv.URL,
-		Model:    "gpt-4.1",
-	}, "key", srv.Client())
-	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
+	p := &RetryProvider{
+		Inner: &OpenAIProvider{
+			ProviderName:      "openai",
+			BaseURL:           srv.URL,
+			Client:            srv.Client(),
+			StreamIdleTimeout: 80 * time.Millisecond,
+		},
+		MaxAttempts: 5,
+		BaseDelay:   time.Millisecond,
 	}
-	rp, ok := p.(*RetryProvider)
-	if !ok {
-		t.Fatalf("expected *RetryProvider, got %T", p)
-	}
-	rp.BaseDelay = time.Millisecond
 
 	var deltas strings.Builder
-	_, err = p.Stream(t.Context(), Request{
+	_, err := p.Stream(t.Context(), Request{
 		Model:    "gpt-4.1",
 		Messages: []protocol.Message{{Role: protocol.RoleUser, Content: "stall mid stream"}},
 	}, func(d Delta) { deltas.WriteString(d.Text) })
@@ -104,8 +93,7 @@ func TestStreamIdleWatchdogAbortsMidStreamStall(t *testing.T) {
 	}
 }
 
-func TestStreamIdleWatchdogRetriesPreHeaderStall(t *testing.T) {
-	setTestIdleTimeout(t, 80*time.Millisecond)
+func TestStreamIdleWatchdogRetriesPreHeaderStallOnce(t *testing.T) {
 	var attempts atomic.Int32
 	done := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -122,20 +110,16 @@ func TestStreamIdleWatchdogRetriesPreHeaderStall(t *testing.T) {
 	defer srv.Close()
 	defer close(done)
 
-	p, err := NewProvider(config.ProviderProfile{
-		Provider: config.ProviderOpenAI,
-		BaseURL:  srv.URL,
-		Model:    "gpt-4.1",
-	}, "key", srv.Client())
-	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
+	p := &RetryProvider{
+		Inner: &OpenAIProvider{
+			ProviderName:      "openai",
+			BaseURL:           srv.URL,
+			Client:            srv.Client(),
+			StreamIdleTimeout: 80 * time.Millisecond,
+		},
+		MaxAttempts: 5,
+		BaseDelay:   time.Millisecond,
 	}
-	rp, ok := p.(*RetryProvider)
-	if !ok {
-		t.Fatalf("expected *RetryProvider, got %T", p)
-	}
-	rp.BaseDelay = time.Millisecond
-	rp.MaxAttempts = 3
 
 	resp, err := p.Stream(t.Context(), Request{
 		Model:    "gpt-4.1",
@@ -149,8 +133,70 @@ func TestStreamIdleWatchdogRetriesPreHeaderStall(t *testing.T) {
 	}
 }
 
+func TestStreamIdleWatchdogCapsRetriesAtOne(t *testing.T) {
+	var attempts atomic.Int32
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-done:
+		}
+	}))
+	defer srv.Close()
+	defer close(done)
+
+	p := &RetryProvider{
+		Inner: &OpenAIProvider{
+			ProviderName:      "openai",
+			BaseURL:           srv.URL,
+			Client:            srv.Client(),
+			StreamIdleTimeout: 60 * time.Millisecond,
+		},
+		MaxAttempts: 5,
+		BaseDelay:   time.Millisecond,
+	}
+
+	_, err := p.Stream(t.Context(), Request{
+		Model:    "gpt-4.1",
+		Messages: []protocol.Message{{Role: protocol.RoleUser, Content: "always stall"}},
+	}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("attempts = %d, want 2 (initial + at most 1 idle retry)", got)
+	}
+}
+
+func TestNewProviderWiresProfileStreamIdleTimeout(t *testing.T) {
+	p, err := NewProvider(config.ProviderProfile{
+		Provider:             config.ProviderOpenAI,
+		BaseURL:              "https://example.invalid/v1",
+		Model:                "o3-pro",
+		StreamIdleTimeoutSec: 900,
+	}, "key", nil)
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	rp, ok := p.(*RetryProvider)
+	if !ok {
+		t.Fatalf("expected *RetryProvider, got %T", p)
+	}
+	ad, ok := rp.Inner.(*adaptive)
+	if !ok {
+		t.Fatalf("expected *adaptive, got %T", rp.Inner)
+	}
+	oai, ok := ad.Provider.(*OpenAIProvider)
+	if !ok {
+		t.Fatalf("expected *OpenAIProvider, got %T", ad.Provider)
+	}
+	if oai.StreamIdleTimeout != 900*time.Second {
+		t.Fatalf("StreamIdleTimeout = %s, want 15m0s", oai.StreamIdleTimeout)
+	}
+}
+
 func TestStreamIdleWatchdogPreservesCallerCancel(t *testing.T) {
-	setTestIdleTimeout(t, 5*time.Second)
 	started := make(chan struct{})
 	done := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -170,9 +216,10 @@ func TestStreamIdleWatchdogPreservesCallerCancel(t *testing.T) {
 	}()
 
 	p := &OpenAIProvider{
-		ProviderName: "openai",
-		BaseURL:      srv.URL,
-		Client:       srv.Client(),
+		ProviderName:      "openai",
+		BaseURL:           srv.URL,
+		Client:            srv.Client(),
+		StreamIdleTimeout: 5 * time.Second,
 	}
 	_, err := p.Stream(ctx, Request{
 		Model:    "gpt-4.1",

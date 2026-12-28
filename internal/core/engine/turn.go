@@ -70,6 +70,34 @@ type TurnState struct {
 	mu                sync.Mutex
 	approvedFetchURLs map[string]bool
 	seenScopedRules   map[string]bool
+	nestedTools       []protocol.ToolTrace
+}
+
+// RecordNestedTool appends a tool trace executed inside a container tool (such
+// as codemode) so RunTurn records accurate tool counts, changed files, and
+// mutation telemetry for outer loops like /goal.
+func (s *TurnState) RecordNestedTool(tr protocol.ToolTrace) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.nestedTools = append(s.nestedTools, tr)
+	s.mu.Unlock()
+}
+
+// DrainNestedTools returns and clears any recorded nested tool traces.
+func (s *TurnState) DrainNestedTools() []protocol.ToolTrace {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.nestedTools) == 0 {
+		return nil
+	}
+	out := s.nestedTools
+	s.nestedTools = nil
+	return out
 }
 
 func (s *TurnState) MarkScopedRulesSeen(rules string) bool {

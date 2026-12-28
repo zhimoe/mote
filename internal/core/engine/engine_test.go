@@ -1057,3 +1057,67 @@ func TestTurnTimeoutUnlimitedByDefaultAndClearWhenConfigured(t *testing.T) {
 		t.Fatal("expected deadline when TimeoutSec > 0")
 	}
 }
+
+func TestApprovalInterruptedVsUserDenialAuditAndMessage(t *testing.T) {
+	ws := t.TempDir()
+	eng, st := newTestEngineWithSQLite(t, ws)
+	eng.auditor = &security.Auditor{Store: st}
+	eng.registry.Register(&tools.FuncTool{
+		ToolName: "run_command",
+		Risk:     protocol.RiskExec,
+		ExecuteFn: func(context.Context, map[string]any) (string, error) {
+			return "ok", nil
+		},
+	})
+	eng.policy = security.NewPolicyEngine(ws, config.PermissionsConfig{
+		Mode: "auto",
+		Ask:  []string{"run_command"},
+	})
+	if _, err := eng.EnsureSession(t.Context(), "s-appr", "s-appr", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Genuine user rejection -> "Denied by user:" + audit outcome "prompt_deny".
+	denyHook := protocol.ApprovalHookFunc(func(context.Context, protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
+		return protocol.ApprovalDecision{Approved: false, Reason: "no thanks"}, nil
+	})
+	res, _ := eng.ExecuteToolGate(t.Context(), "s-appr", "t1", protocol.ToolCall{
+		ID: "c-deny", Name: "run_command", Arguments: map[string]any{"command": "echo hi"},
+	}, false, denyHook, nil)
+	if !res.IsError || !strings.HasPrefix(res.Content, "Denied by user: no thanks") {
+		t.Fatalf("user denial result = %q", res.Content)
+	}
+
+	// 2. Approval interrupted by turn timeout -> "Approval not completed:" + cause + audit outcome "prompt_interrupted".
+	toCtx, cancel := context.WithTimeoutCause(t.Context(), 30*time.Millisecond, &turnTimeoutError{timeoutSec: 45})
+	defer cancel()
+	hangHook := protocol.ApprovalHookFunc(func(ctx context.Context, _ protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
+		<-ctx.Done()
+		return protocol.ApprovalDecision{}, ctx.Err()
+	})
+	res, _ = eng.ExecuteToolGate(toCtx, "s-appr", "t2", protocol.ToolCall{
+		ID: "c-int", Name: "run_command", Arguments: map[string]any{"command": "echo hi"},
+	}, false, hangHook, nil)
+	if !res.IsError || !strings.HasPrefix(res.Content, "Approval not completed:") || !strings.Contains(res.Content, "turn_timeout_sec (45s)") {
+		t.Fatalf("interrupted approval result = %q", res.Content)
+	}
+
+	events, err := st.ListAudit(t.Context(), "s-appr", 20)
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	var sawDeny, sawInterrupted bool
+	for _, ev := range events {
+		if ev.Category == "permission" && ev.Action == "run_command" {
+			if ev.Outcome == "prompt_deny" {
+				sawDeny = true
+			}
+			if ev.Outcome == "prompt_interrupted" {
+				sawInterrupted = true
+			}
+		}
+	}
+	if !sawDeny || !sawInterrupted {
+		t.Fatalf("expected both prompt_deny (%v) and prompt_interrupted (%v) audit events, got %+v", sawDeny, sawInterrupted, events)
+	}
+}
