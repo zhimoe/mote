@@ -2,4 +2,4 @@
 package version
 
 // Version is the Mote release version.
-const Version = "2.4.2"
+const Version = "2.4.4"
