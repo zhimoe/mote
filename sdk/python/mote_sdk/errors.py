@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from email.message import Message
 import io
 import json
 from typing import Any
@@ -34,14 +35,20 @@ class MoteHTTPError(HTTPError, MoteError):
         body: Any = None,
         raw: bytes = b"",
     ) -> None:
-        hdrs = headers if headers is not None else {}
+        if isinstance(headers, Message):
+            hdrs = headers
+        else:
+            hdrs = Message()
+            if isinstance(headers, dict):
+                for k, v in headers.items():
+                    hdrs[str(k)] = str(v)
         fp: io.BytesIO | None = io.BytesIO(raw) if raw else None
-        HTTPError.__init__(self, url, code, message, hdrs, fp)  # type: ignore[arg-type]
+        HTTPError.__init__(self, url, code, message, hdrs, fp)
         self.url = url
         self.body = body
         self.server_message = message
-        self.request_id = _header(hdrs, "x-request-id")
-        self.retry_after = _header(hdrs, "retry-after")
+        self.request_id = _header(headers, "x-request-id")
+        self.retry_after = _header(headers, "retry-after")
         self.error_code = str(body.get("code", "")) if isinstance(body, dict) else ""
 
 

@@ -2,6 +2,7 @@ package skills
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -89,5 +90,32 @@ func TestBuiltinSkillsMaterializationIsReusable(t *testing.T) {
 	secondPDF, ok := second.Get("pdf")
 	if !ok || firstPDF.Name != secondPDF.Name {
 		t.Fatal("builtin skills differed between discoveries")
+	}
+}
+
+func TestBuiltinPythonScriptsCompileAndValidateArgs(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		py, err = exec.LookPath("python")
+		if err != nil {
+			t.Skip("python interpreter not installed")
+		}
+	}
+	dataDir := t.TempDir()
+	_ = Discover(t.TempDir(), nil, false, dataDir)
+	var scripts []string
+	for name, file := range map[string]string{
+		"pdf": "extract_pdf.py", "docx": "read_docx.py", "xlsx": "read_xlsx.py", "pptx": "read_pptx.py",
+	} {
+		scripts = append(scripts, filepath.Join(BuiltinSkillsDir(dataDir), name, "scripts", file))
+	}
+	compileArgs := append([]string{"-m", "py_compile"}, scripts...)
+	if out, err := exec.CommandContext(t.Context(), py, compileArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("py_compile failed: %v\n%s", err, string(out))
+	}
+	pdfScript := filepath.Join(BuiltinSkillsDir(dataDir), "pdf", "scripts", "extract_pdf.py")
+	out, err := exec.CommandContext(t.Context(), py, pdfScript, "dummy.pdf", "--pages", "abc").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "invalid --pages") {
+		t.Fatalf("expected clean invalid --pages error without traceback, got err=%v out=%s", err, string(out))
 	}
 }

@@ -219,12 +219,15 @@ func completeFiles(root, partial string) []menuItem {
 			seen[m.item.value] = true
 		}
 		visited := 0
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
+		if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return filepath.SkipDir
 			}
-			relPath, err := filepath.Rel(root, p)
-			if err != nil || relPath == "." {
+			relPath, relErr := filepath.Rel(root, p)
+			if relErr != nil {
+				return filepath.SkipDir
+			}
+			if relPath == "." {
 				return nil
 			}
 			slash := filepath.ToSlash(relPath)
@@ -269,7 +272,9 @@ func completeFiles(root, partial string) []menuItem {
 				score: score,
 			})
 			return nil
-		})
+		}); err != nil && len(matches) == 0 {
+			return nil
+		}
 	}
 
 	sort.SliceStable(matches, func(i, j int) bool {

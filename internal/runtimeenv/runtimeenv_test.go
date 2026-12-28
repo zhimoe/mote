@@ -66,6 +66,12 @@ func TestProvisionReportsMissingToolchains(t *testing.T) {
 	default:
 		t.Fatal("done channel not closed after provisioning")
 	}
+	if m.Active() {
+		t.Fatal("failed provisioning should not report Active() == true")
+	}
+	if joined := strings.Join(m.Env(), "\n"); strings.Contains(joined, "MOTE_PYTHON=") || strings.Contains(joined, "NODE_PATH=") {
+		t.Fatalf("failed provisioning should not export broken MOTE_PYTHON/NODE_PATH: %s", joined)
+	}
 }
 
 func TestLockSerializesAndReleases(t *testing.T) {

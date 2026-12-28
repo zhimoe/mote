@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -104,34 +103,8 @@ func isNonCanonicalIPv4(host string) bool {
 	return true
 }
 
-var (
-	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
-	ietfProtoPrefix = netip.MustParsePrefix("192.0.0.0/24")
-	benchPrefix     = netip.MustParsePrefix("198.18.0.0/15")
-	reservedPrefix  = netip.MustParsePrefix("240.0.0.0/4")
-	nat64Prefix     = netip.MustParsePrefix("64:ff9b::/96")
-)
-
 func isBlockedIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return true
-	}
-	if addr.Is4() {
-		return cgnatPrefix.Contains(addr) || ietfProtoPrefix.Contains(addr) ||
-			benchPrefix.Contains(addr) || reservedPrefix.Contains(addr)
-	}
-	if nat64Prefix.Contains(addr) {
-		raw := addr.As16()
-		embedded := netip.AddrFrom4([4]byte(raw[12:16]))
-		return isBlockedIP(embedded.AsSlice())
-	}
-	return false
+	return security.IsBlockedIP(ip)
 }
 
 func newSafeHTTPClient(timeout time.Duration, allowPrivate bool, policy *security.EgressPolicy) *http.Client {

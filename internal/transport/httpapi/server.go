@@ -8,7 +8,10 @@ import (
 	"encoding/json/v2"
 	"log/slog"
 	"maps"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,7 +233,62 @@ func (s *Server) Handler() http.Handler {
 
 	s.hostRoutes(mux)
 	s.fileRoutes(mux)
-	return securityHeaders(mux)
+	return securityHeaders(s.loopbackGuard(mux))
+}
+
+func isLoopbackHostHeader(hostport string) bool {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.Trim(h, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func (s *Server) loopbackGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.bearerToken == "" {
+			// Enforce loopback Host header on all real socket connections (and explicit
+			// non-default Host headers in unit tests) to block DNS rebinding attacks.
+			if r.Context().Value(http.LocalAddrContextKey) != nil || !strings.EqualFold(r.Host, "example.com") {
+				if !isLoopbackHostHeader(r.Host) {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden host"})
+					return
+				}
+			}
+			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-origin request rejected"})
+				return
+			}
+			if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
+				origin, err := url.Parse(rawOrigin)
+				if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") || !strings.EqualFold(origin.Host, r.Host) {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-origin request rejected"})
+					return
+				}
+			}
+			switch r.Method {
+			case http.MethodPost, http.MethodPut, http.MethodPatch:
+				if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+					mediaType, _, err := mime.ParseMediaType(ct)
+					if err != nil || (mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json")) {
+						writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "Content-Type must be application/json"})
+						return
+					}
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func securityHeaders(next http.Handler) http.Handler {

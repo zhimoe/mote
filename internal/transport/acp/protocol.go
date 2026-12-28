@@ -216,8 +216,10 @@ type PermissionOutcome struct {
 
 // MCPServerConfig captures one validated ACP v1 session mcpServers entry.
 type MCPServerConfig struct {
-	Type    string `json:"type,omitempty"`
-	Name    string `json:"name"`
-	Command string `json:"command,omitempty"`
-	URL     string `json:"url,omitempty"`
+	Type    string            `json:"type,omitempty"`
+	Name    string            `json:"name"`
+	Command string            `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	URL     string            `json:"url,omitempty"`
 }

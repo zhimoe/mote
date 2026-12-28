@@ -6,22 +6,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 import secrets
-import socket
 import subprocess
 import tempfile
 import time
 import unittest
 from contextlib import contextmanager
-from urllib.error import URLError
 
 from mote_sdk import MoteHTTPClient
 
 
 @contextmanager
 def serve(home):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     token = secrets.token_hex(24)
     env = dict(PATH=os.environ["PATH"], HOME=home, MOTE_DATA_DIR=home, MOTE_CONFIG_DIR=home, MOTE_SERVE_TOKEN=token)
     env["MOTE_DISABLE_RUNTIME_ENV"] = "1"
@@ -30,7 +25,9 @@ def serve(home):
         os.environ.get("MOTE_TEST_BIN", "mote"),
         "serve",
         "--port",
-        str(port),
+        "0",
+        "--print-ready",
+        "--exit-on-stdin-close",
         "--workspace",
         home,
         "--files",
@@ -38,24 +35,33 @@ def serve(home):
         "deepseek",
         "--model",
         "deepseek-flash",
+        "--no-mcp",
     ]
-    args.append("--no-mcp")
-    client = MoteHTTPClient(f"http://127.0.0.1:{port}", token)
-    with subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL) as proc:
+    with subprocess.Popen(
+        args,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
         try:
-            for _ in range(100):
-                if proc.poll() is not None:
-                    raise RuntimeError("server exited before ready")
-                try:
-                    if client.doctor()["files_enabled"]:
-                        break
-                except URLError:
-                    time.sleep(0.05)
-            else:
-                raise TimeoutError("server never became ready")
+            assert proc.stdout is not None
+            ready_line = proc.stdout.readline().strip()
+            if not ready_line:
+                stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+                raise RuntimeError(f"server exited before ready: {stderr_out}")
+            ready = json.loads(ready_line)
+            if ready.get("type") != "ready" or not ready.get("url"):
+                raise RuntimeError(f"unexpected ready payload: {ready_line}")
+            client = MoteHTTPClient(ready["url"], token)
             yield client
         finally:
-            proc.terminate()
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:

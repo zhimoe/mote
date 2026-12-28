@@ -114,7 +114,20 @@ func (m *Manager) LoadAll() []PluginInfo {
 		dirs = append(dirs, filepath.Join(m.workspace, ".mote", "plugins"))
 	}
 	for _, d := range m.cfg.Dirs {
-		dirs = append(dirs, config.ExpandHome(d))
+		expanded := config.ExpandHome(d)
+		if !m.trusted {
+			if !filepath.IsAbs(expanded) {
+				continue
+			}
+			if m.workspace != "" {
+				if absWS, err := filepath.Abs(m.workspace); err == nil {
+					if rel, relErr := filepath.Rel(absWS, filepath.Clean(expanded)); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						continue
+					}
+				}
+			}
+		}
+		dirs = append(dirs, expanded)
 	}
 
 	var results []PluginInfo

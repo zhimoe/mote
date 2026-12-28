@@ -266,6 +266,9 @@ func (s *Server) workspaceAccess(r *http.Request, wid string, minRole Role) (Wor
 	if apiE != nil {
 		return Workspace{}, "", apiE
 	}
+	if ws.Status == "cleanup_pending" && !(r.Method == http.MethodDelete && r.Pattern == "DELETE /api/workspaces/{wid}") {
+		return Workspace{}, "", apiErr(http.StatusConflict, "cleanup_pending", "retry workspace deletion")
+	}
 	return ws, role, nil
 }
 
@@ -364,22 +367,40 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, apiE.Status, apiE.Code, apiE.Message)
 		return
 	}
-	if s.runner != nil {
-		if err := s.runner.Destroy(r.Context(), WorkerInstance{URL: ws.WorkerURL, ContainerID: ws.ContainerID, Volume: ws.Volume}); err != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	defer cancel()
+	if err := s.store.SetWorkspaceCleanup(ctx, ws.ID, false); err != nil {
+		slog.Error("record workspace cleanup", "workspace_id", ws.ID, "error", err)
+		writeError(w, http.StatusServiceUnavailable, "cleanup_pending", "retry workspace deletion")
+		return
+	}
+	if s.runner != nil && (ws.ContainerID != "" || ws.Volume != "") {
+		if err := s.runner.Destroy(ctx, WorkerInstance{URL: ws.WorkerURL, ContainerID: ws.ContainerID, Volume: ws.Volume}); err != nil {
 			writeError(w, http.StatusBadGateway, "destroy_failed", "could not destroy workspace worker")
 			return
 		}
+		if err := s.store.SetWorkspaceCleanup(ctx, ws.ID, true); err != nil {
+			slog.Error("clear destroyed worker refs", "workspace_id", ws.ID, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "cleanup_pending", "retry workspace deletion")
+			return
+		}
 	}
-	files, err := s.store.ListFilesByWorkspace(r.Context(), ws.ID)
+	files, err := s.store.ListFilesByWorkspace(ctx, ws.ID)
 	if err == nil {
 		for _, f := range files {
 			if f.ObjectKey != "" {
-				_ = s.objects.Delete(r.Context(), f.ObjectKey)
+				if err = s.objects.Delete(ctx, f.ObjectKey); err != nil {
+					break
+				}
 			}
 		}
 	}
-	if err := s.store.DeleteWorkspace(r.Context(), ws.ID); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "could not delete workspace")
+	if err == nil {
+		err = s.store.DeleteWorkspace(ctx, ws.ID)
+	}
+	if err != nil {
+		slog.Error("workspace cleanup pending", "workspace_id", ws.ID, "error", err)
+		writeError(w, http.StatusServiceUnavailable, "cleanup_pending", "retry workspace deletion")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

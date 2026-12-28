@@ -359,7 +359,7 @@ func (m *model) loginView(width, height int) string {
 	inner := max(10, panelWidth-8)
 
 	var lines []string
-	lines = append(lines, brandStyle.Render("◆ Login")+mutedStyle.Render(" · connect a model provider"), "")
+	lines = append(lines, brandStyle.Render("✦ Login")+mutedStyle.Render(" · connect a model provider"), "")
 
 	switch w.step {
 	case loginPickProvider:

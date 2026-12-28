@@ -261,15 +261,25 @@ func TestGoalRecoveryAndAgentPatchAfterRestart(t *testing.T) {
 	r.Body.Close()
 
 	deadline := time.Now().Add(10 * time.Second)
+	var finalGoal runtime.GoalState
 	for time.Now().Before(deadline) {
 		gr := doReq(ts.URL, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/goal", "")
-		var st runtime.GoalState
-		_ = json.UnmarshalRead(gr.Body, &st)
+		if gr.StatusCode != http.StatusOK {
+			gr.Body.Close()
+			t.Fatalf("GET goal status = %d, want 200", gr.StatusCode)
+		}
+		if err := json.UnmarshalRead(gr.Body, &finalGoal); err != nil {
+			gr.Body.Close()
+			t.Fatalf("decode goal status: %v", err)
+		}
 		gr.Body.Close()
-		if st.Status == runtime.GoalCompleted {
+		if finalGoal.Status == runtime.GoalCompleted {
 			break
 		}
-		time.Sleep(40 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
+	}
+	if finalGoal.Status != runtime.GoalCompleted {
+		t.Fatalf("goal did not complete before deadline: %+v", finalGoal)
 	}
 
 	// Seed a persisted isolated worktree subagent snapshot to verify restart patch recovery.

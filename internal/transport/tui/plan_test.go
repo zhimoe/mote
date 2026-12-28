@@ -49,7 +49,7 @@ func TestPlanUpdateFeedsPinnedChecklist(t *testing.T) {
 		t.Fatal("pinned checklist should be visible while steps are open")
 	}
 	lines := xansi.Strip(strings.Join(m.stepChecklistLines(m.contentWidth()), "\n"))
-	if !strings.Contains(lines, "2 steps") || !strings.Contains(lines, "● inspect") || !strings.Contains(lines, "○ edit") {
+	if !strings.Contains(lines, "2 steps") || !strings.Contains(lines, "▸ inspect") || !strings.Contains(lines, "- edit") {
 		t.Fatalf("checklist lines = %q", lines)
 	}
 	m.handlePlanUpdate([]protocol.PlanItem{

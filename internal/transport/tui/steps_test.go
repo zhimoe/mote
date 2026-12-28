@@ -28,7 +28,7 @@ func TestStepChecklistWindowAndFocus(t *testing.T) {
 	m.phaseDetail = "read_file"
 
 	lines := xansi.Strip(strings.Join(m.stepChecklistLines(m.contentWidth()), "\n"))
-	for _, want := range []string{"6/12 steps", "1 failed", "⋮ 2 earlier", "⋮ 3 more", "● Step F", "Reading file…"} {
+	for _, want := range []string{"6/12 steps", "1 failed", "⋮ 2 earlier", "⋮ 3 more", "▸ Step F", "Reading file…"} {
 		if !strings.Contains(lines, want) {
 			t.Fatalf("checklist missing %q:\n%s", want, lines)
 		}

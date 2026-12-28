@@ -33,9 +33,13 @@ func (r *Runtime) ReviewChanges(ctx context.Context, sid string) ([]protocol.Fil
 	var result []protocol.FileSnapshot
 	seen := map[string]bool{}
 	for _, sn := range slices.Backward(changes) {
-		if onBranch[sn.MessageID] && !seen[sn.Path] {
+		key := sn.Path
+		if rel, err := workspace.Relative(r.Config.Workspace, sn.Path); err == nil {
+			key = rel
+		}
+		if onBranch[sn.MessageID] && !seen[key] {
 			result = append(result, sn)
-			seen[sn.Path] = true
+			seen[key] = true
 		}
 	}
 	return result, nil

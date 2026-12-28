@@ -505,6 +505,30 @@ func (s *SQLiteStore) DeleteSession(ctx context.Context, id string) (err error) 
 			return err
 		}
 	}
+	var candidateBlobs []string
+	if err := func() (retErr error) {
+		blobRows, qErr := tx.QueryContext(ctx,
+			`SELECT before_hash FROM file_snapshots WHERE session_id = ? AND before_hash != ''
+			 UNION
+			 SELECT after_hash FROM file_snapshots WHERE session_id = ? AND after_hash != ''`, id, id)
+		if qErr != nil {
+			return qErr
+		}
+		defer func() {
+			retErr = errors.Join(retErr, blobRows.Close())
+		}()
+		for blobRows.Next() {
+			var h string
+			if scanErr := blobRows.Scan(&h); scanErr != nil {
+				return scanErr
+			}
+			candidateBlobs = append(candidateBlobs, h)
+		}
+		return blobRows.Err()
+	}(); err != nil {
+		return err
+	}
+
 	for _, q := range []string{
 		`DELETE FROM goal_states WHERE session_id = ?`, `DELETE FROM schedules WHERE session_id = ?`,
 		`DELETE FROM messages WHERE session_id = ?`,
@@ -523,13 +547,13 @@ func (s *SQLiteStore) DeleteSession(ctx context.Context, id string) (err error) 
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM blobs WHERE hash NOT IN (
-			SELECT before_hash FROM file_snapshots WHERE before_hash != ''
-			UNION
-			SELECT after_hash FROM file_snapshots WHERE after_hash != ''
-		)`); err != nil {
-		return err
+	for _, h := range candidateBlobs {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM blobs WHERE hash = ? AND NOT EXISTS (
+				SELECT 1 FROM file_snapshots WHERE before_hash = ? OR after_hash = ?
+			)`, h, h, h); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -781,10 +805,27 @@ func (s *SQLiteStore) snapshotTx(ctx context.Context, sid string, fn func(*sql.T
 }
 
 func (s *SQLiteStore) SaveFileSnapshot(ctx context.Context, snaps ...protocol.FileSnapshot) error {
+	return s.SaveFileSnapshotsWithBlobs(ctx, nil, snaps...)
+}
+
+func (s *SQLiteStore) SaveFileSnapshotsWithBlobs(ctx context.Context, blobs map[string][]byte, snaps ...protocol.FileSnapshot) error {
+	if len(snaps) == 0 && len(blobs) == 0 {
+		return nil
+	}
 	if len(snaps) == 0 {
+		for h, data := range blobs {
+			if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO blobs (hash, data) VALUES (?, ?)`, h, data); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	return s.snapshotTx(ctx, snaps[0].SessionID, func(tx *sql.Tx) error {
+		for h, data := range blobs {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blobs (hash, data) VALUES (?, ?)`, h, data); err != nil {
+				return err
+			}
+		}
 		for _, snap := range snaps {
 			if snap.SessionID != snaps[0].SessionID {
 				return errors.New("mixed-session snapshot group")
@@ -1150,33 +1191,34 @@ func migrateBranchSearch(db *sql.DB) (err error) {
 		added = true
 	}
 	if added {
-		rows, err := tx.Query(`SELECT rowid, content, thinking, tool_calls_json, tool_result_json FROM messages`)
-		if err != nil {
-			return err
-		}
 		type pendingUpdate struct {
 			rowid int64
 			text  string
 		}
-		var updates []pendingUpdate
-		for rows.Next() {
-			var rowid int64
-			var content, thinking, tcJSON, trJSON string
-			if scanErr := rows.Scan(&rowid, &content, &thinking, &tcJSON, &trJSON); scanErr != nil {
+		updates, err := func() (out []pendingUpdate, qErr error) {
+			rows, err := tx.Query(`SELECT rowid, content, thinking, tool_calls_json, tool_result_json FROM messages`)
+			if err != nil {
+				return nil, err
+			}
+			defer func() {
 				if closeErr := rows.Close(); closeErr != nil {
-					return errors.Join(scanErr, closeErr)
+					qErr = errors.Join(qErr, closeErr)
 				}
-				return scanErr
+			}()
+			for rows.Next() {
+				var rowid int64
+				var content, thinking, tcJSON, trJSON string
+				if scanErr := rows.Scan(&rowid, &content, &thinking, &tcJSON, &trJSON); scanErr != nil {
+					return nil, scanErr
+				}
+				out = append(out, pendingUpdate{rowid: rowid, text: searchTextFromJSON(content, thinking, tcJSON, trJSON)})
 			}
-			updates = append(updates, pendingUpdate{rowid: rowid, text: searchTextFromJSON(content, thinking, tcJSON, trJSON)})
-		}
-		if rowErr := rows.Err(); rowErr != nil {
-			if closeErr := rows.Close(); closeErr != nil {
-				return errors.Join(rowErr, closeErr)
+			if rowErr := rows.Err(); rowErr != nil {
+				return nil, rowErr
 			}
-			return rowErr
-		}
-		if err := rows.Close(); err != nil {
+			return out, nil
+		}()
+		if err != nil {
 			return err
 		}
 		for _, update := range updates {

@@ -17,10 +17,17 @@ import (
 	"github.com/zhimoe/mote/platform/gateway"
 )
 
+func defaultGatewayDataDir() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local", "share", "mote-gateway")
+	}
+	return filepath.Join(".", ".mote-gateway")
+}
+
 func main() {
 	var (
 		listen          = flag.String("listen", "127.0.0.1:8090", "HTTP listen address (place behind TLS)")
-		dataDir         = flag.String("data-dir", filepath.Join(os.Getenv("HOME"), ".local", "share", "mote-gateway"), "gateway data directory")
+		dataDir         = flag.String("data-dir", defaultGatewayDataDir(), "gateway data directory")
 		dbPath          = flag.String("db", "", "gateway SQLite path (default <data-dir>/gateway.db)")
 		objectDir       = flag.String("objects", "", "object storage directory (default <data-dir>/objects)")
 		image           = flag.String("worker-image", "", "container image containing the mote binary")
@@ -59,9 +66,14 @@ func main() {
 		slog.Error("open gateway store", "error", err)
 		os.Exit(1)
 	}
-	defer st.Close()
+	closeStore := func() {
+		if closeErr := st.Close(); closeErr != nil {
+			slog.Warn("close gateway store", "error", closeErr)
+		}
+	}
 	objects, err := gateway.NewLocalObjectStore(*objectDir)
 	if err != nil {
+		closeStore()
 		slog.Error("open object store", "error", err)
 		os.Exit(1)
 	}
@@ -73,6 +85,7 @@ func main() {
 			PortStart: *portStart, PortEnd: *portEnd, BackupDir: *backupDir,
 		})
 		if err != nil {
+			closeStore()
 			slog.Error("configure docker runner", "error", err)
 			os.Exit(1)
 		}
@@ -87,6 +100,7 @@ func main() {
 		SigningKey: []byte(os.Getenv("MOTE_GATEWAY_SIGNING_KEY")), SignedTTL: *signedTTL,
 	})
 	if err != nil {
+		closeStore()
 		slog.Error("create gateway", "error", err)
 		os.Exit(1)
 	}
@@ -98,15 +112,23 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
+	shutdownDone := make(chan struct{})
+	stopShutdown := context.AfterFunc(ctx, func() {
+		defer close(shutdownDone)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
-	}()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			slog.Warn("gateway shutdown", "error", err)
+		}
+	})
 	slog.Info("mote gateway listening", "addr", *listen, "data_dir", *dataDir, "worker_provisioning", runner != nil)
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fmt.Fprintln(os.Stderr, err)
+	serveErr := httpServer.ListenAndServe()
+	if !stopShutdown() {
+		<-shutdownDone
+	}
+	closeStore()
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		fmt.Fprintln(os.Stderr, serveErr)
 		os.Exit(1)
 	}
 }

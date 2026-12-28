@@ -335,18 +335,11 @@ func TestCancellationPreservesPartialAssistantText(t *testing.T) {
 	e.SetProvider("mock", "model", &partialCancelProvider{})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	started := make(chan struct{}, 1)
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		started <- struct{}{}
-		cancel()
-	}()
 	trace, err := e.RunTurn(ctx, TurnInput{SessionID: "s-cancel-text", Prompt: "stream"}, func(ev protocol.Event) {
 		if ev.Type == protocol.EventTextDelta {
 			cancel()
 		}
 	})
-	<-started
 	if err == nil || trace.StopReason != "cancelled" {
 		t.Fatalf("cancel result: stop=%s err=%v", trace.StopReason, err)
 	}

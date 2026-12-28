@@ -74,8 +74,12 @@ func (p *failover) Stream(ctx context.Context, r Request, emit func(Delta)) (Res
 	r.Model = f.Model
 	r.ExtraHeaders = nil
 	r.Temperature = f.Temperature
-	r.ReasoningEffort = f.ReasoningEffort
-	r.ThinkingBudget = f.ThinkingBudget
+	if r.ReasoningEffort != "off" {
+		r.ReasoningEffort = f.ReasoningEffort
+		r.ThinkingBudget = f.ThinkingBudget
+	} else {
+		r.ThinkingBudget = 0
+	}
 	if f.MaxTokens > 0 {
 		if r.MaxTokens <= 0 {
 			r.MaxTokens = f.MaxTokens

@@ -412,7 +412,11 @@ export class MoteGatewayClient {
 
   async getQueue(workspaceId: string, sessionId: string): Promise<QueueState> {
     const data = await this.request<Partial<QueueState>>("GET", this.sessionPath(workspaceId, sessionId, "queue"));
-    return { steering: data.steering ?? [], followup: data.followup ?? [] };
+    return {
+      ...(typeof data.revision === "number" ? { revision: data.revision } : {}),
+      steering: data.steering ?? [],
+      followup: data.followup ?? [],
+    };
   }
 
   getRun(workspaceId: string, sessionId: string, turnId: string): Promise<TurnRun> {
@@ -564,17 +568,45 @@ export class MoteGatewayClient {
   async putUpload(
     uploadUrl: string,
     content: GatewayUploadContent,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<{ id: string; size: number; sha256: string; status: string }> {
-    const res = await this.fetchImpl(this.absolute(uploadUrl), {
-      method: "PUT",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: content as BodyInit,
-    });
-    if (!res.ok) {
-      const body = await readErrorBody(res);
-      throw new MoteHTTPError(res.url || uploadUrl, res.status, body, res.headers);
+    const url = this.absolute(uploadUrl);
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : undefined;
+    const onAbort = () => controller.abort(options.signal?.reason);
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort(options.signal.reason);
+      else options.signal.addEventListener("abort", onAbort, { once: true });
     }
-    return (await res.json()) as { id: string; size: number; sha256: string; status: string };
+    try {
+      const res = await this.fetchImpl(url, {
+        method: "PUT",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: content as BodyInit,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const body = await readErrorBody(res);
+        throw new MoteHTTPError(res.url || uploadUrl, res.status, body, res.headers);
+      }
+      return (await res.json()) as { id: string; size: number; sha256: string; status: string };
+    } catch (error) {
+      if (timedOut) {
+        throw new MoteTimeoutError(`PUT ${url} timed out after ${timeoutMs}ms`, { cause: error });
+      }
+      throw error;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   completeUpload(workspaceId: string, sessionId: string, fileId: string): Promise<GatewayFileRecord> {
@@ -625,13 +657,41 @@ export class MoteGatewayClient {
   }
 
   /** Download bytes from a signed object URL (no Bearer token required). */
-  async downloadSigned(urlOrPath: string): Promise<Uint8Array> {
+  async downloadSigned(
+    urlOrPath: string,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<Uint8Array> {
     const url = this.absolute(urlOrPath);
-    const res = await this.fetchImpl(url, { method: "GET" });
-    if (!res.ok) {
-      const body = await readErrorBody(res);
-      throw new MoteHTTPError(res.url || url, res.status, body, res.headers);
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : undefined;
+    const onAbort = () => controller.abort(options.signal?.reason);
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort(options.signal.reason);
+      else options.signal.addEventListener("abort", onAbort, { once: true });
     }
-    return new Uint8Array(await res.arrayBuffer());
+    try {
+      const res = await this.fetchImpl(url, { method: "GET", signal: controller.signal });
+      if (!res.ok) {
+        const body = await readErrorBody(res);
+        throw new MoteHTTPError(res.url || url, res.status, body, res.headers);
+      }
+      return new Uint8Array(await res.arrayBuffer());
+    } catch (error) {
+      if (timedOut) {
+        throw new MoteTimeoutError(`GET ${url} timed out after ${timeoutMs}ms`, { cause: error });
+      }
+      throw error;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    }
   }
 }

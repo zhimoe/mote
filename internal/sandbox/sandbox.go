@@ -126,17 +126,6 @@ func (s *Sandbox) WithWritableDirs(dirs ...string) *Sandbox {
 	return clone
 }
 
-// WithExtraEnv returns a shallow clone of s with additional environment
-// overrides appended without mutating the shared Sandbox.
-func (s *Sandbox) WithExtraEnv(env ...string) *Sandbox {
-	if s == nil {
-		return nil
-	}
-	clone := s.WithWritableDirs()
-	clone.extraEnv = append(clone.extraEnv, env...)
-	return clone
-}
-
 // MergeEnvironment applies extra assignments over a base environment, replacing
 // duplicate keys (case-insensitively on Windows) instead of duplicating them.
 func MergeEnvironment(base, extra []string) []string {
@@ -679,6 +668,11 @@ func (s *Sandbox) buildBwrapArgs(mode, name string, args []string) []string {
 	if home != "" {
 		if real, err := filepath.EvalSymlinks(home); err == nil {
 			home = real
+		}
+		for _, gitCfg := range []string{filepath.Join(home, ".gitconfig"), filepath.Join(home, ".config", "git")} {
+			if _, err := os.Stat(gitCfg); err == nil {
+				out = append(out, "--ro-bind", gitCfg, gitCfg)
+			}
 		}
 	}
 	secretDirs, secretFiles := protectedCredentialPaths(home)

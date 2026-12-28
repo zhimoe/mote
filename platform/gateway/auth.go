@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -150,10 +151,30 @@ func (s *Server) authenticate(r *http.Request) (principal, error) {
 	if err != nil {
 		return principal{}, err
 	}
-	if viaCookie && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && r.Header.Get("Origin") != "" {
-		origin, err := url.Parse(r.Header.Get("Origin"))
-		if err != nil || !strings.EqualFold(origin.Host, r.Host) {
+	if viaCookie && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
 			return principal{}, errors.New("cross-origin cookie request rejected")
+		}
+		if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
+			origin, err := url.Parse(rawOrigin)
+			if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") || !strings.EqualFold(origin.Host, r.Host) {
+				return principal{}, errors.New("cross-origin cookie request rejected")
+			}
+		} else if rawRef := strings.TrimSpace(r.Header.Get("Referer")); rawRef != "" {
+			ref, err := url.Parse(rawRef)
+			if err != nil || (ref.Scheme != "http" && ref.Scheme != "https") || !strings.EqualFold(ref.Host, r.Host) {
+				return principal{}, errors.New("cross-origin cookie request rejected")
+			}
+		}
+		if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+			mediaType, _, err := mime.ParseMediaType(ct)
+			if err != nil {
+				return principal{}, errors.New("cross-origin cookie request rejected")
+			}
+			switch mediaType {
+			case "text/plain", "application/x-www-form-urlencoded", "multipart/form-data":
+				return principal{}, errors.New("cross-origin cookie request rejected")
+			}
 		}
 	}
 	return principal{User: user, TokenHash: hash, ViaCookie: viaCookie}, nil

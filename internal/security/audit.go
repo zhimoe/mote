@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
+	"sync"
 	"sync/atomic"
 	"time"
 	"uuid"
@@ -14,14 +16,51 @@ import (
 
 const auditPersistTimeout = 5 * time.Second
 
+type auditSubscriber struct {
+	onEvent func(protocol.AuditEvent)
+	onError func(protocol.AuditEvent, error)
+}
+
 // Auditor records append-only security audit events into Store with automatic secret redaction.
 type Auditor struct {
+	mu          sync.RWMutex
+	nextSubID   uint64
+	subs        map[uint64]auditSubscriber
 	failures    atomic.Uint64
 	Store       store.Store
 	Redactor    *Redactor
 	SandboxMode string
 	OnEvent     func(protocol.AuditEvent)
 	OnError     func(protocol.AuditEvent, error)
+}
+
+// Subscribe registers thread-safe audit callbacks and returns an unsubscribe function.
+func (a *Auditor) Subscribe(onEvent func(protocol.AuditEvent), onError func(protocol.AuditEvent, error)) func() {
+	if a == nil {
+		return func() {}
+	}
+	a.mu.Lock()
+	a.nextSubID++
+	id := a.nextSubID
+	if a.subs == nil {
+		a.subs = make(map[uint64]auditSubscriber)
+	}
+	a.subs[id] = auditSubscriber{onEvent: onEvent, onError: onError}
+	a.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			delete(a.subs, id)
+			a.mu.Unlock()
+		})
+	}
+}
+
+func (a *Auditor) snapshotCallbacks() (func(protocol.AuditEvent), func(protocol.AuditEvent, error), map[uint64]auditSubscriber) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.OnEvent, a.OnError, maps.Clone(a.subs)
 }
 
 func (a *Auditor) FailureCount() uint64 { return a.failures.Load() }
@@ -53,6 +92,7 @@ func (a *Auditor) Record(ctx context.Context, evt protocol.AuditEvent) error {
 		evt.Target, _ = a.Redactor.RedactString(evt.Target)
 		evt.Details = a.Redactor.RedactMap(evt.Details)
 	}
+	onEvent, onError, subs := a.snapshotCallbacks()
 	if a.Store != nil {
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditPersistTimeout)
 		defer cancel()
@@ -63,14 +103,24 @@ func (a *Auditor) Record(ctx context.Context, evt protocol.AuditEvent) error {
 			}
 			redactedErr := fmt.Errorf("append audit (session=%s turn=%s action=%s): %s", evt.SessionID, evt.TurnID, evt.Action, msg)
 			a.failures.Add(1)
-			if a.OnError != nil {
-				a.OnError(evt, redactedErr)
+			if onError != nil {
+				onError(evt, redactedErr)
+			}
+			for _, sub := range subs {
+				if sub.onError != nil {
+					sub.onError(evt, redactedErr)
+				}
 			}
 			return redactedErr
 		}
 	}
-	if a.OnEvent != nil {
-		a.OnEvent(evt)
+	if onEvent != nil {
+		onEvent(evt)
+	}
+	for _, sub := range subs {
+		if sub.onEvent != nil {
+			sub.onEvent(evt)
+		}
 	}
 	return nil
 }

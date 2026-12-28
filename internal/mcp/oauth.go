@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/zhimoe/mote/internal/config"
+	"github.com/zhimoe/mote/internal/security"
 )
 
 // ErrOAuthRequired indicates that a remote MCP server needs fresh human authorization.
@@ -222,22 +223,27 @@ func validateOAuthEndpointURL(rawURL string, allowLoopbackHTTP bool) error {
 		return fmt.Errorf("OAuth endpoint %q uses unsupported scheme %q", rawURL, u.Scheme)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-			return fmt.Errorf("OAuth endpoint %q targets blocked IP %s", rawURL, ip)
+		if allowLoopbackHTTP && ip.IsLoopback() {
+			return nil
 		}
-		if !allowLoopbackHTTP && (ip.IsLoopback() || ip.IsPrivate()) {
-			return fmt.Errorf("OAuth endpoint %q targets blocked private IP %s", rawURL, ip)
+		if security.IsBlockedIP(ip) {
+			return fmt.Errorf("OAuth endpoint %q targets blocked IP %s", rawURL, ip)
 		}
 	}
 	return nil
 }
 
 func oauthHTTPClient(c *http.Client) *http.Client {
+	return oauthHTTPClientWithPolicy(c, false)
+}
+
+func oauthHTTPClientWithPolicy(c *http.Client, allowPrivate bool) *http.Client {
 	if c != nil {
 		return c
 	}
 	return &http.Client{
-		Timeout: 20 * time.Second,
+		Timeout:   20 * time.Second,
+		Transport: security.NewSafeTransport(allowPrivate, true, nil),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
@@ -946,7 +952,7 @@ type oauthTransport struct {
 	mu       sync.Mutex
 }
 
-func newOAuthTransport(name string, cfg config.MCPServerConfig, store *OAuthStore) (*oauthTransport, error) {
+func newOAuthTransportWithBase(name string, cfg config.MCPServerConfig, store *OAuthStore, base http.RoundTripper, allowPrivate bool) (*oauthTransport, error) {
 	if store == nil {
 		return nil, errors.New("MCP OAuth credential store unavailable")
 	}
@@ -958,10 +964,13 @@ func newOAuthTransport(name string, cfg config.MCPServerConfig, store *OAuthStor
 	if err != nil {
 		return nil, err
 	}
+	if base == nil {
+		base = security.NewSafeTransport(allowPrivate, isLoopbackURL(cfg.URL), nil)
+	}
 	return &oauthTransport{
 		name: name, resource: resource, origin: originFromParsed(parsed), store: store,
-		headers: expandHeaders(cfg.Headers), base: http.DefaultTransport,
-		client: oauthHTTPClient(nil),
+		headers: expandHeaders(cfg.Headers), base: base,
+		client: oauthHTTPClientWithPolicy(nil, allowPrivate),
 	}, nil
 }
 

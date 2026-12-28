@@ -24,7 +24,7 @@ func TestRenderStatusLineFullLayout(t *testing.T) {
 	}
 	plain := xansi.Strip(renderStatusLine(info, 160))
 	for _, want := range []string{
-		"● auto",
+		"▪ auto",
 		"deepseek-flash:high",
 		"/workspace/mote (main)",
 		"2 bg",
@@ -67,10 +67,10 @@ func TestRenderStatusLineDegradesByWidth(t *testing.T) {
 	if plain := xansi.Strip(renderStatusLine(info, 70)); !strings.Contains(plain, "ctx 12%") || strings.Contains(plain, "$") {
 		t.Fatalf("width 70 should keep compact telemetry without cost: %q", plain)
 	}
-	if plain := xansi.Strip(renderStatusLine(info, 50)); !strings.Contains(plain, "● auto") || !strings.Contains(plain, "ctx 12%") || strings.Contains(plain, "↑") {
+	if plain := xansi.Strip(renderStatusLine(info, 50)); !strings.Contains(plain, "▪ auto") || !strings.Contains(plain, "ctx 12%") || strings.Contains(plain, "↑") {
 		t.Fatalf("width 50 should fall back to compact telemetry: %q", plain)
 	}
-	if plain := xansi.Strip(renderStatusLine(info, 30)); !strings.Contains(plain, "● auto") || !strings.Contains(plain, "deepseek-flash") {
+	if plain := xansi.Strip(renderStatusLine(info, 30)); !strings.Contains(plain, "▪ auto") || !strings.Contains(plain, "deepseek-flash") {
 		t.Fatalf("narrow width should keep mode and model: %q", plain)
 	}
 }
@@ -81,7 +81,7 @@ func TestFooterLineUsesUnifiedStatusLine(t *testing.T) {
 	m.usage.OutputTokens = 340
 	m.contextTokens = 1000
 	plain := xansi.Strip(m.footerLine(140))
-	for _, want := range []string{"● auto", "deepseek-flash", "ctx ", "↑1.5k ↓340 tok"} {
+	for _, want := range []string{"▪ auto", "deepseek-flash", "ctx ", "↑1.5k ↓340 tok"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("footer missing %q: %q", want, plain)
 		}

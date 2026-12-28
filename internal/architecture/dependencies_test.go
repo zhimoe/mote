@@ -30,7 +30,6 @@ var dependencies = map[string][]string{
 		"internal/cli",
 	},
 	"examples/codemode": {
-		"internal/core/engine",
 		"internal/core/runtime",
 		"internal/llm",
 		"internal/protocol",
@@ -101,6 +100,7 @@ var dependencies = map[string][]string{
 		"internal/proc",
 		"internal/protocol",
 		"internal/sandbox",
+		"internal/security",
 		"internal/tools",
 		"internal/version",
 	},
@@ -207,7 +207,9 @@ var dependencies = map[string][]string{
 		"internal/protocol",
 		"internal/tools",
 	},
-	"platform/gateway": {},
+	"platform/gateway": {
+		"internal/protocol",
+	},
 }
 
 var graphPath = flag.String("architecture.dot", "", "write the verified cross-platform import graph to this DOT file")

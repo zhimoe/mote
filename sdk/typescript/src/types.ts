@@ -180,7 +180,10 @@ export interface ErrorPayload {
 }
 
 export interface NoticePayload {
-  message: string;
+  message?: string;
+  kind?: string;
+  status?: string;
+  success?: boolean;
 }
 
 export interface DonePayload {
@@ -191,7 +194,7 @@ export interface DonePayload {
   trace_persisted?: boolean;
 }
 
-export interface MoteEvent<P = any> {
+export interface MoteEvent<P = Record<string, unknown>> {
   seq?: number;
   id?: string;
   session_id: string;
@@ -437,9 +440,11 @@ export interface AskResponse {
 // ---------------------------------------------------------------------------
 
 export interface SandboxStatus {
-  mode?: string;
+  warning?: string;
+  os?: string;
+  backend?: string;
   available?: boolean;
-  reason?: string;
+  mode?: string;
   [key: string]: unknown;
 }
 
@@ -503,14 +508,24 @@ export interface SkillInfo {
 
 export interface MCPServerStatus {
   name?: string;
-  status?: string;
+  transport?: string;
+  connected?: boolean;
+  tool_count?: number;
+  resource_count?: number;
+  prompt_count?: number;
+  oauth?: boolean;
+  auth_required?: boolean;
   error?: string;
   [key: string]: unknown;
 }
 
 export interface PluginInfo {
   name?: string;
-  version?: string;
+  path?: string;
+  tools?: string[];
+  hooks?: string[];
+  commands?: string[];
+  error?: string;
   [key: string]: unknown;
 }
 
@@ -786,4 +801,6 @@ export interface RunOptions {
   autoReconnect?: boolean;
   /** Cancel the active server turn when `signal` aborts. Default true. */
   cancelOnAbort?: boolean;
+  /** Maximum wall-clock duration in milliseconds for the turn stream. Default 600_000. */
+  timeoutMs?: number;
 }

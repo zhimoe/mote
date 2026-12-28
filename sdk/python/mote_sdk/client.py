@@ -550,8 +550,16 @@ class MoteHTTPClient:
         """
         cursor = str(last_event_id) if last_event_id not in ("", None) else ""
         attempts = 0
-        read_timeout = self.timeout if timeout is None else timeout
+        total_timeout = self.timeout if timeout is None else timeout
+        deadline = (time.monotonic() + total_timeout) if total_timeout is not None else None
         while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise MoteTimeoutError("event stream timed out")
+                read_timeout: float | None = remaining
+            else:
+                read_timeout = None
             url = f"{self.base_url}{_session_path(session_id, 'events')}"
             headers = self._headers(accept="text/event-stream")
             headers["Accept"] = "text/event-stream"
@@ -562,7 +570,7 @@ class MoteHTTPClient:
             try:
                 req = urllib.request.Request(url, headers=headers, method="GET")
                 with urllib.request.urlopen(req, timeout=read_timeout) as resp:
-                    for message in iter_sse(resp):
+                    for message in iter_sse(resp, deadline=deadline):
                         if message.event == "resync_required":
                             raise MoteStreamError(
                                 "event cursor is too old; fetch session state and resume from last_seq",
@@ -598,6 +606,12 @@ class MoteHTTPClient:
                 error = converted
             except MoteStreamError:
                 raise
+            except MoteTimeoutError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+                if not reconnect:
+                    raise
+                error = MoteTimeoutError("event stream timed out")
             except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
                 if not reconnect:
                     raise
@@ -660,12 +674,17 @@ class MoteSubprocessClient:
         self._reader.start()
 
     def _send(self, payload: dict[str, Any]) -> None:
-        payload["jsonrpc"] = "2.0"
-        line = json.dumps(payload) + "\n"
+        frame = dict(payload)
+        frame["jsonrpc"] = "2.0"
+        line = json.dumps(frame) + "\n"
         with self._lock:
-            assert self._proc.stdin is not None
-            self._proc.stdin.write(line)
-            self._proc.stdin.flush()
+            if self._proc.stdin is None:
+                raise MoteProcessError("mote rpc process stdin is closed")
+            try:
+                self._proc.stdin.write(line)
+                self._proc.stdin.flush()
+            except OSError as exc:
+                raise MoteProcessError(f"failed to write to mote rpc process: {exc}") from exc
 
     def _callbacks_for(
         self, session_id: str
@@ -703,11 +722,15 @@ class MoteSubprocessClient:
             except json.JSONDecodeError:
                 continue
 
-            # Notification: streaming agent event
             if msg.get("method") == "event":
                 ev = (msg.get("params") or {}).get("event", {})
-                for cb in list(self._event_callbacks):
-                    cb(ev)
+                with self._callback_lock:
+                    callbacks = list(self._event_callbacks)
+                for cb in callbacks:
+                    try:
+                        cb(ev)
+                    except Exception:
+                        pass
                 continue
 
             # Server -> Client callback: approval.request
@@ -770,7 +793,7 @@ class MoteSubprocessClient:
         try:
             self._send({"id": req_id, "method": method, "params": params or {}})
             if not ev.wait(timeout):
-                raise TimeoutError(f"mote rpc method {method} timed out")
+                raise MoteTimeoutError(f"mote rpc method {method} timed out")
         finally:
             with self._lock:
                 self._pending.pop(req_id, None)
@@ -877,8 +900,8 @@ class MoteSubprocessClient:
                     on_approval if on_approval is not None else self._on_approval,
                     on_ask if on_ask is not None else self._on_ask,
                 )
-        if on_event is not None:
-            self._event_callbacks.append(forward)
+            if on_event is not None:
+                self._event_callbacks.append(forward)
         try:
             return self.call(
                 "goal.run",
@@ -886,9 +909,9 @@ class MoteSubprocessClient:
                 timeout=timeout,
             )
         finally:
-            if on_event is not None:
-                self._event_callbacks.remove(forward)
             with self._callback_lock:
+                if on_event is not None and forward in self._event_callbacks:
+                    self._event_callbacks.remove(forward)
                 if on_approval is not None or on_ask is not None:
                     if previous is None:
                         self._session_callbacks.pop(session_id, None)
@@ -941,8 +964,8 @@ class MoteSubprocessClient:
                     on_approval if on_approval is not None else self._on_approval,
                     on_ask if on_ask is not None else self._on_ask,
                 )
-        if on_event is not None:
-            self._event_callbacks.append(forward)
+            if on_event is not None:
+                self._event_callbacks.append(forward)
         try:
             params: dict[str, Any] = {
                 "session_id": session_id,
@@ -953,9 +976,9 @@ class MoteSubprocessClient:
                 params["images"] = images
             return self.call("turn.run", params, timeout=timeout)
         finally:
-            if on_event is not None:
-                self._event_callbacks.remove(forward)
             with self._callback_lock:
+                if on_event is not None and forward in self._event_callbacks:
+                    self._event_callbacks.remove(forward)
                 if on_approval is not None or on_ask is not None:
                     if previous is None:
                         self._session_callbacks.pop(session_id, None)
@@ -1039,8 +1062,8 @@ class MoteSubprocessClient:
     def doctor(self) -> dict[str, Any]:
         return self.call("doctor")
 
-    def audit_list(self, session_id: str = "") -> list[dict[str, Any]]:
-        res = self.call("audit.list", {"session_id": session_id})
+    def audit_list(self, session_id: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        res = self.call("audit.list", {"session_id": session_id, "limit": limit})
         return res.get("audit_events") or []
 
     def close(self) -> None:

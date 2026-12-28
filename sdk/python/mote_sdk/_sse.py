@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from typing import AsyncIterable, AsyncIterator, Iterable, Iterator
+
+from .errors import MoteTimeoutError
 
 
 @dataclass
@@ -14,13 +17,15 @@ class SSEMessage:
     retry: int | None
 
 
-def iter_sse(lines: Iterable[bytes | str]) -> Iterator[SSEMessage]:
+def iter_sse(lines: Iterable[bytes | str], *, deadline: float | None = None) -> Iterator[SSEMessage]:
     """Parse SSE lines into messages, preserving multi-line data and last id."""
     data_lines: list[str] = []
     event_name: str | None = None
     last_id: str | None = None
     retry: int | None = None
     for raw in lines:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise MoteTimeoutError("SSE stream timed out")
         if isinstance(raw, (bytes, bytearray)):
             line = raw.decode("utf-8", errors="replace")
         else:

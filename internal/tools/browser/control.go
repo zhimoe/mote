@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/zhimoe/mote/internal/config"
+	"github.com/zhimoe/mote/internal/security"
+	webtool "github.com/zhimoe/mote/internal/tools/web"
 )
 
 type Status struct {
@@ -65,6 +67,14 @@ func Control(ctx context.Context, cfg config.Config, op, arg string) (Status, er
 			arg = "about:blank"
 		} else if u, err := url.Parse(arg); err != nil || u.User != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" {
 			return status, errors.New("请输入有效的 http 或 https 网址")
+		} else {
+			egress, pErr := security.NewEgressPolicy(web.AllowedDomains, web.DeniedDomains)
+			if pErr != nil {
+				egress = security.DenyAllEgress()
+			}
+			if _, vErr := webtool.ResolveAndValidateURL(ctx, arg, cfg.Permissions.AllowPrivateNet, egress); vErr != nil {
+				return status, vErr
+			}
 		}
 		idle, err := p.use.TryLock()
 		if err != nil {

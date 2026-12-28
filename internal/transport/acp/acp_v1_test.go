@@ -153,15 +153,26 @@ func TestSessionLifecycleConfigAndHistoryReplay(t *testing.T) {
 	var out bytes.Buffer
 	srv := NewServer(rt, nil, &out)
 
-	// Relative cwd and invalid mcpServers rejected with -32602.
+	// Relative cwd, missing command, unadvertised http/sse transport, and broken stdio MCP servers are rejected.
 	srv.handle(t.Context(), rpcFrame{ID: 1, Method: "session/new", Params: map[string]any{"cwd": "relative/path"}})
 	srv.handle(t.Context(), rpcFrame{ID: 2, Method: "session/new", Params: map[string]any{
 		"cwd":        ws,
 		"mcpServers": []any{map[string]any{"name": "bad"}},
 	}})
+	srv.handle(t.Context(), rpcFrame{ID: 21, Method: "session/new", Params: map[string]any{
+		"cwd":        ws,
+		"mcpServers": []any{map[string]any{"name": "remote", "type": "http", "url": "https://example.com/mcp"}},
+	}})
+	srv.handle(t.Context(), rpcFrame{ID: 22, Method: "session/new", Params: map[string]any{
+		"cwd":        ws,
+		"mcpServers": []any{map[string]any{"name": "not-mcp", "command": "/bin/echo"}},
+	}})
 	errFrames := decodeNDJSON(t, out.String())
-	if len(errFrames) != 2 || errFrames[0].Error.Code != errCodeInvalidParams || errFrames[1].Error.Code != errCodeInvalidParams {
-		t.Fatalf("expected -32602 errors, got %+v", errFrames)
+	if len(errFrames) != 4 || errFrames[0].Error == nil || errFrames[0].Error.Code != errCodeInvalidParams ||
+		errFrames[1].Error == nil || errFrames[1].Error.Code != errCodeInvalidParams ||
+		errFrames[2].Error == nil || errFrames[2].Error.Code != errCodeInvalidParams ||
+		errFrames[3].Error == nil {
+		t.Fatalf("expected MCP validation & handshake errors, got %+v", errFrames)
 	}
 	out.Reset()
 
@@ -169,7 +180,7 @@ func TestSessionLifecycleConfigAndHistoryReplay(t *testing.T) {
 	srv.handle(t.Context(), rpcFrame{ID: 3, Method: "session/new", Params: map[string]any{
 		"cwd":        ws,
 		"title":      "Demo Session",
-		"mcpServers": []any{map[string]any{"name": "fs", "command": "/bin/echo"}},
+		"mcpServers": []any{},
 	}})
 	newFrames := decodeNDJSON(t, out.String())
 	if len(newFrames) < 2 {

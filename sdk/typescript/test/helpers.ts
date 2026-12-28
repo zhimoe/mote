@@ -34,10 +34,23 @@ export async function freePort(): Promise<number> {
   });
 }
 
+export interface MockToolCall {
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
+export interface MockChatMessage {
+  role?: string;
+  content?: unknown;
+  tool_calls?: MockToolCall[];
+}
+
 export interface ModelServer {
   url: string;
   close: () => Promise<void>;
-  requests: Array<Record<string, any>>;
+  requests: Array<Record<string, unknown>>;
 }
 
 interface ModelResponseSpec {
@@ -46,18 +59,18 @@ interface ModelResponseSpec {
   finish?: string;
 }
 
-function chooseResponse(body: Record<string, any>): ModelResponseSpec {
+function chooseResponse(body: Record<string, unknown>): ModelResponseSpec {
   if (body.stream === false) {
     return { status: 400 };
   }
-  const messages: Array<Record<string, any>> = Array.isArray(body.messages) ? body.messages : [];
+  const messages: MockChatMessage[] = Array.isArray(body.messages) ? (body.messages as MockChatMessage[]) : [];
   const last = messages[messages.length - 1] ?? {};
   const content = typeof last.content === "string" ? last.content : "";
   const callsAsk = messages.some(
-    (m) => Array.isArray(m.tool_calls) && m.tool_calls.some((c: any) => c?.function?.name === "ask_question"),
+    (m) => Array.isArray(m.tool_calls) && m.tool_calls.some((c) => c?.function?.name === "ask_question"),
   );
   const callsSearch = messages.some(
-    (m) => Array.isArray(m.tool_calls) && m.tool_calls.some((c: any) => c?.function?.name === "tool_search"),
+    (m) => Array.isArray(m.tool_calls) && m.tool_calls.some((c) => c?.function?.name === "tool_search"),
   );
   if (last.role === "user" && content === "fail") {
     return { status: 400 };
@@ -121,14 +134,14 @@ function chooseResponse(body: Record<string, any>): ModelResponseSpec {
 
 /** Minimal OpenAI-compatible streaming endpoint for deterministic SDK tests. */
 export async function createModelServer(): Promise<ModelServer> {
-  const requests: Array<Record<string, any>> = [];
+  const requests: Array<Record<string, unknown>> = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
-      let body: Record<string, any> = {};
+      let body: Record<string, unknown> = {};
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, any>;
+        body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
       } catch {
         body = {};
       }
@@ -203,13 +216,14 @@ export interface RunningServe {
 }
 
 export async function startServe(home: string): Promise<RunningServe> {
-  const port = await freePort();
   const token = randomBytes(24).toString("hex");
   const binary = moteBinary();
   const args = [
     "serve",
     "--port",
-    String(port),
+    "0",
+    "--print-ready",
+    "--exit-on-stdin-close",
     "--workspace",
     home,
     "--files",
@@ -228,42 +242,66 @@ export async function startServe(home: string): Promise<RunningServe> {
   child.stderr.on("data", (chunk: string) => {
     stderr += chunk;
   });
+  child.stdout.setEncoding("utf8");
   let exited = false;
   child.once("exit", () => {
     exited = true;
   });
-  const client = new MoteClient({ baseUrl: `http://127.0.0.1:${port}`, token });
-  const deadline = Date.now() + 10_000;
-  let ready = false;
-  while (Date.now() < deadline) {
-    if (exited) throw new Error(`mote serve exited before ready: ${stderr}`);
-    try {
-      const doctor = await client.doctor();
-      if (doctor.files_enabled) {
-        ready = true;
-        break;
+
+  const baseUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+    let stdoutBuf = "";
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
       }
-    } catch {
-      await new Promise((resolveSleep) => setTimeout(resolveSleep, 50));
-    }
-  }
-  if (!ready) {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // ignore
-    }
-    throw new Error(`mote serve never became ready: ${stderr}`);
-  }
+      rejectUrl(new Error(`mote serve never became ready: ${stderr}`));
+    }, 10_000);
+
+    const onData = (chunk: string) => {
+      stdoutBuf += chunk;
+      const nl = stdoutBuf.indexOf("\n");
+      if (nl === -1) return;
+      const line = stdoutBuf.slice(0, nl).trim();
+      cleanupListeners();
+      try {
+        const parsed = JSON.parse(line) as { type?: string; url?: string };
+        if (parsed.type !== "ready" || !parsed.url) {
+          rejectUrl(new Error(`unexpected ready payload: ${line}`));
+          return;
+        }
+        resolveUrl(parsed.url);
+      } catch (err) {
+        rejectUrl(new Error(`invalid ready JSON ${line}: ${String(err)}`));
+      }
+    };
+    const onExit = () => {
+      cleanupListeners();
+      rejectUrl(new Error(`mote serve exited before ready: ${stderr}`));
+    };
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      child.stdout.off("data", onData);
+      child.off("exit", onExit);
+      // Drain any future stdout output so pipe never blocks.
+      child.stdout.resume();
+    };
+
+    child.stdout.on("data", onData);
+    child.once("exit", onExit);
+  });
+
+  const client = new MoteClient({ baseUrl, token });
   return {
     client,
-    baseUrl: `http://127.0.0.1:${port}`,
+    baseUrl,
     token,
     stderr: () => stderr,
     stop: async () => {
       if (exited) return;
       const done = new Promise<void>((resolveExit) => child.once("exit", () => resolveExit()));
-      child.kill("SIGTERM");
+      child.stdin.end();
       const result = await Promise.race([
         done.then(() => "exited" as const),
         new Promise<"timeout">((resolveTimeout) => setTimeout(() => resolveTimeout("timeout"), 4000)),

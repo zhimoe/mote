@@ -128,8 +128,9 @@ func (m *model) openSettings() {
 		seen[key] = true
 		models = append(models, settingsModelOption{p, mod})
 	}
-	for _, name := range slices.Sorted(maps.Keys(m.rt.Config.Profiles)) {
-		prof := m.rt.Config.Profiles[name]
+	profiles := m.rt.Profiles()
+	for _, name := range slices.Sorted(maps.Keys(profiles)) {
+		prof := profiles[name]
 		add(name, prof.Model)
 		if info, ok := config.ProviderInfo(providerKind(m.rt, name)); ok {
 			for _, modelID := range info.Models {

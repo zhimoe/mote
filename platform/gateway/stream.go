@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/zhimoe/mote/internal/protocol"
 )
 
 func (s *Server) recordInteraction(parent context.Context, wid, sid, userID, id, kind string) error {
@@ -52,21 +54,15 @@ func (s *Server) trackSSEEvent(r *http.Request, wid, sid, userID, eventName, dat
 		eventType = eventName
 	}
 
-	switch eventType {
-	case "approval_required":
+	switch protocol.EventType(eventType) {
+	case protocol.EventApprovalRequired:
 		return s.recordInteraction(r.Context(), wid, sid, userID, ev.Payload.ApprovalID, "approval")
-	case "approval_resolved":
+	case protocol.EventApprovalResolved:
 		s.clearInteraction(r.Context(), wid, ev.Payload.ApprovalID)
-	case "ask_required":
+	case protocol.EventAskRequired:
 		return s.recordInteraction(r.Context(), wid, sid, userID, ev.Payload.AskID, "ask")
-	case "ask_resolved":
+	case protocol.EventAskResolved:
 		s.clearInteraction(r.Context(), wid, ev.Payload.AskID)
-	case "done":
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
-		defer cancel()
-		if err := s.store.DeleteInteractionsBySession(ctx, wid, sid); err != nil {
-			slog.Error("clear session interactions", "workspace_id", wid, "session_id", sid, "error", err)
-		}
 	}
 	return nil
 }

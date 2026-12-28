@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -202,7 +203,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		state.Mode = in.ApprovalMode
 	}
 	if parent := CurrentTurn(ctx); parent != nil {
-		state.Mode = parent.Mode
+		state.Mode = clampPermissionMode(state.Mode, parent.Mode)
 		state.budget = parent.budget
 	} else if shared, ok := ctx.Value(budgetKey{}).(*TurnBudget); ok {
 		state.budget = shared
@@ -257,7 +258,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		}
 	}
 
-	// Append user message to session tree.
+	// Append user message to session tree (scrubbing known secrets before persistence).
 	userMsg := protocol.Message{
 		ID:        userMessageID,
 		ParentID:  sess.HeadEventID,
@@ -268,7 +269,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		Metadata:  in.Metadata,
 		CreatedAt: time.Now().UTC(),
 	}
-	if err := e.store.AppendMessage(turnCtx, userMsg); err != nil {
+	if err := e.store.AppendMessage(turnCtx, e.redactMessageForStore(userMsg)); err != nil {
 		return e.finishTurn(turnCtx, trace, send, err)
 	}
 	headID := userMsg.ID
@@ -306,7 +307,15 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	var continuation []protocol.Message
 	var loopNudge []protocol.Message
 	invalidToolRetries := 0
-	maxTurns := cmp.Or(in.MaxTurns, e.cfg.Agent.MaxTurns, 50)
+	// A zero max_turns means unlimited (matching other agent CLIs): compaction,
+	// loop detection, the turn timeout, and optional cost budget bound the loop.
+	maxTurns := in.MaxTurns
+	if maxTurns == 0 {
+		maxTurns = e.cfg.Agent.MaxTurns
+	}
+	if maxTurns < 0 {
+		maxTurns = 0
+	}
 	var recent [][32]byte
 	errFingerprints := map[string]int{}
 	hotEdits := map[string]int{}
@@ -340,7 +349,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	}
 
 	overflowStage := 0
-	for step := 1; step <= maxTurns; step++ {
+	for step := 1; maxTurns == 0 || step <= maxTurns; step++ {
 		trace.Steps = step
 		if turnCtx.Err() != nil {
 			trace.StopReason = "cancelled"
@@ -552,8 +561,8 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 					overflowStage = 2
 					newHead, cErr := e.compact(turnCtx, sess.ID, send, "overflow")
 					if cErr == nil {
-						recordTransition(step, "overflow_compact_retry", "compacted after context overflow", true)
 						if newHead != "" && newHead != headID {
+							recordTransition(step, "overflow_compact_retry", "compacted after context overflow", true)
 							headID = newHead
 							previousInput = 0
 							tokenScale = 1.0
@@ -638,7 +647,11 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 				continue
 			}
 			validOutput = true
-			send(protocol.EventTextDelta, protocol.TextPayload(resp.Text))
+			outText := resp.Text
+			if e.redactor != nil {
+				outText, _ = e.redactor.RedactString(outText)
+			}
+			send(protocol.EventTextDelta, protocol.TextPayload(outText))
 		}
 		rawStop := cmp.Or(resp.StopReason, "end_turn")
 		truncated := rawStop == "length" || rawStop == "max_tokens"
@@ -659,7 +672,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 				ToolCalls: resp.ToolCalls,
 				CreatedAt: time.Now().UTC(),
 			}
-			if err := e.store.AppendMessage(turnCtx, asstMsg); err != nil {
+			if err := e.store.AppendMessage(turnCtx, e.redactMessageForStore(asstMsg)); err != nil {
 				return e.finishTurn(turnCtx, trace, send, err)
 			}
 			headID = asstMsg.ID
@@ -695,7 +708,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			if sess.AgentProfile != "" && strings.TrimSpace(resp.Text) == "" {
 				return e.finishTurn(turnCtx, trace, send, errors.New("subagent returned an empty report"))
 			}
-			if !state.Exhausted() && turnCtx.Err() == nil && step < maxTurns {
+			if !state.Exhausted() && turnCtx.Err() == nil && (maxTurns == 0 || step < maxTurns) {
 				if pending, pErr := e.PendingSteers(turnCtx, sess.ID); pErr == nil && len(pending) > 0 {
 					recordTransition(step, "steer_continue", "pending steer message queued", false)
 					continue
@@ -783,8 +796,8 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 				switch tr.Name {
 				case "run_command", "bash", "shell":
 					clear(hotEdits)
-				case "edit_file", "write_file":
-					if p, ok := resp.ToolCalls[i].Arguments["path"].(string); ok && strings.TrimSpace(p) != "" {
+				case "edit_file", "write_file", "apply_patch":
+					for _, p := range protocol.ExtractToolPaths(tr.Name, resp.ToolCalls[i].Arguments, true) {
 						hotEdits[p]++
 						if hotEdits[p] >= 5 && !semanticNudgeSent {
 							semanticNudgeSent = true
@@ -815,8 +828,12 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		recordTransition(step, "next_turn", "tool batch completed", false)
 	}
 	if trace.StopReason == "" {
-		trace.StopReason = "max_turns"
-		send(protocol.EventNotice, map[string]any{"message": fmt.Sprintf("Reached maximum turns (%d)", maxTurns)})
+		if maxTurns > 0 {
+			trace.StopReason = "max_turns"
+			send(protocol.EventNotice, map[string]any{"message": fmt.Sprintf("Paused at the configured turn limit (%d steps). Send a message to continue, or set agent.max_turns to 0 for unlimited.", maxTurns)})
+		} else {
+			trace.StopReason = "end_turn"
+		}
 	}
 
 	if e.plugins != nil {
@@ -967,6 +984,52 @@ func errorFingerprint(toolName, command, content string) string {
 		return prefix + "|" + fallback
 	}
 	return ""
+}
+
+func clampPermissionMode(child, parent string) string {
+	rank := func(mode string) int {
+		switch mode {
+		case "plan":
+			return 0
+		case "yolo":
+			return 2
+		default:
+			return 1
+		}
+	}
+	if child == "" {
+		return parent
+	}
+	if parent == "" || rank(child) <= rank(parent) {
+		return child
+	}
+	return parent
+}
+
+func (e *Engine) redactMessageForStore(msg protocol.Message) protocol.Message {
+	if e.redactor == nil {
+		return msg
+	}
+	msg.Content, _ = e.redactor.RedactString(msg.Content)
+	msg.Thinking, _ = e.redactor.RedactString(msg.Thinking)
+	if len(msg.Metadata) > 0 {
+		msg.Metadata = e.redactor.RedactMap(msg.Metadata)
+	}
+	if len(msg.ToolCalls) > 0 {
+		calls := slices.Clone(msg.ToolCalls)
+		for i := range calls {
+			if len(calls[i].Arguments) > 0 {
+				calls[i].Arguments = e.redactor.RedactMap(calls[i].Arguments)
+			}
+		}
+		msg.ToolCalls = calls
+	}
+	if msg.ToolRes != nil {
+		res := *msg.ToolRes
+		res.Content, _ = e.redactor.RedactString(res.Content)
+		msg.ToolRes = &res
+	}
+	return msg
 }
 
 // runtimePromptBlock tells the model which provider, model, and approval/sandbox

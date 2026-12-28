@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -179,7 +180,14 @@ func (r *Runtime) ThinkingLevel(sessionID string) string {
 func (r *Runtime) ModelsCatalog(sessionID string) ModelsReport {
 	r.mu.RLock()
 	cfg := r.Config
-	creds := r.Credentials
+	cfg.Profiles = maps.Clone(r.Config.Profiles)
+	var creds *config.Credentials
+	if r.Credentials != nil {
+		creds = &config.Credentials{
+			DefaultProvider: r.Credentials.DefaultProvider,
+			Providers:       maps.Clone(r.Credentials.Providers),
+		}
+	}
 	r.mu.RUnlock()
 
 	activeProv, activeModel := r.engine.SessionModel(sessionID)
@@ -259,7 +267,7 @@ func (r *Runtime) ListSessionsFiltered(ctx context.Context, limit int, includeSu
 	}
 	out := make([]protocol.Session, 0, len(all))
 	for _, s := range all {
-		if s.Workspace != r.Config.Workspace {
+		if !sameWorkspacePath(s.Workspace, r.Config.Workspace) {
 			continue
 		}
 		if !includeSubagents && strings.TrimSpace(s.AgentProfile) != "" {
@@ -279,7 +287,7 @@ func (r *Runtime) ExportSession(ctx context.Context, sessionID, format string) (
 	if err != nil {
 		return "", err
 	}
-	if sess.Workspace != r.Config.Workspace {
+	if !sameWorkspacePath(sess.Workspace, r.Config.Workspace) {
 		return "", store.ErrNotFound
 	}
 	msgs, err := r.Store.ListBranch(ctx, sessionID, "")

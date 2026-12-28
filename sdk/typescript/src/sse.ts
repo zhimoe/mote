@@ -74,12 +74,28 @@ export async function* parseSSE(stream: ReadableStream<Uint8Array>, signal?: Abo
     return undefined;
   };
 
+  const abortError = (): unknown => signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+  const onAbort = () => {
+    void reader.cancel(abortError()).catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      reader.releaseLock();
+      throw abortError();
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+
   try {
     while (true) {
       if (signal?.aborted) {
-        throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+        throw abortError();
       }
       const { value, done } = await reader.read();
+      if (signal?.aborted) {
+        throw abortError();
+      }
       if (done) {
         buffer += decoder.decode();
         break;
@@ -107,6 +123,7 @@ export async function* parseSSE(stream: ReadableStream<Uint8Array>, signal?: Abo
       yield trailing;
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     try {
       await reader.cancel();
     } catch {

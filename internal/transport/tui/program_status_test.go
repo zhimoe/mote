@@ -67,6 +67,9 @@ func TestProgramStatusTurnMapping(t *testing.T) {
 	if got := programStatusForTurn("max_turns", nil); got != psTurnLimit {
 		t.Fatalf("max_turns = %v", got)
 	}
+	if got := programStatusTable[psTurnLimit]; got.state != "idle" || got.message == "" {
+		t.Fatalf("turn limit status = %+v, want non-error idle pause", got)
+	}
 	if got := programStatusForTurn("cost_limit", nil); got != psBudgetLimit {
 		t.Fatalf("cost_limit = %v", got)
 	}

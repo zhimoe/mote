@@ -204,7 +204,7 @@ type AgentConfig struct {
 	ShellSnapshots bool     `json:"shell_snapshots,omitzero"`
 	OpenAPIFiles   []string `json:"openapi_files,omitempty"`
 
-	MaxTurns               int     `json:"max_turns,omitzero"`
+	MaxTurns               int     `json:"max_turns,omitzero"` // 0 = unlimited (default); positive caps model steps per turn
 	TurnTimeoutSec         int     `json:"turn_timeout_sec,omitzero"`
 	MaxCostUSD             float64 `json:"max_cost_usd,omitzero"`
 	CompactThreshold       int     `json:"compact_threshold,omitzero"`
@@ -418,13 +418,17 @@ func Default() Config {
 		}
 	}
 	return Config{
+		Files: FileLimits{
+			MaxUploadBytes:      8 << 20,
+			MaxSessionArtifacts: 32,
+		},
 		DefaultProvider: ProviderDeepSeek,
 		Workspace:       ".",
 		DataDir:         dataDir,
 		SessionDB:       filepath.Join(dataDir, "mote.db"),
 		Profiles:        profiles,
 		Agent: AgentConfig{
-			MaxTurns:               50,
+			MaxTurns:               0,
 			TurnTimeoutSec:         600,
 			CompactThreshold:       100000,
 			CompactMaxTokens:       8192,
@@ -716,7 +720,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid agent.max_parallel_tools %d: must be >= 0", c.Agent.MaxParallelTools)
 	}
 	if c.Agent.MaxTurns < 0 {
-		return fmt.Errorf("invalid agent.max_turns %d: must be >= 0", c.Agent.MaxTurns)
+		return fmt.Errorf("invalid agent.max_turns %d: must be >= 0 (0 = unlimited)", c.Agent.MaxTurns)
 	}
 	if c.Agent.TurnTimeoutSec < 0 {
 		return fmt.Errorf("invalid agent.turn_timeout_sec %d: must be >= 0", c.Agent.TurnTimeoutSec)

@@ -29,44 +29,33 @@ const (
 // ErrSessionBusy is returned when a second turn starts concurrently on a busy session.
 var ErrSessionBusy = runtime.ErrSessionBusy
 
-// Event is a streaming agent event.
 type Event = protocol.Event
-
-// EventType identifies a streaming event category.
 type EventType = protocol.EventType
 
-// TurnTrace captures metrics and tool executions for a turn.
 type TurnTrace = protocol.TurnTrace
-
-// ToolTrace captures metrics for a single tool invocation.
+type TurnTransition = protocol.TurnTransition
 type ToolTrace = protocol.ToolTrace
-
-// ToolCall represents a model-requested tool invocation.
 type ToolCall = protocol.ToolCall
-
-// ToolSpec describes a tool schema exposed to a model provider.
 type ToolSpec = protocol.ToolSpec
-
-// Message represents a conversation item in a session.
 type Message = protocol.Message
-
-// Role identifies a chat participant.
 type Role = protocol.Role
-
-// Usage tracks token and cost accounting.
 type Usage = protocol.Usage
+type PlanItem = protocol.PlanItem
+type SessionSettings = protocol.SessionSettings
+type PermissionProvenance = protocol.PermissionProvenance
 
-// ApprovalHook handles interactive or programmatic tool approval.
 type ApprovalHook = protocol.ApprovalHook
-
-// ApprovalHookFunc adapts a function to ApprovalHook.
 type ApprovalHookFunc = protocol.ApprovalHookFunc
-
-// ApprovalRequest describes a tool call awaiting approval.
 type ApprovalRequest = protocol.ApprovalRequest
-
-// ApprovalDecision is the outcome of an approval request.
 type ApprovalDecision = protocol.ApprovalDecision
+
+type AskHook = protocol.AskHook
+type AskHookFunc = protocol.AskHookFunc
+type AskRequest = protocol.AskRequest
+type AskResponse = protocol.AskResponse
+type AskQuestion = protocol.AskQuestion
+type AskOption = protocol.AskOption
+type AskAnswer = protocol.AskAnswer
 
 // ModelDelta represents a single streaming increment from a custom Provider.
 type ModelDelta struct {
@@ -141,6 +130,9 @@ func (f *FuncTool) Execute(ctx context.Context, args map[string]any) (string, er
 	if f.OutputFn != nil {
 		out, err := f.OutputFn(ctx, args)
 		return out.Text, err
+	}
+	if f.ExecuteFn == nil {
+		return "", fmt.Errorf("tool %q has no ExecuteFn or OutputFn configured", f.ToolName)
 	}
 	return f.ExecuteFn(ctx, args)
 }
@@ -269,6 +261,9 @@ func (a *Agent) RegisterTool(t Tool) error {
 	if t == nil {
 		return fmt.Errorf("nil tool")
 	}
+	if ft, ok := t.(*FuncTool); ok && ft != nil && ft.ExecuteFn == nil && ft.OutputFn == nil {
+		return fmt.Errorf("tool %q requires ExecuteFn or OutputFn", ft.ToolName)
+	}
 	return a.rt.Registry.Register(toolAdapter{inner: t})
 }
 
@@ -301,25 +296,19 @@ func (a *Agent) RunStructuredWithImages(ctx context.Context, sessionID, prompt, 
 	return a.rt.RunTurn(ctx, runtime.TurnInput{SessionID: sessionID, Prompt: prompt, Images: images, OutputSchema: schema, ApprovalHook: approval}, emit)
 }
 
-// Steer injects a mid-turn instruction into an active session.
 func (a *Agent) Steer(sessionID, instruction string) {
 	a.rt.Steer(sessionID, instruction)
 }
 
-// Cancel aborts an active turn in sessionID.
 func (a *Agent) Cancel(sessionID string) bool {
 	return a.rt.Cancel(sessionID)
 }
 
-// Close shuts down the agent runtime and all child processes.
 func (a *Agent) Close() error {
 	return a.rt.Close()
 }
 
-// Session identifies a persisted conversation.
 type Session = protocol.Session
-
-// Artifact describes a session upload or a published tool output.
 type Artifact = protocol.Artifact
 
 func (a *Agent) CreateSession(ctx context.Context, title string) (Session, error) {
@@ -373,6 +362,9 @@ func (a *Agent) Compact(ctx context.Context, id string) (string, error) {
 }
 
 type DoctorReport = runtime.DoctorReport
+type SandboxStatus = runtime.SandboxStatus
+type FileLimits = runtime.FileLimits
+type PluginInfo = runtime.PluginInfo
 type MCPServerStatus = mcp.ServerStatus
 
 func (a *Agent) Doctor() DoctorReport         { return a.rt.Doctor() }
@@ -381,9 +373,20 @@ func (a *Agent) MCPStatus() []MCPServerStatus { return a.rt.MCP.Status() }
 // GoalSpec configures a bounded multi-turn task.
 type GoalSpec = runtime.GoalSpec
 type GoalState = runtime.GoalState
+type GoalStatus = runtime.GoalStatus
+
+const (
+	GoalRunning        = runtime.GoalRunning
+	GoalCompleted      = runtime.GoalCompleted
+	GoalBlocked        = runtime.GoalBlocked
+	GoalCancelled      = runtime.GoalCancelled
+	GoalBudgetExceeded = runtime.GoalBudgetExceeded
+	GoalMaxCycles      = runtime.GoalMaxCycles
+	GoalInterrupted    = runtime.GoalInterrupted
+)
 
 func (a *Agent) RunGoal(ctx context.Context, spec GoalSpec, emit func(Event)) (GoalState, error) {
 	return a.rt.RunGoal(ctx, spec, emit)
 }
-func (a *Agent) GoalStatus(id string) (GoalState, bool) { return a.rt.GoalStatus(id) }
-func (a *Agent) StopGoal(id string) bool                { return a.rt.StopGoal(id) }
+func (a *Agent) GoalStatus(sessionID string) (GoalState, bool) { return a.rt.GoalStatus(sessionID) }
+func (a *Agent) StopGoal(sessionID string) bool                { return a.rt.StopGoal(sessionID) }

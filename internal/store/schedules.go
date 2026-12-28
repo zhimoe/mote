@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 )
@@ -10,8 +11,14 @@ func (s *SQLiteStore) SaveGoal(ctx context.Context, sid string, data []byte) err
 	if err := s.checkOwner(ctx, sid); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, "INSERT INTO goal_states(session_id,state) SELECT id,? FROM sessions WHERE id=? ON CONFLICT(session_id) DO UPDATE SET state=excluded.state", data, sid)
-	return err
+	res, err := s.db.ExecContext(ctx, "INSERT INTO goal_states(session_id,state) SELECT id,? FROM sessions WHERE id=? ON CONFLICT(session_id) DO UPDATE SET state=excluded.state", data, sid)
+	if err != nil {
+		return err
+	}
+	if n, rErr := res.RowsAffected(); rErr == nil && n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 func (s *SQLiteStore) ReadGoal(ctx context.Context, sid string) ([]byte, error) {
 	if err := s.checkOwner(ctx, sid); err != nil {
@@ -19,6 +26,9 @@ func (s *SQLiteStore) ReadGoal(ctx context.Context, sid string) ([]byte, error) 
 	}
 	var data []byte
 	err := s.db.QueryRowContext(ctx, "SELECT state FROM goal_states WHERE session_id=?", sid).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	return data, err
 }
 

@@ -27,6 +27,7 @@ type MemoryStore struct {
 	followUps map[string][]protocol.QueuedPrompt
 	steers    map[string][]protocol.QueuedPrompt
 	revisions map[string]int64
+	goals     map[string][]byte
 
 	replacements map[string]map[string]ContextReplacement
 }
@@ -44,6 +45,7 @@ func NewMemory() *MemoryStore {
 		followUps: make(map[string][]protocol.QueuedPrompt),
 		steers:    make(map[string][]protocol.QueuedPrompt),
 		revisions: make(map[string]int64),
+		goals:     make(map[string][]byte),
 	}
 }
 
@@ -120,7 +122,7 @@ func (m *MemoryStore) UpdateSessionMode(_ context.Context, workspace, id, mode s
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, ok := m.sessions[id]
-	if !ok || s.Workspace != workspace {
+	if !ok || !sameWorkspace(s.Workspace, workspace) {
 		return ErrNotFound
 	}
 	s.PermissionMode = mode
@@ -133,7 +135,7 @@ func (m *MemoryStore) UpdateSessionSettings(_ context.Context, workspace, id, pr
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, ok := m.sessions[id]
-	if !ok || s.Workspace != workspace {
+	if !ok || !sameWorkspace(s.Workspace, workspace) {
 		return ErrNotFound
 	}
 	s.Provider = provider
@@ -147,6 +149,15 @@ func (m *MemoryStore) UpdateSessionSettings(_ context.Context, workspace, id, pr
 func (m *MemoryStore) DeleteSession(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	candidates := make(map[string]bool)
+	for _, sn := range m.snapshots[id] {
+		if sn.BeforeHash != "" {
+			candidates[sn.BeforeHash] = true
+		}
+		if sn.AfterHash != "" {
+			candidates[sn.AfterHash] = true
+		}
+	}
 	delete(m.sessions, id)
 	for _, mid := range m.sessMsgs[id] {
 		delete(m.messages, mid)
@@ -160,21 +171,24 @@ func (m *MemoryStore) DeleteSession(_ context.Context, id string) error {
 	delete(m.followUps, id)
 	delete(m.steers, id)
 	delete(m.revisions, id)
+	delete(m.goals, id)
 	delete(m.replacements, id)
-	referenced := map[string]bool{}
-	for _, snaps := range m.snapshots {
-		for _, sn := range snaps {
-			if sn.BeforeHash != "" {
-				referenced[sn.BeforeHash] = true
-			}
-			if sn.AfterHash != "" {
-				referenced[sn.AfterHash] = true
+	if len(candidates) > 0 {
+		referenced := map[string]bool{}
+		for _, snaps := range m.snapshots {
+			for _, sn := range snaps {
+				if sn.BeforeHash != "" {
+					referenced[sn.BeforeHash] = true
+				}
+				if sn.AfterHash != "" {
+					referenced[sn.AfterHash] = true
+				}
 			}
 		}
-	}
-	for h := range m.blobs {
-		if !referenced[h] {
-			delete(m.blobs, h)
+		for h := range candidates {
+			if !referenced[h] {
+				delete(m.blobs, h)
+			}
 		}
 	}
 	return nil
@@ -330,15 +344,50 @@ func (m *MemoryStore) GetBlob(_ context.Context, hash string) ([]byte, error) {
 }
 
 func (m *MemoryStore) SaveFileSnapshot(ctx context.Context, snaps ...protocol.FileSnapshot) error {
+	return m.SaveFileSnapshotsWithBlobs(ctx, nil, snaps...)
+}
+
+func (m *MemoryStore) SaveFileSnapshotsWithBlobs(ctx context.Context, blobs map[string][]byte, snaps ...protocol.FileSnapshot) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	for h, data := range blobs {
+		if _, exists := m.blobs[h]; !exists {
+			m.blobs[h] = slices.Clone(data)
+		}
+	}
 	for _, snap := range snaps {
 		m.snapshots[snap.SessionID] = append(m.snapshots[snap.SessionID], snap)
 	}
 	return nil
+}
+
+func (m *MemoryStore) SaveGoal(_ context.Context, sid string, data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.sessions[sid]; !ok {
+		return ErrNotFound
+	}
+	if m.goals == nil {
+		m.goals = make(map[string][]byte)
+	}
+	m.goals[sid] = slices.Clone(data)
+	return nil
+}
+
+func (m *MemoryStore) ReadGoal(_ context.Context, sid string) ([]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.sessions[sid]; !ok {
+		return nil, ErrNotFound
+	}
+	data, ok := m.goals[sid]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return slices.Clone(data), nil
 }
 
 func (m *MemoryStore) FinishSnapshots(_ context.Context, sid string, ids []string, applied bool) error {

@@ -78,8 +78,8 @@ export class MoteStreamError extends MoteError {
 
 /** A request exceeded its configured timeout. */
 export class MoteTimeoutError extends MoteError {
-  constructor(message: string) {
-    super(message, { code: "timeout" });
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, { code: "timeout", cause: options?.cause });
     this.name = "MoteTimeoutError";
   }
 }

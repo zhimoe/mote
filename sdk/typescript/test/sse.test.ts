@@ -57,9 +57,28 @@ void test("flushes a trailing frame without a final blank line", async () => {
 });
 
 void test("stops when the abort signal fires", async () => {
-  const controller = new AbortController();
-  controller.abort(new Error("stop"));
+  // 1. Pre-aborted signal rejects immediately.
+  const preAborted = new AbortController();
+  preAborted.abort(new Error("pre-stop"));
   await assert.rejects(async () => {
-    await collect(streamFrom([new TextEncoder().encode("data: x\n\n")]), controller.signal);
-  }, /stop/);
+    await collect(streamFrom([new TextEncoder().encode("data: x\n\n")]), preAborted.signal);
+  }, /pre-stop/);
+
+  // 2. In-flight abort while awaiting reader.read() on an open idle stream must wake up and reject.
+  const inFlight = new AbortController();
+  const openStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("data: first\n\n"));
+      // Intentionally keep stream open so second reader.read() suspends.
+    },
+  });
+  const seen: SSEMessage[] = [];
+  await assert.rejects(async () => {
+    for await (const msg of parseSSE(openStream, inFlight.signal)) {
+      seen.push(msg);
+      setTimeout(() => inFlight.abort(new Error("in-flight-stop")), 10);
+    }
+  }, /in-flight-stop/);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]?.data, "first");
 });

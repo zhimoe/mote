@@ -425,19 +425,30 @@ class AsyncMoteHTTPClient:
             str(cursor),
             reconnect=reconnect and terminal_run is None,
         )
-        try:
+
+        async def _consume_stream() -> bool:
+            nonlocal done_seen
             if terminal_run is not None:
                 try:
                     first = await asyncio.wait_for(anext(gen), 0.5)
                 except (asyncio.TimeoutError, TimeoutError, StopAsyncIteration):
-                    await gen.aclose()
-                    return await self._collect_terminal(session_id, turn_id, terminal_run)
+                    return False
                 done_seen = await handle(first)
             if not done_seen:
                 async for event in gen:
                     if await handle(event):
                         done_seen = True
                         break
+            return True
+
+        try:
+            if timeout is not None and terminal_run is None:
+                consumed = await asyncio.wait_for(_consume_stream(), timeout)
+            else:
+                consumed = await _consume_stream()
+            if not consumed and terminal_run is not None:
+                await gen.aclose()
+                return await self._collect_terminal(session_id, turn_id, terminal_run)
         except asyncio.CancelledError:
             try:
                 await asyncio.shield(self.cancel(session_id))
@@ -505,7 +516,10 @@ class AsyncMoteHTTPClient:
             history = None
         if isinstance(history, dict):
             for message in reversed(history.get("messages") or []):
-                if message.get("role") == "assistant" and message.get("content"):
+                role = message.get("role")
+                if role == "user" and message.get("kind", "") != "steer":
+                    break
+                if role == "assistant" and message.get("content"):
                     text = str(message.get("content", ""))
                     thinking = str(message.get("thinking", "") or "")
                     break

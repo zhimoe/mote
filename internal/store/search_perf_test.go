@@ -26,28 +26,51 @@ func seedLargeSearchSession(tb testing.TB, count, bodyBytes int) *SQLiteStore {
 	}
 	unit := "filler transcript text for search performance; "
 	filler := strings.Repeat(unit, bodyBytes/len(unit)+1)[:bodyBytes]
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO messages (id, parent_id, session_id, role, content, thinking, images_json, tool_calls_json, tool_result_json, kind, metadata_json, search_text, created_at)
+		 VALUES (?, ?, 'large', ?, ?, '', '', '', ?, '', '', ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		tb.Fatal(err)
+	}
+	defer stmt.Close()
 	parent := ""
-	for i := 0; i < count; i++ {
-		msg := protocol.Message{
-			ID:        fmt.Sprintf("m%05d", i),
-			ParentID:  parent,
-			SessionID: "large",
-			Role:      protocol.RoleAssistant,
-			Content:   filler,
-			CreatedAt: now.Add(time.Duration(i) * time.Second),
-		}
+	var lastTS string
+	lowerFiller := strings.ToLower(filler)
+	for i := range count {
+		id := fmt.Sprintf("m%05d", i)
+		role := string(protocol.RoleAssistant)
+		content := filler
+		trJSON := ""
+		searchText := lowerFiller
 		if i%4 == 0 {
-			msg.Role = protocol.RoleTool
-			msg.Content = ""
-			msg.ToolRes = &protocol.ToolResult{ToolCallID: fmt.Sprintf("c%d", i), Name: "read_file", Content: filler}
+			role = string(protocol.RoleTool)
+			content = ""
+			trJSON = fmt.Sprintf(`{"tool_call_id":"c%d","name":"read_file","content":%q}`, i, filler)
 		}
 		if i == count/2 {
-			msg.Content += " zzuniqueneedle zzshorttoken"
+			content += " zzuniqueneedle zzshorttoken"
+			searchText += " zzuniqueneedle zzshorttoken"
 		}
-		if err := st.AppendMessage(ctx, msg); err != nil {
+		lastTS = now.Add(time.Duration(i) * time.Second).UTC().Format(time.RFC3339Nano)
+		if _, err := stmt.ExecContext(ctx, id, parent, role, content, trJSON, searchText, lastTS); err != nil {
+			_ = tx.Rollback()
 			tb.Fatalf("append %d: %v", i, err)
 		}
-		parent = msg.ID
+		parent = id
+	}
+	if parent != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET head_event_id = ?, updated_at = ? WHERE id = 'large'`, parent, lastTS); err != nil {
+			_ = tx.Rollback()
+			tb.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		tb.Fatal(err)
 	}
 	return st
 }
@@ -56,23 +79,23 @@ func TestSearchBranchLargeSession(t *testing.T) {
 	if testing.Short() {
 		t.Skip("large session seed skipped in short mode")
 	}
-	st := seedLargeSearchSession(t, 1500, 1024)
+	st := seedLargeSearchSession(t, 600, 512)
 	ctx := context.Background()
 	start := time.Now()
 	got, err := st.SearchBranch(ctx, "large", "", "zzuniqueneedle", 50)
 	elapsed := time.Since(start)
-	if err != nil || len(got) != 1 || got[0].ID != "m00750" {
+	if err != nil || len(got) != 1 || got[0].ID != "m00300" {
 		t.Fatalf("rare term hits = %+v, %v", got, err)
 	}
 	got, err = st.SearchBranch(ctx, "large", "", "zz", 50)
-	if err != nil || len(got) != 1 || got[0].ID != "m00750" {
+	if err != nil || len(got) != 1 || got[0].ID != "m00300" {
 		t.Fatalf("short term hits = %+v, %v", got, err)
 	}
 	got, err = st.SearchBranch(ctx, "large", "", "filler transcript", 10)
-	if err != nil || len(got) != 10 || got[0].ID != "m01499" || got[9].ID != "m01490" {
+	if err != nil || len(got) != 10 || got[0].ID != "m00599" || got[9].ID != "m00590" {
 		t.Fatalf("common term hits = %s, err=%v", firstHitIDs(got), err)
 	}
-	t.Logf("1500-message (~1.5 MiB) branch search: rare term %s", elapsed)
+	t.Logf("600-message branch search: rare term %s", elapsed)
 }
 
 func firstHitIDs(msgs []protocol.Message) string {

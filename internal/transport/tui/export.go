@@ -10,8 +10,41 @@ import (
 	"time"
 
 	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/workspace"
 )
+
+func redactExportMessages(red *security.Redactor, msgs []protocol.Message) []protocol.Message {
+	out := make([]protocol.Message, len(msgs))
+	for i, msg := range msgs {
+		msg.Images = nil
+		if red != nil {
+			msg.Content, _ = red.RedactString(msg.Content)
+			msg.Thinking, _ = red.RedactString(msg.Thinking)
+			if len(msg.Metadata) > 0 {
+				msg.Metadata = red.RedactMap(msg.Metadata)
+			}
+			if len(msg.ToolCalls) > 0 {
+				calls := make([]protocol.ToolCall, len(msg.ToolCalls))
+				copy(calls, msg.ToolCalls)
+				for j := range calls {
+					calls[j].Arguments = red.RedactMap(calls[j].Arguments)
+				}
+				msg.ToolCalls = calls
+			}
+		}
+		if msg.ToolRes != nil {
+			cp := *msg.ToolRes
+			cp.Images = nil
+			if red != nil {
+				cp.Content, _ = red.RedactString(cp.Content)
+			}
+			msg.ToolRes = &cp
+		}
+		out[i] = msg
+	}
+	return out
+}
 
 func (m *model) cmdExport(arg string) {
 	if m.busy || m.asyncOp != "" {
@@ -23,11 +56,15 @@ func (m *model) cmdExport(arg string) {
 		m.appendError(err.Error())
 		return
 	}
+	if m.rt.Redactor != nil {
+		sess.Title, _ = m.rt.Redactor.RedactString(sess.Title)
+	}
 	msgs, err := m.rt.Store.ListBranch(m.ctx, m.sessionID, "")
 	if err != nil {
 		m.appendError(err.Error())
 		return
 	}
+	msgs = redactExportMessages(m.rt.Redactor, msgs)
 	path := strings.TrimSpace(arg)
 	if path == "" {
 		path = fmt.Sprintf("mote-session-%s.md", shortID(m.sessionID))

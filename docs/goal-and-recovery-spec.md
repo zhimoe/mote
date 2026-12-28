@@ -12,12 +12,12 @@ Mote 2.4.2 的单轮恢复机制包括以下能力。
 - KV-Cache 友好的批量工具输出裁剪（`pruneToolResults`）与 7 段结构化非破坏性压缩（`compact`），带最近活跃文件快照回填与 `CompactMaxFailures = 3` 熔断；
 - `tokenScale` EMA 动态估算校准与 `trace.Transitions` 状态转移记录。
 
-但在 **超长程无人值守重构 / 过夜任务** 场景下，仍有 5 个关键缺口：
-1. **缺少外层目标验收闭环（`/goal`）**：单轮 `RunTurn` 默认 50 步 / 10 分钟硬超时；模型一旦停止调用工具即结束，即便 `update_plan` 仍有未完成步骤或测试未通过。
-2. **413 上下文溢出恢复只有 1 级**：目前 413 直接调用一次 LLM `compact()`；当上下文已经超大或摘要请求自身也 413 时会直接失败。
-3. **缺少语义级死循环 / 振荡检测**：当前循环检测仅哈希“完全一致的工具名 + 参数 + 结果连续 4 次”；修改同一文件导致同一测试反复失败的 A→B→A→B 振荡会完全绕过。
-4. **工具参数截断恢复不充分**：`write_file` / `edit_file` 大参数撞到 `max_tokens` 时仅走通用 JSON 解码重试，不会引导模型拆分写入；且 `MaxOutputTokensBoost` 默认为 `0` 未开启。
-5. **多轮压缩后的目标漂移**：连续压缩 3–5 次后，LLM 摘要可能丢失最初约束与验证标准，缺少永不被压缩覆盖的目标账本（Goal Ledger）。
+针对 **超长程无人值守重构 / 过夜任务** 场景的 5 类核心挑战，本规范定义并落地以下闭环机制：
+1. **外层目标验收闭环（`/goal`）**：单轮模型停止调用工具并不代表长程任务完成；由 `GoalRunner` 驱动多轮推进与独立 `VerifyCommand` 验收。
+2. **413 上下文溢出 3 级降压**：避免单次 `compact()` 在超大上下文或摘要请求自身超限时直接失败，按零成本裁剪 → 标准压缩 → 折半预算兜底递进恢复。
+3. **语义级死循环 / 振荡检测**：在“工具名 + 参数 + 结果连续 4 次完全一致”精确哈希之上，拦截同一错误指纹反复出现与热文件无进展反复编辑的 A→B→A→B 振荡。
+4. **工具参数截断恢复与输出扩容**：`write_file` / `edit_file` 大参数触发输出上限截断时自动启用 `MaxOutputTokensBoost`（默认 `8192`）并引导模型拆分为小块增量编辑。
+5. **抗压缩目标账本（Goal Ledger）**：跨多轮自动压缩持久保留原始约束、里程碑与死胡同记录，每次压缩后作为 `[Active Goal Ledger]` 重注上下文防止目标漂移。
 
 ---
 
@@ -66,7 +66,7 @@ type GoalSpec struct {
     Goal            string   // 用户原始目标（永不压缩失真）
     VerifyCommand   string   // 可选：验收命令，如 "go test ./..."
     MaxCycles       int      // 默认 8，上限 30
-    MaxStepsPerTurn int      // 默认 max(MaxTurns, 120)
+    MaxStepsPerTurn int      // 默认 120；agent.max_turns 为正数时取 max(MaxTurns, 120)
     MaxCostUSD      float64  // 可选：目标总费用预算（<=0 沿用全局配置）
     NoProgressLimit int      // 连续无进展熔断次数，默认 2
     ApprovalMode    string   // 可选：默认沿用当前会话模式

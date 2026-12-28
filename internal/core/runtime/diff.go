@@ -3,21 +3,18 @@ package runtime
 import (
 	"bytes"
 	"context"
-	goruntime "runtime"
 	"strings"
 
 	"github.com/zhimoe/mote/internal/diff"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/store"
+	"github.com/zhimoe/mote/internal/workspace"
 )
 
 const defaultMaxDiffPreviewBytes = 256 << 10
 
 func sameWorkspacePath(a, b string) bool {
-	if goruntime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
+	return workspace.SamePath(a, b)
 }
 
 // SessionChanges returns finalized file snapshots for a session in the current workspace.

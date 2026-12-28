@@ -253,8 +253,8 @@ func buildBanner(rt *runtime.Runtime, sessionID string, width int) []string {
 	out = append(out, "")
 
 	prov, model := rt.SessionModel(sessionID)
-	prof := rt.Config.Profiles[prov]
-	keyOK := prof.Keyless() || rt.Config.ResolveAPIKey(rt.Credentials, prov) != ""
+	prof, _ := rt.Profile(prov)
+	keyOK := rt.ProviderKeyConfigured(prov)
 	modelText := prov + "/" + model
 	if prof.ReasoningEffort != "" && prof.ReasoningEffort != "off" {
 		modelText += ":" + prof.ReasoningEffort
@@ -1969,7 +1969,7 @@ func profileThinking(prof config.ProviderProfile) string {
 }
 
 func providerKind(rt *runtime.Runtime, provider string) config.ProviderType {
-	if prof, ok := rt.Config.Profiles[provider]; ok && prof.Provider != "" {
+	if prof, ok := rt.Profile(provider); ok && prof.Provider != "" {
 		return prof.Provider
 	}
 	return config.ProviderType(provider)

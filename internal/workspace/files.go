@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"uuid"
 )
 
@@ -27,6 +29,14 @@ type Change struct {
 // Journal must persist the entire intent before invoking apply, including both
 // sides of a move. A pending intent is recoverable from the two image hashes.
 type Journal func(context.Context, []Change, func() error) error
+
+// SamePath compares two workspace root paths, folding ASCII/Unicode case on Windows.
+func SamePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
 
 func Relative(root, name string) (string, error) {
 	if filepath.IsAbs(name) {

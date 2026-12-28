@@ -20,12 +20,12 @@
 
 | 维度 | Claude Code | Codex CLI | Agy | Mote 当前 | Ris 当前 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **思考块** | 独立折叠块，支持 `Ctrl+O` 切 transcript | 折叠思考摘要 | `Thought for Xs, <工具活动摘要>` | `✧/✦ Thought for Xs, <活动摘要> · <预览>`（已更新） | `✻ Thinking · Xs · <预览>`（全局 `Ctrl+T`） |
-| **工具分组** | 两层机制：`CollapsedReadSearchGroup`（跨消息）+ `GroupedToolUse`（同批次并行）；区分进行态现在分词与完成态过去式 | 强语义动词块：`Exploring`/`Explored`、`Ran`、`Edited`；支持 `collapse_turn_details` | 默认折叠工具组，`Ctrl+O` 展开 | 仅 3 类合并（Explore / Command / Edit），其余全落单行 `toolOther` | 3 类合并 + `Other`（≥2 条粗暴合并成 `Ran N tools`） |
-| **元工具处理** | `ToolSearch` / `Snip` 静默吸收（`isAbsorbedSilently`），不打断分组 | 计划/元工具独立投影 | 独立任务/产物视图 | `update_plan` 隐藏，但 `tool_search` 会打断分组 | `update_plan` / `mcp_search_tools` 会打断或进 `Other` |
-| **Web / Git / MCP** | Git 提交/Push/PR 提炼至行首；MCP 按 server 名聚合（`Queried github 3 times`）；Web 独立清晰文案 | MCP/Shell 统一折叠展开 | 专用工具摘要与审批 | 全部掉进 `toolOther`（如 `✓ web_fetch · ...` 逐条刷屏） | `ToolPresentation` 有 `Fetch`/`Mcp`，但分组层未识别 |
-| **并行工具** | 同批次自动聚合并显示活跃 hint；长 Bash ≥2s 显示 `(elapsed · N lines)`；单调计数防抖 | 并行读锁执行，统一归入 `Exploring` | 并发执行，状态聚合 | 无并发批次概念；耗时为各调用累加值 | 无并发批次概念；耗时为各调用累加值 |
-| **Subagents** | 同批次并行子代理自动渲染为树形块（`├─`/`└─` + `⎿` 最新动作 + `N tool uses · Xk tokens`）；单子代理折叠保留最近 3 条 | 一等协作动词（`Spawned`/`Waited for`）+ 侧栏/工作区切换 + `/agents` 总览 + 来源审批跳转 | 主时间线折叠为单块 + `/agents` 面板 + `Alt+J` / `Ctrl+K` 快捷跳转审批 | `spawn_agent`/`wait_agent` 为普通单行工具；状态栏有 `N sub` / `N agent?`；有 `/agents` | `task` 具备 `progress` 回传，但多个并行 `task` 会被 `Other` 合并成 `Ran 2 tools` 导致标题与进度丢失 |
+| **思考块** | 独立折叠块，支持 `Ctrl+O` 切 transcript | 折叠思考摘要 | `Thought for Xs, <工具活动摘要>` | `✧/✦ Thought for Xs, <活动摘要> · <预览>` | `✻ Thinking · Xs · <预览>`（全局 `Ctrl+T`） |
+| **工具分组** | 两层机制：`CollapsedReadSearchGroup`（跨消息）+ `GroupedToolUse`（同批次并行）；区分进行态现在分词与完成态过去式 | 强语义动词块：`Exploring`/`Explored`、`Ran`、`Edited`；支持 `collapse_turn_details` | 默认折叠工具组，`Ctrl+O` 展开 | 9 类 `ToolKind → toolCategory` 聚合（Explore / Edit / Command / Web / Git / Mcp / Agent / Standalone / SilentMeta） | 3 类合并 + `Other`（≥2 条粗暴合并成 `Ran N tools`） |
+| **元工具处理** | `ToolSearch` / `Snip` 静默吸收（`isAbsorbedSilently`），不打断分组 | 计划/元工具独立投影 | 独立任务/产物视图 | `update_plan` 与成功的 `tool_search` 归入 `SilentMeta` 穿越分组 | `update_plan` / `mcp_search_tools` 会打断或进 `Other` |
+| **Web / Git / MCP** | Git 提交/Push/PR 提炼至行首；MCP 按 server 名聚合（`Queried github 3 times`）；Web 独立清晰文案 | MCP/Shell 统一折叠展开 | 专用工具摘要与审批 | Web / Git / MCP 各自独立聚合桶与摘要文案 | `ToolPresentation` 有 `Fetch`/`Mcp`，但分组层未识别 |
+| **并行工具** | 同批次自动聚合并显示活跃 hint；长 Bash ≥2s 显示 `(elapsed · N lines)`；单调计数防抖 | 并行读锁执行，统一归入 `Exploring` | 并发执行，状态聚合 | 按 `batchID` 追踪并行进度 `(done/total)` 与墙钟区间耗时 | 无并发批次概念；耗时为各调用累加值 |
+| **Subagents** | 同批次并行子代理自动渲染为树形块（`├─`/`└─` + `⎿` 最新动作 + `N tool uses · Xk tokens`）；单子代理折叠保留最近 3 条 | 一等协作动词（`Spawned`/`Waited for`）+ 侧栏/工作区切换 + `/agents` 总览 + 来源审批跳转 | 主时间线折叠为单块 + `/agents` 面板 + `Alt+J` / `Ctrl+K` 快捷跳转审批 | 单子代理卡片与同批次树形块（`├─`/`└─` + 实时动作/工具计数）；状态栏有 `N sub` / `N agent?` 与 `/agents` | `task` 具备 `progress` 回传，但多个并行 `task` 会被 `Other` 合并成 `Ran 2 tools` 导致标题与进度丢失 |
 
 ---
 
@@ -72,7 +72,7 @@
 
 借鉴 Ris 的设计，将**协议层展示类别（`ToolKind`）**与**TUI 聚合分组（`ToolCat`）**解耦：
 
-- **协议层 `ToolKind`（10 种，稳定、可扩展、纯数据）**：`Read`、`Edit`、`Exec`、`Search`、`Fetch`、`Task`、`Skill`、`Plan`、`Mcp`、`Other`（Mote 当前缺这一层，4 处 TUI 代码分散硬编码工具名 `switch`，建议同步引入同类轻量枚举）。
+- **协议层 `ToolKind`（10 种，稳定、可扩展、纯数据）**：`Read`、`Edit`、`Exec`、`Search`、`Fetch`、`Task`、`Skill`、`Plan`、`Mcp`、`Other`（Mote 在 `internal/protocol` 定义 `ClassifyToolKind` 统一映射）。
 - **TUI 聚合层 `ToolCat`（9 种语义桶）**：消费 `ToolKind`（辅以少量精确工具名消歧，如 `web_search` 与 `mcp_search_tools`），决定折叠合并策略、文案与渲染形态。
 
 > **Ris 现有 10 种 `ToolKind` → 9 种 `ToolCat` 精确映射与现存缺口修复**：
@@ -284,13 +284,13 @@ Mote 支持非阻塞 `spawn_agent` + `wait_agent` + `send_agent` + `merge_agent`
 
 ### 8.1 Mote（Go）改造清单
 
-| 模块 | 文件 | 改动要点 |
+| 模块 | 文件 | 落地状态与要点 |
 | :--- | :--- | :--- |
-| 思考图标 | `internal/transport/tui/render.go` | `▸`/`▾` → `✧`/`✦`（**已完成**） |
-| 工具分类与分组 | `internal/transport/tui/render.go` | 扩展 `toolCategory` 增加 `toolWeb`、`toolGit`、`toolMcp`、`toolAgent`、`toolStandalone`、`toolSilentMeta`；支持 `SilentMeta` 穿越不切分；失败项不打断分组改为组头升格 + 内联错误行；修复 `apply_patch` 多文件计数 |
-| 并行批次与墙钟耗时 | `internal/transport/tui/render.go`<br>`internal/transport/tui/tui.go`<br>`internal/transport/tui/session_view.go` | `entry` 新增 `batchID`、`startedAt`、`finishedAt`；并行中显示 `(done/total done)`；组耗时改为墙钟时间 |
-| 思考活动计数 | `internal/transport/tui/activity.go` | `activityCounts` 补充 `web`、`git`、`mcp`、`agents` 桶；`toolFocusPhrase` 补充 `browser`、`git_*`、`spawn_agent`/`wait_agent`、`mcp__*` |
-| Subagent 树形与遥测 | `internal/transport/tui/render.go`<br>`internal/core/runtime/agent_tools.go` | 为 `spawn_agent` / `wait_agent` 提供专属渲染与同批次树形块；子代理运行事件透出 `tool_count`、`tokens`、`last_action` |
+| 思考图标与宽度守卫 | `internal/transport/tui/render.go`<br>`internal/transport/tui/glyph_guard_test.go` | **已落地**：`✧`/`✦` 思考图标、顺时针 8 点盲文 spinner，以及扫描全包字符串字面量的 `TestGlyphWidthInvariants` 单列宽度守卫 |
+| 工具分类与分组 | `internal/protocol/tool_kind.go`<br>`internal/transport/tui/render.go` | **已落地**：`ToolKind` → 9 类 `toolCategory`（含 `Web`/`Git`/`Mcp`/`Agent`/`Standalone`/`SilentMeta`）、`SilentMeta` 穿越分组、组内失败升格与内联错误行、`apply_patch` 多文件路径解析 |
+| 并行批次与墙钟耗时 | `internal/transport/tui/render.go`<br>`internal/transport/tui/tui.go`<br>`internal/transport/tui/session_view.go` | **已落地**：`batchID`、`startedAt`/`finishedAt` 区间并集墙钟耗时与并行 `(done/total)` 进度 |
+| 思考活动计数与两级展开 | `internal/transport/tui/activity.go`<br>`internal/transport/tui/mouse.go` | **已落地**：`activityCounts` 全类别统计、Turn 级折叠摘要行与鼠标单击/拖拽分离命中表 |
+| Subagent 树形与遥测 | `internal/transport/tui/render.go`<br>`internal/transport/tui/tui.go` | **已落地**：单子代理卡片、同批次树形块（`├─`/`└─`）、按 `subagent_id` 隔离的实时进度与 TTL 缓存状态栏徽标 |
 
 ### 8.2 Ris（Rust）改造清单
 

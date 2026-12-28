@@ -51,6 +51,8 @@ func forbiddenDependency(source, dep string) bool {
 		return upper || concrete || strings.HasPrefix(dep, "internal/core/") || extension || dep == "internal/llm"
 	case strings.HasPrefix(source, "internal/tools/"):
 		return upper || strings.HasPrefix(dep, "internal/core/") || extension || dep == "internal/llm"
+	case strings.HasPrefix(source, "examples/"):
+		return dep == enginePkg || concrete || adapter(dep) || strings.HasPrefix(dep, "cmd/") || strings.HasPrefix(dep, "platform/")
 	case strings.HasPrefix(source, "internal/"):
 		return upper || dep == runtimePkg || dep == enginePkg
 	}
@@ -71,7 +73,7 @@ func forbiddenPath(graph map[string][]string, source string) []string {
 				continue
 			}
 			seen[dep] = true
-			if (adapter(source) || source == sdkPkg) && dep == runtimePkg {
+			if (adapter(source) || source == sdkPkg || strings.HasPrefix(source, "examples/")) && dep == runtimePkg {
 				continue
 			}
 			next := append(slices.Clone(chain), dep)
@@ -220,10 +222,6 @@ func defaultImportAlias(importPath string) string {
 }
 
 func checkLayerAPI(pkg string, file *ast.File, report func(token.Pos, string)) {
-	if pkg == runtimePkg {
-		checkRuntimeStruct(file, report)
-		return
-	}
 	internalImports := map[string]string{}
 	externalImports := map[string]bool{}
 	for _, imp := range file.Imports {
@@ -247,6 +245,23 @@ func checkLayerAPI(pkg string, file *ast.File, report func(token.Pos, string)) {
 		} else if alias != "_" && alias != "." {
 			externalImports[alias] = true
 		}
+	}
+	if pkg == runtimePkg {
+		checkRuntimeStruct(file, report)
+		ast.Inspect(file, func(node ast.Node) bool {
+			sel, ok := node.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok && internalImports[id.Name] == "internal/store" {
+				switch sel.Sel.Name {
+				case "SQLiteStore", "MemoryStore":
+					report(sel.Pos(), "use a storage interface in runtime, not a concrete store type")
+				}
+			}
+			return true
+		})
+		return
 	}
 	forbidRegistryMutation := adapter(pkg) || pkg == enginePkg
 	ast.Inspect(file, func(node ast.Node) bool {
@@ -302,6 +317,7 @@ func TestLayerAPIViolations(t *testing.T) {
 		want      int
 	}{
 		{"internal/transport/httpapi", "_ = db.NewSQLite; _ = x.(*db.SQLiteStore); _ = db.NewMemory(); _ = &db.MemoryStore{}", 4},
+		{runtimePkg, "_ = x.(*db.SQLiteStore); _ = x.(*db.MemoryStore); _ = db.NewMemory()", 2},
 		{sessionBusPkg, "_ = db.NewWorkspaceSQLite; _ = x.(*db.SQLiteStore)", 2},
 		{sdkPkg, "_ = model.NewProvider; _ = &model.OpenAIProvider{}; _ = tools.NewRegistry()", 3},
 		{enginePkg, "f := model.NewProvider; _ = &model.AnthropicProvider{}; _ = &model.RetryProvider{}; reg.MustRegister(tool); _ = tools.NewRegistry(); _ = tools.NewToolSearchTool(reg); e.registry.Defer(\"x\"); e.registry.ReplaceExtensions(nil, nil, false)", 8},

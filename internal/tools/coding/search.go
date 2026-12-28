@@ -83,11 +83,14 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 		},
 		Risk:     protocol.RiskRead,
 		Parallel: true,
-		ExecuteFn: func(_ context.Context, args map[string]any) (string, error) {
+		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
 			pat := strings.ReplaceAll(stringArg(args, "pattern"), "\\", "/")
 			base, err := workspace.Relative(ws, stringArg(args, "path"))
 			if err != nil {
 				return "", err
+			}
+			if opts.AllowRead != nil && base != "." && !opts.AllowRead(ctx, base) {
+				return "", fmt.Errorf("reading %s denied by security policy", base)
 			}
 			root, err := os.OpenRoot(ws)
 			if err != nil {
@@ -102,6 +105,15 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 			var b strings.Builder
 			matches := 0
 			err = doublestar.GlobWalk(sub.FS(), pat, func(m string, _ fs.DirEntry) error {
+				if opts.AllowRead != nil {
+					rel := filepath.FromSlash(m)
+					if base != "." {
+						rel = filepath.Join(base, rel)
+					}
+					if !opts.AllowRead(ctx, rel) {
+						return nil
+					}
+				}
 				if matches >= 200 {
 					b.WriteString("... (truncated)\n")
 					return fs.SkipAll
@@ -184,6 +196,12 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 			visit := func(path string) error {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if !isSpill && opts.AllowRead != nil && !opts.AllowRead(ctx, path) {
+					if explicitFile {
+						return fmt.Errorf("reading %s denied by security policy", path)
+					}
+					return nil
 				}
 				if !explicitFile && !matchGrepGlob(globPat, path) {
 					return nil

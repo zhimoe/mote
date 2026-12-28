@@ -155,12 +155,17 @@ func (e *Engine) pruneToolResultsAggressive(ctx context.Context, sessionID strin
 			continue
 		}
 		content := m.ToolRes.Content
-		if strings.HasPrefix(content, "[old tool output omitted:") || len(content) < 200 {
+		imageBytes := 0
+		for _, img := range m.ToolRes.Images {
+			imageBytes += len(img.Data)
+		}
+		if strings.HasPrefix(content, "[old tool output omitted:") || (len(content) < 200 && imageBytes == 0) {
 			continue
 		}
+		origBytes := len(content) + imageBytes
 		placeholder := fmt.Sprintf("[old tool output omitted: message_id=%s original_bytes=%d spill_path=%s]",
-			m.ID, len(content), cmp.Or(m.ToolRes.SpillPath, "(none)"))
-		if len(placeholder) >= len(content) {
+			m.ID, origBytes, cmp.Or(m.ToolRes.SpillPath, "(none)"))
+		if len(placeholder) >= origBytes {
 			continue
 		}
 		if rs != nil {
@@ -169,14 +174,14 @@ func (e *Engine) pruneToolResultsAggressive(ctx context.Context, sessionID strin
 				MessageID:     m.ID,
 				Reason:        "overflow_prune",
 				Replacement:   placeholder,
-				OriginalBytes: len(content),
+				OriginalBytes: origBytes,
 				SpillPath:     m.ToolRes.SpillPath,
 				CreatedAt:     time.Now().UTC(),
 			}); err != nil {
 				e.logPersistenceFailure("save_context_replacement", sessionID, "", err)
 			}
 		}
-		freedBytes += len(content) - len(placeholder)
+		freedBytes += origBytes - len(placeholder)
 		res := *m.ToolRes
 		res.Content = placeholder
 		res.Images = nil
@@ -451,15 +456,8 @@ func (e *Engine) restoreRecentActiveFiles(sessionID string, msgs []protocol.Mess
 	for i := len(msgs) - 1; i >= 0 && len(candidates) < maxRestoredActiveFiles*2; i-- {
 		for j := len(msgs[i].ToolCalls) - 1; j >= 0; j-- {
 			call := msgs[i].ToolCalls[j]
-			switch call.Name {
-			case "read_file", "write_file", "edit_file":
-				if p, ok := call.Arguments["path"].(string); ok {
-					addCandidate(p)
-				}
-			case "move_file":
-				if p, ok := call.Arguments["destination"].(string); ok {
-					addCandidate(p)
-				}
+			for _, p := range protocol.ExtractToolPaths(call.Name, call.Arguments, false) {
+				addCandidate(p)
 			}
 		}
 	}

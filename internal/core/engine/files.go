@@ -28,6 +28,15 @@ func (e *Engine) ReserveSession(sid string) (func(), error) {
 	return func() { e.activeMu.Lock(); delete(e.cancels, sid); e.activeMu.Unlock() }, nil
 }
 
+func (e *Engine) snapshotPath(raw string) string {
+	if e.cfg.Workspace != "" {
+		if rel, err := workspace.Relative(e.cfg.Workspace, raw); err == nil {
+			return rel
+		}
+	}
+	return raw
+}
+
 func (e *Engine) Journal(ctx context.Context, sid string, changes []workspace.Change, apply func() error) error {
 	msgID, _ := ctx.Value(messageKey{}).(string)
 	if sid == "" || msgID == "" {
@@ -38,7 +47,7 @@ func (e *Engine) Journal(ctx context.Context, sid string, changes []workspace.Ch
 	snaps := make([]protocol.FileSnapshot, 0, len(changes))
 	ids := make([]string, 0, len(changes))
 	for _, change := range changes {
-		snap := protocol.FileSnapshot{ID: uuid.New().String(), SessionID: sid, MessageID: msgID, Path: change.Path, BeforeExist: change.Before.Exists, AfterExist: change.After.Exists, Pending: true, CreatedAt: time.Now().UTC()}
+		snap := protocol.FileSnapshot{ID: uuid.New().String(), SessionID: sid, MessageID: msgID, Path: e.snapshotPath(change.Path), BeforeExist: change.Before.Exists, AfterExist: change.After.Exists, Pending: true, CreatedAt: time.Now().UTC()}
 		if change.Before.Exists {
 			hash, err := e.store.PutBlob(ctx, change.Before.Data)
 			if err != nil {
@@ -153,22 +162,24 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 	// the oldest preimage after a later file or head update failed.
 	oldest := map[string]restoreStep{}
 	for _, step := range steps {
-		if later, ok := oldest[step.snap.Path]; ok && (step.snap.AfterHash != "" || !step.snap.AfterExist) && (later.snap.BeforeExist != step.snap.AfterExist || later.snap.BeforeHash != step.snap.AfterHash) {
-			return 0, fmt.Errorf("rewind conflict: history diverged at %s", step.snap.Path)
+		key := e.snapshotPath(step.snap.Path)
+		if later, ok := oldest[key]; ok && (step.snap.AfterHash != "" || !step.snap.AfterExist) && (later.snap.BeforeExist != step.snap.AfterExist || later.snap.BeforeHash != step.snap.AfterHash) {
+			return 0, fmt.Errorf("rewind conflict: history diverged at %s", key)
 		}
-		oldest[step.snap.Path] = step
+		oldest[key] = step
 	}
 	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		last := step.snap
-		target, ok := oldest[last.Path]
+		key := e.snapshotPath(last.Path)
+		target, ok := oldest[key]
 		if !ok {
 			continue
 		}
-		delete(oldest, last.Path)
-		rel, err := workspace.Relative(e.cfg.Workspace, last.Path)
+		delete(oldest, key)
+		rel, err := workspace.Relative(e.cfg.Workspace, key)
 		if err != nil {
 			return 0, err
 		}
@@ -274,25 +285,27 @@ func (e *Engine) PreviewRewind(ctx context.Context, sessionID, targetMsgID strin
 	oldest := map[string]protocol.FileSnapshot{}
 	diverged := map[string]string{}
 	for _, sn := range steps {
-		if later, ok := oldest[sn.Path]; ok && (sn.AfterHash != "" || !sn.AfterExist) && (later.BeforeExist != sn.AfterExist || later.BeforeHash != sn.AfterHash) {
-			diverged[sn.Path] = "history diverged"
+		key := e.snapshotPath(sn.Path)
+		if later, ok := oldest[key]; ok && (sn.AfterHash != "" || !sn.AfterExist) && (later.BeforeExist != sn.AfterExist || later.BeforeHash != sn.AfterHash) {
+			diverged[key] = "history diverged"
 		}
-		oldest[sn.Path] = sn
+		oldest[key] = sn
 	}
 
 	canRewind := true
 	seen := map[string]bool{}
 	for _, last := range steps {
-		if seen[last.Path] {
+		key := e.snapshotPath(last.Path)
+		if seen[key] {
 			continue
 		}
-		seen[last.Path] = true
-		first := oldest[last.Path]
-		fp := protocol.RewindFilePreview{Path: last.Path, Action: "restore"}
+		seen[key] = true
+		first := oldest[key]
+		fp := protocol.RewindFilePreview{Path: key, Action: "restore"}
 		if !first.BeforeExist {
 			fp.Action = "delete"
 		}
-		if reason, ok := diverged[last.Path]; ok {
+		if reason, ok := diverged[key]; ok {
 			fp.Conflict = true
 			fp.Reason = reason
 			canRewind = false
@@ -387,14 +400,15 @@ func (e *Engine) ApplyReviewed(ctx context.Context, sid string, batch []workspac
 	if cache := e.FileState(sid); cache != nil {
 		now := time.Now().UTC()
 		for _, c := range batch {
+			rel := e.snapshotPath(c.Path)
 			if c.After.Exists {
 				modTime := now
-				if info, statErr := root.Lstat(c.Path); statErr == nil {
+				if info, statErr := root.Lstat(rel); statErr == nil {
 					modTime = info.ModTime()
 				}
-				cache.RecordWrite(c.Path, c.After.Data, modTime)
+				cache.RecordWrite(rel, c.After.Data, modTime)
 			} else {
-				cache.RecordDelete(c.Path)
+				cache.RecordDelete(rel)
 			}
 		}
 	}
@@ -413,7 +427,7 @@ func (e *Engine) ApplyInstructionDraft(ctx context.Context, sid string, change w
 	if err != nil {
 		return err
 	}
-	if sess.Workspace != e.cfg.Workspace || change.Path != "AGENTS.md" || config.IsReadOnlyMode(sess.PermissionMode) || config.IsReadOnlyMode(e.policy.SessionMode(sid)) {
+	if !workspace.SamePath(sess.Workspace, e.cfg.Workspace) || change.Path != "AGENTS.md" || config.IsReadOnlyMode(sess.PermissionMode) || config.IsReadOnlyMode(e.policy.SessionMode(sid)) {
 		return errors.New("cannot initialize instructions in this session")
 	}
 	msg := protocol.Message{ID: uuid.New().String(), SessionID: sid, ParentID: sess.HeadEventID, Role: protocol.RoleUser, Kind: "local_init", Content: "/init apply", CreatedAt: time.Now().UTC()}

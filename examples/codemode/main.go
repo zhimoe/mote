@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/core/runtime"
 	"github.com/zhimoe/mote/internal/llm"
 	"github.com/zhimoe/mote/internal/protocol"
@@ -95,7 +94,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "runtime init: %v\n", err)
 		os.Exit(1)
 	}
-	defer rt.Close()
+	defer func() {
+		if closeErr := rt.Close(); closeErr != nil {
+			fmt.Fprintf(os.Stderr, "close runtime: %v\n", closeErr)
+		}
+	}()
 
 	// Load the example JS plugin so Codemode can also call plugin-provided tools!
 	pluginPath := filepath.Join(cwd, "examples", "plugins", "git_guard.js")
@@ -107,7 +110,7 @@ func main() {
 	fmt.Printf("Loaded MoeJS plugin %q (tools=%v, hooks=%v, commands=%v)\n\n",
 		info.Name, info.Tools, info.Hooks, info.Commands)
 
-	trace, err := rt.RunTurn(ctx, engine.TurnInput{
+	trace, err := rt.RunTurn(ctx, runtime.TurnInput{
 		SessionID: "codemode-demo",
 		Prompt:    "Use codemode to inspect internal/protocol and internal/security and estimate effort.",
 	}, func(ev protocol.Event) {
@@ -129,7 +132,11 @@ func main() {
 	}
 
 	// Show security audit records proving every inner `callTool` inside Codemode was audited!
-	audits, _ := rt.Store.ListAudit(ctx, trace.SessionID, 50)
+	audits, err := rt.Store.ListAudit(ctx, trace.SessionID, 50)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ListAudit error: %v\n", err)
+		os.Exit(1)
+	}
 	fmt.Printf("\n=== Security Audit Log (%d events) ===\n", len(audits))
 	for i := len(audits) - 1; i >= 0; i-- {
 		a := audits[i]

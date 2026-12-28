@@ -118,14 +118,24 @@ func (r *Runtime) GoalStatus(sessionID string) (GoalState, bool) {
 		return st, true
 	}
 	r.goalMu.Unlock()
-	if db, ok := r.Store.(*store.SQLiteStore); ok {
-		var st GoalState
-		data, err := db.ReadGoal(r.baseCtx, sid)
-		if err == nil && json.Unmarshal(data, &st) == nil {
-			if st.Status == GoalRunning {
-				st.Status = GoalInterrupted
+	if r.Store != nil {
+		ctx := r.baseCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		data, err := r.Store.ReadGoal(ctx, sid)
+		if err == nil {
+			var st GoalState
+			if uErr := json.Unmarshal(data, &st); uErr == nil {
+				if st.Status == GoalRunning {
+					st.Status = GoalInterrupted
+				}
+				return st, true
+			} else {
+				slog.Warn("corrupt goal checkpoint", "session_id", sid, "error", uErr)
 			}
-			return st, true
+		} else if !errors.Is(err, store.ErrNotFound) {
+			slog.Warn("read goal checkpoint failed", "session_id", sid, "error", err)
 		}
 	}
 	return GoalState{}, false
@@ -264,7 +274,12 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 	if maxSteps <= 0 {
 		// /goal runs long-horizon tasks; give each cycle enough step headroom
 		// to finish without forcing premature cycle resets and re-orientation.
-		maxSteps = max(cmp.Or(r.Config.Agent.MaxTurns, 50), 120)
+		// agent.max_turns=0 (unlimited) still keeps goal cycles finite so the
+		// verification gate and outer recovery loop can run.
+		maxSteps = 120
+		if r.Config.Agent.MaxTurns > 0 {
+			maxSteps = max(r.Config.Agent.MaxTurns, 120)
+		}
 	}
 	noProgressLimit := cmp.Or(spec.NoProgressLimit, 2)
 	verifyCmd := strings.TrimSpace(spec.VerifyCommand)
@@ -348,17 +363,16 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 		fn(&run.state)
 		run.state.UpdatedAt = time.Now().UTC()
 		st := run.state.clone()
-		r.goalMu.Unlock()
-		if db, ok := r.Store.(*store.SQLiteStore); ok {
-			data, err := json.Marshal(st)
-			if err == nil {
+		if r.Store != nil {
+			if data, err := json.Marshal(st); err == nil {
 				saveCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				defer stop()
-				if err = db.SaveGoal(saveCtx, sid, data); err != nil {
-					slog.Warn("goal checkpoint failed", "error", err)
+				if err = r.Store.SaveGoal(saveCtx, sid, data); err != nil {
+					slog.Warn("goal checkpoint failed", "session_id", sid, "error", err)
 				}
+				stop()
 			}
 		}
+		r.goalMu.Unlock()
 		return st
 	}
 
@@ -648,16 +662,9 @@ func traceChangedFiles(trace protocol.TurnTrace) []string {
 		if t.Status != "ok" {
 			continue
 		}
-		switch t.ToolName {
-		case "write_file", "edit_file", "delete_file":
-			if p, _ := t.Args["path"].(string); strings.TrimSpace(p) != "" && !slices.Contains(out, p) {
+		for _, p := range protocol.ExtractToolPaths(t.ToolName, t.Args, true) {
+			if !slices.Contains(out, p) {
 				out = append(out, p)
-			}
-		case "move_file":
-			for _, key := range []string{"from", "to", "source", "destination"} {
-				if p, _ := t.Args[key].(string); strings.TrimSpace(p) != "" && !slices.Contains(out, p) {
-					out = append(out, p)
-				}
 			}
 		}
 	}

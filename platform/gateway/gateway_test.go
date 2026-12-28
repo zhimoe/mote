@@ -178,7 +178,7 @@ func newFakeWorker(token string) *fakeWorker {
 		name := r.URL.Query().Get("name")
 		id := "wa-" + newID()
 		uploadDir := "mote-upload-" + newID()
-		art := workerArtifact{ID: id, Name: name, Path: uploadDir + "/" + name, Kind: "input", Size: int64(len(data)), SHA256: hashBytes(data), CreatedAt: time.Now().UTC()}
+		art := workerArtifact{ID: id, Name: name, Path: uploadDir + "/" + name, Kind: "input", Size: len(data), SHA256: hashBytes(data), CreatedAt: time.Now().UTC()}
 		fw.mu.Lock()
 		fw.artifacts[r.PathValue("id")] = append(fw.artifacts[r.PathValue("id")], &fakeArtifact{meta: art, data: data})
 		fw.mu.Unlock()
@@ -220,7 +220,7 @@ func newFakeWorker(token string) *fakeWorker {
 }
 func (w *fakeWorker) close() { w.srv.Close() }
 func (w *fakeWorker) addArtifact(sid, name, kind string, data []byte) workerArtifact {
-	art := workerArtifact{ID: "wa-out-" + newID(), Name: name, Path: "out/" + name, Kind: kind, Size: int64(len(data)), SHA256: hashBytes(data), CreatedAt: time.Now().UTC()}
+	art := workerArtifact{ID: "wa-out-" + newID(), Name: name, Path: "out/" + name, Kind: kind, Size: len(data), SHA256: hashBytes(data), CreatedAt: time.Now().UTC()}
 	w.mu.Lock()
 	w.artifacts[sid] = append(w.artifacts[sid], &fakeArtifact{meta: art, data: data})
 	w.mu.Unlock()

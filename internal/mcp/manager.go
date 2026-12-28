@@ -27,6 +27,7 @@ import (
 	"github.com/zhimoe/mote/internal/proc"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/sandbox"
+	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/tools"
 	"github.com/zhimoe/mote/internal/version"
 )
@@ -69,23 +70,24 @@ type managedServer struct {
 
 // Manager manages MCP server connections, tool registration, resources, prompts, and hot reload.
 type Manager struct {
-	reloadMu       sync.Mutex
-	stop           context.CancelFunc
-	baseCtx        context.Context
-	baseCancel     context.CancelFunc
-	refreshWG      sync.WaitGroup
-	closed         atomic.Bool
-	mu             sync.RWMutex
-	registry       *tools.Registry
-	sandbox        *sandbox.Sandbox
-	configs        map[string]config.MCPServerConfig
-	servers        map[string]*managedServer
-	helperTools    []*tools.FuncTool
-	refreshing     map[string]bool
-	dirty          map[string]bool
-	oauth          *OAuthStore
-	callbackTarget *Manager
-	skipHelperSync bool
+	reloadMu        sync.Mutex
+	stop            context.CancelFunc
+	baseCtx         context.Context
+	baseCancel      context.CancelFunc
+	refreshWG       sync.WaitGroup
+	closed          atomic.Bool
+	mu              sync.RWMutex
+	registry        *tools.Registry
+	sandbox         *sandbox.Sandbox
+	configs         map[string]config.MCPServerConfig
+	servers         map[string]*managedServer
+	helperTools     []*tools.FuncTool
+	refreshing      map[string]bool
+	dirty           map[string]bool
+	oauth           *OAuthStore
+	allowPrivateNet bool
+	callbackTarget  *Manager
+	skipHelperSync  bool
 }
 
 func NewManager(reg *tools.Registry, sb *sandbox.Sandbox, cfgs map[string]config.MCPServerConfig) *Manager {
@@ -109,6 +111,13 @@ func (m *Manager) SetOAuthStore(store *OAuthStore) {
 	m.mu.Unlock()
 }
 
+// SetAllowPrivateNet controls whether remote HTTP/SSE MCP transports may connect to private/loopback addresses.
+func (m *Manager) SetAllowPrivateNet(allow bool) {
+	m.mu.Lock()
+	m.allowPrivateNet = allow
+	m.mu.Unlock()
+}
+
 // ConnectAll connects all enabled MCP servers and registers their tools into the registry.
 func (m *Manager) ConnectAll(ctx context.Context) []ServerStatus {
 	m.mu.Lock()
@@ -129,6 +138,35 @@ func (m *Manager) ConnectAll(ctx context.Context) []ServerStatus {
 		m.syncHelperTools()
 	}
 	return statuses
+}
+
+// ConnectDynamic registers and connects a dynamically supplied MCP server configuration.
+func (m *Manager) ConnectDynamic(ctx context.Context, name string, cfg config.MCPServerConfig) ServerStatus {
+	cfg.Enabled = true
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+	m.mu.Lock()
+	if m.configs == nil {
+		m.configs = make(map[string]config.MCPServerConfig)
+	}
+	if prev := m.servers[name]; prev != nil {
+		prev.retire()
+		if err := m.registry.ReplaceExtensions(prev.tools, nil, false); err != nil {
+			delete(m.servers, name)
+			m.mu.Unlock()
+			return ServerStatus{Name: name, Transport: cfg.Transport, Error: err.Error()}
+		}
+		delete(m.servers, name)
+	}
+	m.configs[name] = cfg
+	m.mu.Unlock()
+
+	st := m.connectOne(ctx, name, cfg)
+	m.autoDeferExcessTools()
+	if !m.skipHelperSync {
+		m.syncHelperTools()
+	}
+	return st
 }
 
 func (m *Manager) autoDeferExcessTools() {
@@ -190,9 +228,14 @@ func (m *Manager) connectOne(ctx context.Context, name string, cfg config.MCPSer
 			}
 			return nil
 		}
+		m.mu.RLock()
+		allowPrivate := m.allowPrivateNet
+		oauthStore := m.oauth
+		m.mu.RUnlock()
+		safeTr := security.NewSafeTransport(allowPrivate, isLoopbackURL(cfg.URL), nil)
 		var httpClient *http.Client
 		if cfg.OAuth != nil && cfg.OAuth.Enabled {
-			authTransport, err := newOAuthTransport(name, cfg, m.oauth)
+			authTransport, err := newOAuthTransportWithBase(name, cfg, oauthStore, safeTr, allowPrivate)
 			if err != nil {
 				return m.recordFailure(name, cfg, err)
 			}
@@ -205,7 +248,7 @@ func (m *Manager) connectOne(ctx context.Context, name string, cfg config.MCPSer
 			httpClient = &http.Client{Transport: authTransport, CheckRedirect: sameOriginRedirect}
 		} else {
 			httpClient = &http.Client{
-				Transport:     headerRoundTripper{base: http.DefaultTransport, headers: expandHeaders(cfg.Headers), origin: expectedOrigin},
+				Transport:     headerRoundTripper{base: safeTr, headers: expandHeaders(cfg.Headers), origin: expectedOrigin},
 				CheckRedirect: sameOriginRedirect,
 			}
 		}

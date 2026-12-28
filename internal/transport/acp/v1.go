@@ -106,7 +106,12 @@ func (h *v1Handler) Handle(ctx context.Context, req rpcFrame) {
 			s.replyError(req.ID, invalidParams("cwd must match server workspace"))
 			return
 		}
-		if _, err := parseMCPServers(p["mcpServers"]); err != nil {
+		mcpServers, err := parseMCPServers(p["mcpServers"])
+		if err != nil {
+			s.replyError(req.ID, err)
+			return
+		}
+		if err := h.connectSessionMCPServers(ctx, mcpServers); err != nil {
 			s.replyError(req.ID, err)
 			return
 		}
@@ -283,7 +288,12 @@ func (h *v1Handler) handleSessionLoad(ctx context.Context, req rpcFrame, replayH
 		s.replyError(req.ID, invalidParams("cwd must match server workspace"))
 		return
 	}
-	if _, err := parseMCPServers(p["mcpServers"]); err != nil {
+	mcpServers, err := parseMCPServers(p["mcpServers"])
+	if err != nil {
+		s.replyError(req.ID, err)
+		return
+	}
+	if err := h.connectSessionMCPServers(ctx, mcpServers); err != nil {
 		s.replyError(req.ID, err)
 		return
 	}
@@ -550,20 +560,53 @@ func (h *v1Handler) handleSessionPrompt(ctx context.Context, req rpcFrame) {
 	s.replyResult(req.ID, map[string]any{"stopReason": mapACPStopReason(trace.StopReason)})
 }
 
+func (h *v1Handler) connectSessionMCPServers(ctx context.Context, servers []MCPServerConfig) error {
+	if len(servers) == 0 {
+		return nil
+	}
+	if h.server == nil || h.server.rt == nil {
+		return errors.New("runtime unavailable for MCP servers")
+	}
+	for _, srv := range servers {
+		cfg := config.MCPServerConfig{
+			Enabled:   true,
+			Transport: cmp.Or(srv.Type, "stdio"),
+			Command:   srv.Command,
+			Args:      srv.Args,
+			Env:       srv.Env,
+			URL:       srv.URL,
+		}
+		if err := h.server.rt.ConnectDynamicMCP(ctx, srv.Name, cfg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (h *v1Handler) emitTurnEvent(sid string, ev protocol.Event) {
 	s := h.server
+	isSubagent := protocol.PayloadSubagentID(ev.Payload) != ""
 	switch ev.Type {
 	case protocol.EventTextDelta:
+		if isSubagent {
+			return
+		}
 		s.sendUpdate(sid, map[string]any{
 			"sessionUpdate": "agent_message_chunk",
 			"content":       map[string]any{"type": "text", "text": ev.Payload["text"]},
 		})
 	case protocol.EventThinkingDelta:
+		if isSubagent {
+			return
+		}
 		s.sendUpdate(sid, map[string]any{
 			"sessionUpdate": "agent_thought_chunk",
 			"content":       map[string]any{"type": "text", "text": ev.Payload["text"]},
 		})
 	case protocol.EventToolCallStart:
+		if isSubagent {
+			return
+		}
 		toolName := stringField(ev.Payload, "tool_name")
 		riskLevel := stringField(ev.Payload, "risk_level")
 		args, _ := ev.Payload["args"].(map[string]any)
@@ -582,6 +625,9 @@ func (h *v1Handler) emitTurnEvent(sid string, ev protocol.Event) {
 		}
 		s.sendUpdate(sid, update)
 	case protocol.EventToolOutputDelta:
+		if isSubagent {
+			return
+		}
 		text := stringField(ev.Payload, "text")
 		if text == "" {
 			return
@@ -598,6 +644,9 @@ func (h *v1Handler) emitTurnEvent(sid string, ev protocol.Event) {
 			},
 		})
 	case protocol.EventToolCallResult:
+		if isSubagent {
+			return
+		}
 		status := "completed"
 		if isErr, _ := ev.Payload["is_error"].(bool); isErr {
 			status = "failed"
@@ -621,6 +670,9 @@ func (h *v1Handler) emitTurnEvent(sid string, ev protocol.Event) {
 		}
 		s.sendUpdate(sid, update)
 	case protocol.EventPlanUpdated:
+		if isSubagent {
+			return
+		}
 		if items, ok := ev.Payload["items"].([]protocol.PlanItem); ok {
 			h.emitPlanUpdate(sid, items)
 		}
@@ -970,15 +1022,37 @@ func parseMCPServers(raw any) ([]MCPServerConfig, error) {
 			Command: strings.TrimSpace(stringField(m, "command")),
 			URL:     strings.TrimSpace(stringField(m, "url")),
 		}
+		if rawArgs, ok := m["args"].([]any); ok {
+			for _, a := range rawArgs {
+				if s, ok := a.(string); ok {
+					cfg.Args = append(cfg.Args, s)
+				}
+			}
+		}
+		if rawEnv, ok := m["env"].([]any); ok {
+			cfg.Env = make(map[string]string, len(rawEnv))
+			for _, e := range rawEnv {
+				if em, ok := e.(map[string]any); ok {
+					if k := strings.TrimSpace(stringField(em, "name")); k != "" {
+						cfg.Env[k] = stringField(em, "value")
+					}
+				}
+			}
+		} else if rawEnvMap, ok := m["env"].(map[string]any); ok {
+			cfg.Env = make(map[string]string, len(rawEnvMap))
+			for k, v := range rawEnvMap {
+				if s, ok := v.(string); ok {
+					cfg.Env[k] = s
+				}
+			}
+		}
 		switch typ {
 		case "", "stdio":
 			if cfg.Command == "" {
 				return nil, invalidParams(fmt.Sprintf("mcpServers[%d].command is required for stdio server", i))
 			}
 		case "http", "sse":
-			if cfg.URL == "" {
-				return nil, invalidParams(fmt.Sprintf("mcpServers[%d].url is required for %s server", i, typ))
-			}
+			return nil, invalidParams(fmt.Sprintf("mcpServers[%d] transport %q is not supported (mcpCapabilities.%s=false)", i, typ, typ))
 		default:
 			return nil, invalidParams(fmt.Sprintf("mcpServers[%d] has unsupported type %q", i, typ))
 		}

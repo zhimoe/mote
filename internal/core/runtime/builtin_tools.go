@@ -43,11 +43,12 @@ func (r *Runtime) registerBuiltinTools() {
 		},
 	}
 
-	coding.RegisterFilesystem(r.Registry, codingOpts)
 	canReadWorkspaceFile := func(ctx context.Context, path string) bool {
 		dec, _ := r.Policy.Evaluate(sessionIDFromCtx(ctx), "read_file", protocol.RiskRead, map[string]any{"path": path})
 		return tools.Allowed(ctx, "read_file") && dec == security.DecisionAllow && !security.IsSensitiveWorkspacePath(r.Config.Workspace, path)
 	}
+	codingOpts.AllowRead = canReadWorkspaceFile
+	coding.RegisterFilesystem(r.Registry, codingOpts)
 	if r.Trusted {
 		r.engine.ScopedInstructions = func(path string) string {
 			rel, err := workspace.Relative(cmp.Or(r.logicalWorkspace, r.Config.Workspace), path)
@@ -256,7 +257,7 @@ func (r *Runtime) registerBuiltinTools() {
 				"profile":    map[string]any{"type": "string", "description": "Subagent profile name (default: general)"},
 				"isolation":  map[string]any{"type": "string", "enum": []string{"worktree"}, "description": "Start a detached Git HEAD worktree. Automatic for writable background tasks in Git. Review with agent_changes. Parent must merge explicitly."},
 				"task":       map[string]any{"type": "string", "description": "Clear task prompt for the subagent"},
-				"background": map[string]any{"type": "boolean", "description": "Run without blocking the parent turn. Use ask_parent for clarification. No interactive approvals."},
+				"background": map[string]any{"type": "boolean", "description": "Run without blocking the parent turn. Use ask_parent for clarification; tool approvals route through session approval hooks when interactive."},
 			},
 			"required": []string{"task"},
 		},

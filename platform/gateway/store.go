@@ -402,18 +402,33 @@ func (s *Store) ListWorkspaces(ctx context.Context, tenantID string) ([]Workspac
 	return out, rows.Err()
 }
 
-// DeleteWorkspace removes a workspace and its cascade rows.
-func (s *Store) DeleteWorkspace(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM workspaces WHERE id=?`, id)
-	if err != nil {
+// SetWorkspaceCleanup transitions a workspace to cleanup_pending and clears worker container/volume refs once destroyed.
+func (s *Store) SetWorkspaceCleanup(ctx context.Context, id string, clearWorker bool) error {
+	if clearWorker {
+		_, err := s.db.ExecContext(ctx, `UPDATE workspaces SET status='cleanup_pending', container_id='', volume='', updated_at=? WHERE id=?`, toNanos(time.Now()), id)
 		return err
 	}
-	if n, e := res.RowsAffected(); e != nil {
-		return e
-	} else if n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	_, err := s.db.ExecContext(ctx, `UPDATE workspaces SET status='cleanup_pending', updated_at=? WHERE id=?`, toNanos(time.Now()), id)
+	return err
+}
+
+// DeleteWorkspace removes a workspace and its cascade rows.
+func (s *Store) DeleteWorkspace(ctx context.Context, id string) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM interactions WHERE workspace_id=?`, id); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM workspaces WHERE id=?`, id)
+		if err != nil {
+			return err
+		}
+		if n, e := res.RowsAffected(); e != nil {
+			return e
+		} else if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 // reserveSession keeps in-flight creates out of the visible session list.

@@ -18,7 +18,7 @@
 - **外网域名规则与重定向**：`web.allowed_domains` / `denied_domains` 必须在初始请求、DNS 拨号前和每次重定向时校验，并拒绝 URL 内嵌凭据；`browser` 仅配 `denied_domains` 时只校验 `open` 初始 URL，配置 `allowed_domains` 才会向 `agent-browser` 传 `--allowed-domains`。
 - **污点（Taint）审批精细规则**：
   - 不可信输出进入轮次后，`auto` 模式下外发/变更型外部工具与具网络出口或敏感环境变量访问的 Shell 需重审；沙箱内纯本地校验命令（如 `go test`/`pytest`）或 `sandbox.no_network=true` 的非敏感本地命令不阻塞。
-  - `web_fetch` 会话持续授权按 **origin**（scheme+host+port）作用域隔离，放行同源后自动排空同源排队审批，跨到新 origin 仍重审。
+  - `web_fetch` 与 `browser(action="open")` 会话持续授权均按 **origin**（scheme+host+port）作用域隔离，放行同源后自动排空同源排队审批，跨到新 origin 仍重审。
   - `web_search` 与 `browser` 只读观察动作（`snapshot`/`get_text`/`diff`/`tabs`/`console`/`network`/`screenshot`）**免重复弹窗**，但输出仍包裹 `<untrusted-data>`（并转义内部闭合标签）且**维持轮次污点标记**。
   - 显式 `ReadOnlyHint=true` 且 `require_confirmation: false` 的 MCP 工具不追加 taint 审批，但同样维持污点包裹。
   - 用户/配置目录和受信任工作区的技能资源（`read_skill_resource`）不标记污点，但后续执行脚本仍走 Shell 策略与沙箱。
@@ -37,7 +37,7 @@
   2. `overflow_compact_retry`：结构化自动压缩；
   3. `overflow_compact_halved_retry`：压缩输入本身超限时按折半字符预算重试压缩。
   - 压缩摘要失败**绝不能静默回退到本地截断摘要**，连续达到 `compact_max_failures`（默认 3）必须熔断报错。
-- **Prompt KV Cache 稳定性**：System 提示拆为稳定前缀（身份、生成式 `<tools>`/`<tool_rules>`、`system_prompt_file`、`<runtime_environment>`）与动态块（`<project_instructions>`、`<personal_memory>`、`<skills>`）；内置工具稳定排序在前，插件/MCP 与按需激活的 deferred 工具追加在后；Anthropic 在稳定前缀末尾放置缓存断点。不要把易变时间戳或非确定性 map 遍历顺序塞进稳定前缀。
+- **Prompt KV Cache 稳定性**：System 提示拆为稳定前缀（身份、生成式 `<tools>`/`<tool_rules>`、`system_prompt_file`）与动态块（`<runtime_environment>`、`<project_instructions>`、`<personal_memory>`、`<skills>`）；内置工具稳定排序在前，插件/MCP 与按需激活的 deferred 工具追加在后；Anthropic 在稳定前缀末尾放置缓存断点。不要把易变运行时状态、时间戳或非确定性 map 遍历顺序塞进稳定前缀。
 - **`FileStateCache` 同步陷阱**：引擎强制对已有文件先读后改并检测外部并发修改；`Rewind` 与 `ApplyReviewed` 修改磁盘后**必须同步更新或删除 `FileStateCache` 条目**，否则后续合法编辑会误报外部修改冲突。
 - **`/goal` 抗压缩漂移**：`contextCheckpoint` 必须通过 `GoalLedgerSummary` 回调把活跃目标与验收命令重注为 `[Active Goal Ledger]`，否则跨轮压缩后模型会遗忘长期目标或提前宣布完成。
 - **Unicode Token 估算**：禁止退回“字节数 / 4”，中文 CJK 与图片会严重低估；保持按字符类别加权 + 图片固定预算 + 上次实际 `input_tokens` 有界校准。

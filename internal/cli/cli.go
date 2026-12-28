@@ -752,8 +752,14 @@ var openMCPAuthURL = func(rawURL string) error {
 		cmd = exec.Command("xdg-open", rawURL)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil // URL was printed; the user can open it manually.
+		// URL was printed; the user can open it manually.
+		return nil
 	}
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			return
+		}
+	}()
 	return nil
 }
 

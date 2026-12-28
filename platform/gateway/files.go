@@ -14,17 +14,11 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/zhimoe/mote/internal/protocol"
 )
 
-type workerArtifact struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Path      string    `json:"path"`
-	Kind      string    `json:"kind"`
-	Size      int64     `json:"size"`
-	SHA256    string    `json:"sha256"`
-	CreatedAt time.Time `json:"created_at"`
-}
+type workerArtifact = protocol.Artifact
 
 func (s *Server) fileRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/workspaces/{wid}/sessions/{sid}/uploads", s.auth(s.handleUpload))
@@ -96,7 +90,14 @@ func (s *Server) uploadStreamToWorker(ctx context.Context, ws Workspace, sid, na
 		return workerArtifact{}, 0, "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return workerArtifact{}, resp.StatusCode, strings.TrimSpace(string(data)), nil
+		msg := strings.TrimSpace(string(data))
+		var errPayload struct {
+			Error string `json:"error"`
+		}
+		if unmarshalJSON(data, &errPayload) == nil && strings.TrimSpace(errPayload.Error) != "" {
+			msg = strings.TrimSpace(errPayload.Error)
+		}
+		return workerArtifact{}, resp.StatusCode, msg, nil
 	}
 	var art workerArtifact
 	if err := unmarshalJSON(data, &art); err != nil || art.ID == "" {
@@ -333,7 +334,22 @@ func (s *Server) handleUploadComplete(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, "worker_error", "workspace worker unavailable")
 			return
 		}
-		writeError(w, status, "worker_rejected", cmpError(msg, "worker rejected upload"))
+		if status >= 400 && status < 500 {
+			s.discardObject(r.Context(), f)
+			if delErr := s.store.DeleteFile(context.WithoutCancel(r.Context()), f.ID); delErr != nil {
+				slog.Error("delete rejected upload record", "file_id", f.ID, "error", delErr)
+			}
+		}
+		code := "worker_rejected"
+		switch status {
+		case http.StatusRequestEntityTooLarge:
+			code = "file_too_large"
+		case http.StatusConflict:
+			code = "artifact_limit"
+		case http.StatusForbidden:
+			code = "read_only"
+		}
+		writeError(w, status, code, cmpError(msg, "worker rejected upload"))
 		return
 	}
 	if err := s.store.CompleteFile(context.WithoutCancel(r.Context()), f.ID, art.ID, art.Path); err != nil {
@@ -540,6 +556,27 @@ func (s *Server) handleSignedDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not load file")
+		return
+	}
+	if !f.Status.readable() || f.ObjectKey == "" {
+		writeError(w, http.StatusConflict, "file_unavailable", "file is not ready for download")
+		return
+	}
+	if ws, wsErr := s.store.GetWorkspace(r.Context(), f.WorkspaceID); errors.Is(wsErr, ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "file not found")
+		return
+	} else if wsErr != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "could not verify workspace state")
+		return
+	} else if ws.Status == "cleanup_pending" {
+		writeError(w, http.StatusConflict, "cleanup_pending", "workspace deletion is pending cleanup")
+		return
+	}
+	if pending, pendErr := s.store.cleanupPending(r.Context(), f.WorkspaceID, f.SessionID); pendErr != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "could not verify session state")
+		return
+	} else if pending {
+		writeError(w, http.StatusConflict, "cleanup_pending", "retry session deletion")
 		return
 	}
 	s.serveFileObject(w, r, f)

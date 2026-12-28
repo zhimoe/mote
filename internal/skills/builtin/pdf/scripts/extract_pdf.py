@@ -25,7 +25,8 @@ def parse_pages(spec: str | None, total: int) -> list[int]:
             start, end = part.split("-", 1)
             lo = max(1, int(start))
             hi = min(total, int(end))
-            chosen.extend(range(lo - 1, hi))
+            if lo <= hi:
+                chosen.extend(range(lo - 1, hi))
         else:
             idx = int(part)
             if 1 <= idx <= total:
@@ -51,15 +52,15 @@ def table_markdown(rows: list[list[object]]) -> str:
     return "\n".join(lines)
 
 
-def extract_with_pdfplumber(path: str, pages: list[int], layout: bool, want_tables: bool) -> dict:
+def extract_with_pdfplumber(path: str, page_spec: str | None, layout: bool, want_tables: bool) -> dict:
     import pdfplumber  # type: ignore
 
     result: dict = {"engine": "pdfplumber", "page_count": 0, "pages": []}
     with pdfplumber.open(path) as pdf:
         total = len(pdf.pages)
+        indices = parse_pages(page_spec, total)
         result["page_count"] = total
         result["metadata"] = {k: str(v) for k, v in (pdf.metadata or {}).items() if v is not None}
-        indices = pages if pages else list(range(total))
         for idx in indices:
             if idx < 0 or idx >= total:
                 continue
@@ -76,15 +77,15 @@ def extract_with_pdfplumber(path: str, pages: list[int], layout: bool, want_tabl
     return result
 
 
-def extract_with_pypdf(path: str, pages: list[int]) -> dict:
+def extract_with_pypdf(path: str, page_spec: str | None) -> dict:
     from pypdf import PdfReader  # type: ignore
 
     reader = PdfReader(path)
     total = len(reader.pages)
+    indices = parse_pages(page_spec, total)
     result: dict = {"engine": "pypdf", "page_count": total, "pages": []}
     meta = reader.metadata or {}
     result["metadata"] = {str(k).lstrip("/"): str(v) for k, v in meta.items() if v is not None}
-    indices = pages if pages else list(range(total))
     for idx in indices:
         if idx < 0 or idx >= total:
             continue
@@ -101,24 +102,23 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Print JSON")
     args = parser.parse_args()
 
-    try:
-        from pypdf import PdfReader  # type: ignore
+    page_spec = args.pages.strip() or None
+    if page_spec is not None:
+        try:
+            parse_pages(page_spec, 1)
+        except ValueError:
+            print(f"error: invalid --pages specification {args.pages!r}", file=sys.stderr)
+            return 1
 
-        total = len(PdfReader(args.path).pages)
-    except Exception as exc:  # pragma: no cover - import or file errors
-        print(f"error: cannot open PDF: {exc}", file=sys.stderr)
-        return 1
-
-    pages = parse_pages(args.pages or None, total)
     try:
-        data = extract_with_pdfplumber(args.path, pages, args.layout, args.tables or args.json)
+        data = extract_with_pdfplumber(args.path, page_spec, args.layout, args.tables or args.json)
     except Exception as exc:
         try:
-            data = extract_with_pypdf(args.path, pages)
+            data = extract_with_pypdf(args.path, page_spec)
             if args.tables:
                 print(f"warning: table extraction unavailable ({exc})", file=sys.stderr)
         except Exception as inner:
-            print(f"error: {inner}", file=sys.stderr)
+            print(f"error: cannot open PDF: {inner}", file=sys.stderr)
             return 1
 
     if args.json:

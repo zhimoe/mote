@@ -19,9 +19,10 @@ func TestSearchAndExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
+	secret := "sk-" + strings.Repeat("z", 32)
 	msgs := []protocol.Message{
-		{ID: "m1", SessionID: sess.ID, Role: protocol.RoleUser, Content: "hello world", CreatedAt: now},
-		{ID: "m2", ParentID: "m1", SessionID: sess.ID, Role: protocol.RoleAssistant, Content: "the answer is 42", CreatedAt: now},
+		{ID: "m1", SessionID: sess.ID, Role: protocol.RoleUser, Content: "hello world " + secret, CreatedAt: now},
+		{ID: "m2", ParentID: "m1", SessionID: sess.ID, Role: protocol.RoleAssistant, Content: "the answer is 42 " + secret, CreatedAt: now},
 	}
 	for _, msg := range msgs {
 		if err := rt.Store.AppendMessage(ctx, msg); err != nil {
@@ -48,7 +49,7 @@ func TestSearchAndExport(t *testing.T) {
 
 	m.cmdExport("out.md")
 	data, err := os.ReadFile(filepath.Join(rt.Config.Workspace, "out.md"))
-	if err != nil || !strings.Contains(string(data), "hello world") || !strings.Contains(string(data), "the answer is 42") {
+	if err != nil || !strings.Contains(string(data), "hello world") || !strings.Contains(string(data), "the answer is 42") || strings.Contains(string(data), secret) {
 		t.Fatalf("markdown export = %q, %v", data, err)
 	}
 	info, err := os.Stat(filepath.Join(rt.Config.Workspace, "out.md"))
@@ -59,11 +60,11 @@ func TestSearchAndExport(t *testing.T) {
 		t.Fatalf("export mode = %o, want 0600", info.Mode().Perm())
 	}
 	m.cmdExport("out.jsonl")
-	if data, err := os.ReadFile(filepath.Join(rt.Config.Workspace, "out.jsonl")); err != nil || !strings.Contains(string(data), `"type":"session"`) {
+	if data, err := os.ReadFile(filepath.Join(rt.Config.Workspace, "out.jsonl")); err != nil || !strings.Contains(string(data), `"type":"session"`) || strings.Contains(string(data), secret) {
 		t.Fatalf("jsonl export = %q, %v", data, err)
 	}
 	m.cmdExport("out.html")
-	if data, err := os.ReadFile(filepath.Join(rt.Config.Workspace, "out.html")); err != nil || !strings.Contains(string(data), "<html>") {
+	if data, err := os.ReadFile(filepath.Join(rt.Config.Workspace, "out.html")); err != nil || !strings.Contains(string(data), "<html>") || strings.Contains(string(data), secret) {
 		t.Fatalf("html export = %q, %v", data, err)
 	}
 	m.cmdExport("../escape.md")

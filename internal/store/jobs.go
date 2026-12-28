@@ -191,7 +191,7 @@ func (s *SQLiteStore) RecoverJobs(ctx context.Context) (result []Job, err error)
 			err = errors.Join(err, e)
 		}
 	}()
-	const expired = "SELECT turn_id FROM turn_jobs JOIN sessions ON sessions.id=turn_jobs.session_id WHERE owner<>'' AND lease<? AND (?='' OR workspace=?)"
+	expired := "SELECT turn_id FROM turn_jobs JOIN sessions ON sessions.id=turn_jobs.session_id WHERE owner<>'' AND lease<? AND (?='' OR " + wsMatch("workspace") + ")"
 	args := []any{time.Now().Unix(), s.workspace, s.workspace}
 	_, err = tx.ExecContext(ctx, "INSERT INTO interrupted_jobs SELECT turn_id,payload FROM turn_jobs WHERE turn_id IN ("+expired+")", args...)
 	if err != nil {
@@ -205,7 +205,7 @@ func (s *SQLiteStore) RecoverJobs(ctx context.Context) (result []Job, err error)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT payload FROM turn_jobs JOIN sessions ON sessions.id=turn_jobs.session_id WHERE owner='' AND (?='' OR workspace=?)", s.workspace, s.workspace)
+	rows, err := tx.QueryContext(ctx, "SELECT payload FROM turn_jobs JOIN sessions ON sessions.id=turn_jobs.session_id WHERE owner='' AND (?='' OR "+wsMatch("workspace")+")", s.workspace, s.workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -528,7 +528,7 @@ func (s *SQLiteStore) ClearFollowUps(ctx context.Context, sid string) error {
 func (s *SQLiteStore) WaitingSessions(ctx context.Context) (ids []string, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT r.session_id FROM turn_runs r
  JOIN sessions s ON s.id=r.session_id JOIN queued_followups q ON q.id=r.turn_id
- WHERE r.status='queued' AND (?='' OR s.workspace=?)
+ WHERE r.status='queued' AND (?='' OR `+wsMatch("s.workspace")+`)
  AND NOT EXISTS(SELECT 1 FROM turn_jobs j WHERE j.session_id=r.session_id)`, s.workspace, s.workspace)
 	if err != nil {
 		return nil, err
@@ -564,6 +564,6 @@ func (s *SQLiteStore) InterruptedJob(ctx context.Context, sid, tid string) (Job,
 // QueueDepth counts pending follow-ups without loading their attachments.
 func (s *SQLiteStore) QueueDepth(ctx context.Context) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM queued_followups q JOIN sessions s ON s.id=q.session_id WHERE (?='' OR s.workspace=?)`, s.workspace, s.workspace).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM queued_followups q JOIN sessions s ON s.id=q.session_id WHERE (?='' OR `+wsMatch("s.workspace")+`)`, s.workspace, s.workspace).Scan(&n)
 	return n, err
 }

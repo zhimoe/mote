@@ -30,7 +30,7 @@ const (
 	EventSteerInjected    EventType = "steer_injected"
 	EventQueueUpdate      EventType = "queue_update"
 	EventUsage            EventType = "usage"
-	EventAudit            EventType = "audit" // Reserved for wire compatibility.
+	EventAudit            EventType = "audit" // Streamed over JSON-RPC audit.stream; HTTP queries /api/v1/audit.
 	EventNotice           EventType = "notice"
 	EventError            EventType = "error"
 	EventDone             EventType = "done"
@@ -98,7 +98,7 @@ type Message struct {
 	Images    []ImageAttachment `json:"images,omitempty"`
 	ToolCalls []ToolCall        `json:"tool_calls,omitempty"`
 	ToolRes   *ToolResult       `json:"tool_result,omitempty"`
-	Kind      string            `json:"kind,omitempty"` // "", "compaction", "steer", "agent_report"
+	Kind      string            `json:"kind,omitempty"` // "", "compaction", "steer", "agent_report", "local_init"
 	Metadata  map[string]any    `json:"metadata,omitempty"`
 	CreatedAt time.Time         `json:"created_at"`
 }

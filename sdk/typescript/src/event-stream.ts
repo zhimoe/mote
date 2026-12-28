@@ -80,7 +80,7 @@ export async function* streamEventEndpoint(endpoint: EventStreamEndpoint): Async
             try {
               event = JSON.parse(message.data) as MoteEvent;
             } catch (error) {
-              throw new MoteStreamError("invalid JSON in event stream", { cause: error });
+              throw new MoteStreamError("invalid JSON in event stream", { code: "invalid_json", cause: error });
             }
             if ((event as { type?: string }).type === "resync_required") {
               throw new MoteStreamError("event cursor is too old; fetch session state and resume from last_seq", {
@@ -103,7 +103,7 @@ export async function* streamEventEndpoint(endpoint: EventStreamEndpoint): Async
           if (external?.aborted) throw abortReason(external);
           return;
         }
-        if (error instanceof MoteStreamError && error.resyncRequired) throw error;
+        if (error instanceof MoteStreamError && (error.resyncRequired || error.code === "invalid_json")) throw error;
         if (error instanceof MoteHTTPError && error.status < 500) throw error;
         if (!reconnectOpt) throw error;
         shouldRetry = true;

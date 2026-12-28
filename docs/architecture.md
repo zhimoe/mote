@@ -24,7 +24,7 @@ Mote 是单二进制 Go Agent 运行时，同时服务本地终端 Coding 与外
 | Provider | `internal/llm` | 仅 `internal/config`、`internal/protocol` |
 | 执行引擎 | `internal/core/engine` | `config`、`llm`、`protocol`、`security`、`store`、`tools`、`workspace`；禁止导入 `core/runtime`、具体工具子包、transport 或 CLI |
 | 组装运行时 | `internal/core/runtime` | 装配引擎与能力层；禁止导入 `internal/transport`、`internal/cli`、`cmd` 或 `platform` |
-| 能力叶子 | `internal/tools/*`、`internal/memory`、`internal/mcp`、`internal/plugins`、`internal/skills` | `internal/tools/*` 禁止导入 `internal/core`、`internal/transport`、`internal/cli`、`internal/mcp`、`internal/plugins`、`platform`、`pkg`、`cmd`；`internal/memory` 仅依赖 `config`、`protocol`、`tools` |
+| 能力叶子 | `internal/tools/*`、`internal/memory`、`internal/mcp`、`internal/plugins`、`internal/skills` | `internal/tools/*` 禁止导入 `internal/core`、`internal/transport`、`internal/cli`、`internal/mcp`、`internal/plugins`、`platform`、`pkg`、`cmd`；`internal/memory` 仅依赖 `config`、`protocol`、`tools`；`internal/mcp` 复用 `internal/security` 私网出口防护 |
 | 传输面 | `internal/transport/{tui,headless,acp,rpc,httpapi}` | 互为平级，禁止互相导入或导入 `internal/cli`。通过 Runtime 访问 Engine 和 Provider |
 | 组合根 | `internal/cli`、`cmd/mote*` | 仅 `cmd/mote` 与 `cmd/mote-server` 可导入 `internal/cli` |
 | 公开 SDK | `pkg/mote` | 仅依赖 `core/runtime`、`llm`、`mcp`、`protocol`、`tools`；不得被内部包导入 |

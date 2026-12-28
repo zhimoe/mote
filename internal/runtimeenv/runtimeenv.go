@@ -49,7 +49,6 @@ var NodePackages = []string{
 const (
 	envVersion          = "1"
 	failureBackoff      = 30 * time.Minute
-	lockStaleAfter      = 15 * time.Minute
 	venvCreateTimeout   = 3 * time.Minute
 	packageInstallLimit = 8 * time.Minute
 )
@@ -125,13 +124,20 @@ func (m *Manager) CacheDir() string {
 	return filepath.Join(m.Root, "cache")
 }
 
-// Active reports whether the managed environment is (or is becoming) active.
+// Active reports whether the managed Python or Node environment is ready (or
+// currently provisioning in the background). Once provisioning finishes, a
+// completely failed environment reports false so broken paths are not exposed.
 func (m *Manager) Active() bool {
 	if m == nil || strings.TrimSpace(m.Root) == "" {
 		return false
 	}
 	if m.started.Load() {
-		return true
+		select {
+		case <-m.done:
+			return m.pyReady.Load() || m.ndReady.Load()
+		default:
+			return true
+		}
 	}
 	_, err := os.Stat(m.PythonExe())
 	return err == nil
@@ -188,10 +194,21 @@ func (m *Manager) Env() []string {
 	if m == nil || strings.TrimSpace(m.Root) == "" {
 		return nil
 	}
-	parts := []string{
-		m.pythonBinDir(),
-		m.nodeBinDir(),
-		filepath.Join(m.NodeModulesDir(), ".bin"),
+	pyOK, ndOK := true, true
+	if m.started.Load() {
+		select {
+		case <-m.done:
+			pyOK = m.pyReady.Load()
+			ndOK = m.ndReady.Load()
+		default:
+		}
+	}
+	var parts []string
+	if pyOK {
+		parts = append(parts, m.pythonBinDir())
+	}
+	if ndOK {
+		parts = append(parts, m.nodeBinDir(), filepath.Join(m.NodeModulesDir(), ".bin"))
 	}
 	parts = append(parts, ToolDirs()...)
 	if existing := os.Getenv("PATH"); existing != "" {
@@ -201,15 +218,21 @@ func (m *Manager) Env() []string {
 	env := []string{
 		"PATH=" + strings.Join(parts, string(os.PathListSeparator)),
 		"MOTE_RUNTIME_ENV=" + m.Root,
-		"MOTE_PYTHON=" + m.PythonExe(),
-		"VIRTUAL_ENV=" + m.PythonDir(),
-		"NODE_PATH=" + m.NodeModulesDir(),
 		"PYTHONDONTWRITEBYTECODE=1",
 		"MPLCONFIGDIR=" + filepath.Join(cache, "matplotlib"),
 		"XDG_CACHE_HOME=" + filepath.Join(cache, "xdg"),
 		"PIP_CACHE_DIR=" + filepath.Join(cache, "pip"),
 		"UV_CACHE_DIR=" + filepath.Join(cache, "uv"),
 		"NPM_CONFIG_CACHE=" + filepath.Join(cache, "npm"),
+	}
+	if pyOK {
+		env = append(env,
+			"MOTE_PYTHON="+m.PythonExe(),
+			"VIRTUAL_ENV="+m.PythonDir(),
+		)
+	}
+	if ndOK {
+		env = append(env, "NODE_PATH="+m.NodeModulesDir())
 	}
 	return env
 }

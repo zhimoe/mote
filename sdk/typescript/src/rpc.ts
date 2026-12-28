@@ -81,7 +81,7 @@ interface RpcMessage {
   jsonrpc?: string;
   id?: string | number | null;
   method?: string;
-  params?: Record<string, any>;
+  params?: Record<string, unknown>;
   result?: unknown;
   error?: { code?: number; message?: string; data?: unknown };
 }

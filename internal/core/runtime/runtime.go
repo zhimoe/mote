@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -52,6 +53,10 @@ type Options struct {
 	// the background (enabled by serve/TUI/headless entry points).
 	AutoProvisionEnv bool
 }
+
+type SandboxStatus = sandbox.Status
+type FileLimits = config.FileLimits
+type PluginInfo = plugins.PluginInfo
 
 // DoctorReport summarizes runtime health and capability checks.
 type DoctorReport struct {
@@ -347,6 +352,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	shells := coding.NewShellManager()
 	mcpMgr := mcp.NewManager(reg, sb, cfg.MCPServers)
 	mcpMgr.SetOAuthStore(mcp.NewOAuthStore(cfg.DataDir, absWS))
+	mcpMgr.SetAllowPrivateNet(cfg.Permissions.AllowPrivateNet)
 	plugMgr := plugins.NewManager(cfg.Plugins, reg, absWS, trusted, nil)
 	skillsMgr := skills.DiscoverWithDisabled(absWS, cfg.SkillsDirs, trusted, cfg.DisabledSkills, cfg.DataDir)
 	cmds := instructions.LoadCustomCommands(absWS, trusted)
@@ -591,16 +597,56 @@ func (r *Runtime) ListSkills() []skills.Skill {
 	return m.List()
 }
 
+// Profile returns a thread-safe copy of the named provider profile.
+func (r *Runtime) Profile(name string) (config.ProviderProfile, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	prof, ok := r.Config.Profiles[name]
+	return prof, ok
+}
+
+// Profiles returns a thread-safe shallow clone of configured provider profiles.
+func (r *Runtime) Profiles() map[string]config.ProviderProfile {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return maps.Clone(r.Config.Profiles)
+}
+
+// ProviderKeyConfigured reports whether provider has a usable API key or is keyless.
+func (r *Runtime) ProviderKeyConfigured(provider string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	prof := r.Config.Profiles[provider]
+	return prof.Keyless() || r.Config.ResolveAPIKey(r.Credentials, provider) != ""
+}
+
+// ConnectDynamicMCP validates and connects a client-supplied stdio MCP server.
+func (r *Runtime) ConnectDynamicMCP(ctx context.Context, name string, cfg config.MCPServerConfig) error {
+	if r == nil || r.MCP == nil || r.disableTools || r.disableMCP {
+		return errors.New("MCP support is disabled in this runtime")
+	}
+	if !r.Trusted {
+		return errors.New("workspace is not trusted for dynamic MCP servers")
+	}
+	st := r.MCP.ConnectDynamic(ctx, name, cfg)
+	if !st.Connected || st.Error != "" {
+		return fmt.Errorf("connect MCP server %q: %s", name, cmp.Or(st.Error, "handshake failed"))
+	}
+	r.refreshSystemPrompt()
+	return nil
+}
+
 // Doctor returns comprehensive diagnostics across providers, sandbox, browser, tools, plugins, and MCP.
 func (r *Runtime) Doctor() DoctorReport {
+	prov, model := r.engine.ActiveModel()
 	r.mu.RLock()
 	cfg := r.Config
-	creds := r.Credentials
+	cfg.Profiles = maps.Clone(r.Config.Profiles)
+	apiKeyOK := cfg.ResolveAPIKey(r.Credentials, prov) != ""
 	skillsMgr := r.Skills
 	trusted := r.Trusted
 	r.mu.RUnlock()
 
-	prov, model := r.engine.ActiveModel()
 	active, deferred := r.Registry.ListNames()
 	bPath, bOK := browser.Available(cfg.Web.BrowserBinary)
 	return DoctorReport{
@@ -608,7 +654,7 @@ func (r *Runtime) Doctor() DoctorReport {
 		TrustedWorkspace: trusted,
 		Provider:         prov,
 		Model:            model,
-		APIKeyConfigured: cfg.ResolveAPIKey(creds, prov) != "",
+		APIKeyConfigured: apiKeyOK,
 		ApprovalMode:     r.Policy.Mode(),
 		Sandbox:          r.Sandbox.Probe(),
 		BrowserAvailable: bOK,

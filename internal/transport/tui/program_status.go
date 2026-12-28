@@ -51,7 +51,7 @@ var programStatusTable = map[programStatus]programStatusFields{
 	psError:          {state: "error", message: "Work failed"},
 	psTimeout:        {state: "error", message: "Run timed out"},
 	psBudgetLimit:    {state: "error", message: "Run reached its cost budget"},
-	psTurnLimit:      {state: "error", message: "Run reached its turn limit"},
+	psTurnLimit:      {state: "idle", message: "Paused at the configured turn limit"},
 	psOutputLimit:    {state: "error", message: "Model reached its output limit"},
 }
 

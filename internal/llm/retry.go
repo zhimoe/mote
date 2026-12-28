@@ -64,10 +64,14 @@ func ClassifyHTTPStatus(provider string, status int, hdr http.Header, body strin
 		kind = ErrKindOverloaded
 	case status >= 500:
 		kind = ErrKindServer
-	case status == 400 || status == 413 || status == 422:
+	case status == 413:
+		kind = ErrKindContextOverflow
+	case status == 400 || status == 422:
 		if strings.Contains(lower, "context_length") ||
 			strings.Contains(lower, "maximum context") ||
 			strings.Contains(lower, "too many tokens") ||
+			strings.Contains(lower, "token count exceeds") ||
+			strings.Contains(lower, "request_too_large") ||
 			strings.Contains(lower, "prompt is too long") {
 			kind = ErrKindContextOverflow
 		} else {

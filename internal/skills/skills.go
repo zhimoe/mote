@@ -99,7 +99,20 @@ func DiscoverWithDisabled(workspace string, extraDirs []string, trusted bool, di
 		)
 	}
 	for _, d := range extraDirs {
-		dirs = append(dirs, location{config.ExpandHome(d), "configured"})
+		expanded := config.ExpandHome(d)
+		if !trusted {
+			if !filepath.IsAbs(expanded) {
+				continue
+			}
+			if workspace != "" {
+				if absWS, err := filepath.Abs(workspace); err == nil {
+					if rel, relErr := filepath.Rel(absWS, filepath.Clean(expanded)); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						continue
+					}
+				}
+			}
+		}
+		dirs = append(dirs, location{expanded, "configured"})
 	}
 
 	for _, dir := range dirs {

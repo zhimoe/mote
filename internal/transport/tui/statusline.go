@@ -48,7 +48,7 @@ type statusBadge struct {
 // statusInfo is the transport-agnostic input for the bottom status line.
 // Mote, jig and ris share this layout contract:
 //
-//	● <mode> · <model>[:<effort>] · <cwd> (<branch>)   ctx N% · ↑in ↓out tok   <hint>
+//	▪ <mode> · <model>[:<effort>] · <cwd> (<branch>)   ctx N% · ↑in ↓out tok   <hint>
 //
 // The left side is session identity/state, the right side is context/usage
 // telemetry and an optional contextual hint. Narrow terminals drop optional
@@ -104,7 +104,7 @@ func statusJoin(parts ...string) string {
 func statusLeft(mode, model, cwd, branch string, badges []statusBadge) string {
 	var out strings.Builder
 	if mode != "" {
-		out.WriteString(statusModeStyle(mode).Render("● " + mode))
+		out.WriteString(statusModeStyle(mode).Render("▪ " + mode))
 	}
 	sep := dimStyle.Render(" · ")
 	if model != "" {

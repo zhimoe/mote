@@ -42,20 +42,17 @@ func (e *Engine) ExecuteToolGate(
 			event := ""
 			if result.IsError {
 				event = "tool_failure"
-			} else {
-				switch tc.Name {
-				case "edit_file", "write_file", "apply_patch", "delete_file", "move_file":
-					event = "file_changed"
-				}
+			} else if paths := protocol.ExtractToolPaths(tc.Name, tc.Arguments, true); len(paths) > 0 {
+				event = "file_changed"
 			}
 			if event != "" {
 				hookCtx := ctx
 				if event == "tool_failure" {
 					hookCtx = context.WithoutCancel(ctx)
 				}
-				hookPath := tc.Arguments["path"]
-				if hookPath == nil && tc.Name == "move_file" {
-					hookPath = cmp.Or(tc.Arguments["destination"], tc.Arguments["source"])
+				var hookPath any = tc.Arguments["path"]
+				if paths := protocol.ExtractToolPaths(tc.Name, tc.Arguments, true); len(paths) > 0 {
+					hookPath = paths[0]
 				}
 				e.plugins.RunHooks(hookCtx, event, map[string]any{"session_id": sessionID, "tool": tc.Name, "path": hookPath})
 			}
@@ -364,13 +361,15 @@ func (e *Engine) ExecuteToolGate(
 				res.Content += "\n" + rules
 			}
 		}
-		if path != "" && e.Diagnostics != nil && (tc.Name == "edit_file" || tc.Name == "write_file") && tools.Allowed(ctx, "lsp") && tools.Allowed(ctx, "read_file") {
-			args := map[string]any{"path": path, "action": "diagnostics"}
-			d, _ := e.policy.Evaluate(sessionID, "lsp", protocol.RiskRead, args)
-			read, _ := e.policy.Evaluate(sessionID, "read_file", protocol.RiskRead, args)
-			if d == security.DecisionAllow && read == security.DecisionAllow {
-				if diag := e.Diagnostics(ctx, path); diag != "" {
-					res.Content += diag
+		if e.Diagnostics != nil && (tc.Name == "edit_file" || tc.Name == "write_file" || tc.Name == "apply_patch") && tools.Allowed(ctx, "lsp") && tools.Allowed(ctx, "read_file") {
+			for _, mutatedPath := range protocol.ExtractToolPaths(tc.Name, tc.Arguments, true) {
+				args := map[string]any{"path": mutatedPath, "action": "diagnostics"}
+				d, _ := e.policy.Evaluate(sessionID, "lsp", protocol.RiskRead, args)
+				read, _ := e.policy.Evaluate(sessionID, "read_file", protocol.RiskRead, args)
+				if d == security.DecisionAllow && read == security.DecisionAllow {
+					if diag := e.Diagnostics(ctx, mutatedPath); diag != "" {
+						res.Content += diag
+					}
 				}
 			}
 		}

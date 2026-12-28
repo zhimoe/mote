@@ -155,7 +155,7 @@ func (m *model) stepChecklistLines(width int) []string {
 		var iconStyle, titleStyle lipgloss.Style
 		switch item.Status {
 		case "in_progress":
-			icon, iconStyle, titleStyle = "●", taskStyle, activeTitleStyle
+			icon, iconStyle, titleStyle = "▸", taskStyle, activeTitleStyle
 		case "completed", "done":
 			icon, iconStyle, titleStyle = "✓", successStyle, mutedStyle
 		case "failed":
@@ -163,7 +163,7 @@ func (m *model) stepChecklistLines(width int) []string {
 		case "skipped":
 			icon, iconStyle, titleStyle = "⊘", dimStyle, dimStyle
 		default:
-			icon, iconStyle, titleStyle = "○", mutedStyle, dimStyle
+			icon, iconStyle, titleStyle = "-", mutedStyle, dimStyle
 		}
 		title := truncateCells(oneLine(item.Title), max(10, width-6))
 		out = append(out, "  "+iconStyle.Render(icon)+" "+titleStyle.Render(title))

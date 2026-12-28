@@ -49,7 +49,7 @@ type Response struct {
 	StopReason string
 }
 
-// Provider is the unified interface implemented by DeepSeek, OpenAI, and Anthropic adapters.
+// Provider is the unified streaming interface implemented by DeepSeek, OpenAI (Chat Completions & Responses), Anthropic, and Gemini adapters.
 type Provider interface {
 	Name() string
 	Stream(ctx context.Context, req Request, onDelta func(Delta)) (Response, error)
@@ -173,6 +173,18 @@ func EstimateCost(model string, u protocol.Usage) float64 {
 		inPerM, outPerM, cachePerM = 3.0, 15.0, 0.30
 	case strings.Contains(m, "claude-3-5-haiku"), strings.Contains(m, "claude-haiku"):
 		inPerM, outPerM, cachePerM = 0.80, 4.0, 0.08
+	case strings.Contains(m, "gemini-2.5-flash-lite"), strings.Contains(m, "gemini-2.0-flash-lite"):
+		inPerM, outPerM, cachePerM = 0.10, 0.40, 0.025
+	case strings.Contains(m, "gemini-2.5-flash"), strings.Contains(m, "gemini-2.0-flash"), strings.Contains(m, "gemini-flash"):
+		inPerM, outPerM, cachePerM = 0.30, 2.50, 0.075
+	case strings.Contains(m, "gemini-2.5-pro"), strings.Contains(m, "gemini-pro"), strings.Contains(m, "gemini"):
+		inPerM, outPerM, cachePerM = 1.25, 10.0, 0.31
+	case strings.Contains(m, "gpt-5-nano"):
+		inPerM, outPerM, cachePerM = 0.05, 0.40, 0.005
+	case strings.Contains(m, "gpt-5-mini"):
+		inPerM, outPerM, cachePerM = 0.25, 2.0, 0.025
+	case strings.Contains(m, "gpt-5"):
+		inPerM, outPerM, cachePerM = 1.25, 10.0, 0.125
 	case strings.Contains(m, "gpt-4.1-nano"):
 		inPerM, outPerM, cachePerM = 0.10, 0.40, 0.025
 	case strings.Contains(m, "gpt-4.1-mini"), strings.Contains(m, "gpt-4o-mini"):
@@ -181,6 +193,10 @@ func EstimateCost(model string, u protocol.Usage) float64 {
 		inPerM, outPerM, cachePerM = 2.0, 8.0, 0.50
 	case strings.Contains(m, "o4-mini"), strings.Contains(m, "o3-mini"):
 		inPerM, outPerM, cachePerM = 1.10, 4.40, 0.275
+	case strings.Contains(m, "o3-pro"), strings.Contains(m, "o1-pro"):
+		inPerM, outPerM, cachePerM = 20.0, 80.0, 5.0
+	case strings.Contains(m, "o3"), strings.Contains(m, "o1"):
+		inPerM, outPerM, cachePerM = 2.0, 8.0, 0.50
 	default:
 		// Budget fallback for unlisted models. Override using prices_per_million.
 		inPerM, outPerM, cachePerM = 15, 75, 15

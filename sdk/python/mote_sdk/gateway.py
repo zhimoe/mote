@@ -260,10 +260,13 @@ class MoteGatewayClient:
 
     def queue(self, workspace_id: str, session_id: str) -> dict[str, Any]:
         data = self._request("GET", self._session(workspace_id, session_id, "queue"))
-        return {
+        out: dict[str, Any] = {
             "steering": data.get("steering") or [],
             "followup": data.get("followup") or [],
         }
+        if isinstance(data.get("revision"), int):
+            out["revision"] = data["revision"]
+        return out
 
     def run_status(self, workspace_id: str, session_id: str, turn_id: str) -> dict[str, Any]:
         return self._request(

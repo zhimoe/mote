@@ -58,6 +58,9 @@ func TestAnthropicMergesConsecutiveUserAndToolMessages(t *testing.T) {
 	if resp.Text != "ok" {
 		t.Fatalf("text = %q, want ok", resp.Text)
 	}
+	if len(seenRoles) < 3 {
+		t.Fatalf("expected merged non-empty seenRoles slice, got %v", seenRoles)
+	}
 	for i := 1; i < len(seenRoles); i++ {
 		if seenRoles[i] == seenRoles[i-1] {
 			t.Fatalf("consecutive identical roles sent to Anthropic: %v", seenRoles)

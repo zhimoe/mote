@@ -2,9 +2,15 @@ version: "2"
 linters:
   default: none
   enable:
+    - bodyclose
     - errcheck
+    - errorlint
+    - forcetypeassert
     - govet
     - ineffassign
+    - nilerr
+    - rowserrcheck
+    - sqlclosecheck
     - staticcheck
     - unused
   settings:
@@ -16,5 +22,5 @@ linters:
     rules:
       - linters: [errcheck]
         path-except: 'internal/(config/config|store/[a-z_]+|core/engine/[a-z_]+|tools/web/web|tools/browser/browser|proc/[a-z_]+|security/audit|tools/coding/fs)\.go$'
-      - linters: [errcheck]
+      - linters: [bodyclose, errcheck, forcetypeassert]
         path: _test\.go$

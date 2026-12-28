@@ -30,6 +30,7 @@ type Options struct {
 	SpillDir     string
 	MaxReadBytes int
 	Journal      workspace.Journal
+	AllowRead    func(ctx context.Context, relPath string) bool
 	OnPlanUpdate func(ctx context.Context, items []protocol.PlanItem)
 }
 

@@ -254,9 +254,9 @@ func classifyDestructiveCommandDepth(cmd string, depth int) (string, bool) {
 	return "", false
 }
 
-// gitMetadataWordPattern matches a `.git` path component embedded in a shell
-// word (a path token, `--file=.git/config`, or an inline script argument).
-var gitMetadataWordPattern = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.-])\.git(?:/|$|[^A-Za-z0-9_.-])`)
+// gitMetadataWordPattern matches a `.git` path component or user Git config
+// (`~/.gitconfig`, `~/.config/git`) embedded in a shell word.
+var gitMetadataWordPattern = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.-])(?:\.git|\.gitconfig|\.config/git)(?:/|$|[^A-Za-z0-9_.-])`)
 
 // isGitMetadataPath reports whether a filesystem path points at or inside a
 // `.git` metadata directory (or the `.git` pointer file used by worktrees).
@@ -740,7 +740,8 @@ func sensitivePathReason(abs string) (string, bool) {
 			return "touches environment secret file (" + base + ")", true
 		}
 	}
-	if slices.Contains(strings.Split(strings.TrimPrefix(slash, "/"), "/"), ".git") ||
+	if base == ".gitconfig" || strings.Contains(slash, "/.config/git/") || strings.HasSuffix(slash, "/.config/git") ||
+		slices.Contains(strings.Split(strings.TrimPrefix(slash, "/"), "/"), ".git") ||
 		strings.Contains(slash, "/.git/hooks/") || strings.HasSuffix(slash, "/.git/config") {
 		return "modifies protected Git metadata", true
 	}

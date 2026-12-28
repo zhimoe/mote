@@ -2,8 +2,10 @@ package mote_test
 
 import (
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,79 +13,102 @@ import (
 	"testing"
 )
 
-// TestExportedAPINoUnnameableInternalTypes inspects pkg/mote's exported declarations to ensure
-// no exported function, method, struct field, or interface signature leaks an internal/ package type
-// directly (outside of explicit public type aliases).
+// TestExportedAPINoUnnameableInternalTypes type-checks pkg/mote and recursively
+// walks every exported function, method, struct field, and aliased type to ensure
+// no exported signature or field reaches an internal/* named type that is not
+// itself publicly re-exported by pkg/mote.
 func TestExportedAPINoUnnameableInternalTypes(t *testing.T) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "sdk.go", nil, 0)
 	if err != nil {
 		t.Fatalf("parse sdk.go: %v", err)
 	}
+	conf := types.Config{
+		Importer: importer.ForCompiler(fset, "source", nil),
+	}
+	pkg, err := conf.Check("github.com/zhimoe/mote/pkg/mote", fset, []*ast.File{f}, nil)
+	if err != nil {
+		t.Fatalf("typecheck pkg/mote: %v", err)
+	}
 
-	internalPkgs := make(map[string]bool)
-	for _, imp := range f.Imports {
-		path := strings.Trim(imp.Path.Value, `"`)
-		if strings.Contains(path, "/internal/") {
-			name := filepath.Base(path)
-			if imp.Name != nil {
-				name = imp.Name.Name
-			}
-			internalPkgs[name] = true
+	// Collect all underlying types publicly named (defined or aliased) in pkg/mote.
+	publicNamed := make(map[types.Type]string)
+	scope := pkg.Scope()
+	for _, name := range scope.Names() {
+		obj := scope.Lookup(name)
+		if tn, ok := obj.(*types.TypeName); ok && tn.Exported() {
+			publicNamed[types.Unalias(tn.Type())] = name
 		}
 	}
 
-	checkExpr := func(owner string, expr ast.Expr) {
-		ast.Inspect(expr, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok {
-				if id, ok := sel.X.(*ast.Ident); ok && internalPkgs[id.Name] {
-					t.Errorf("exported API %s exposes internal package type %s.%s", owner, id.Name, sel.Sel.Name)
+	visited := make(map[types.Type]bool)
+	var walk func(owner string, typ types.Type)
+	walk = func(owner string, typ types.Type) {
+		if typ == nil {
+			return
+		}
+		typ = types.Unalias(typ)
+		if named, ok := typ.(*types.Named); ok {
+			if objPkg := named.Obj().Pkg(); objPkg != nil && strings.Contains(objPkg.Path(), "/internal/") {
+				if _, ok := publicNamed[named]; !ok {
+					t.Errorf("exported API %s exposes unnameable internal type %s.%s (not re-exported by pkg/mote)", owner, objPkg.Path(), named.Obj().Name())
 				}
 			}
-			return true
-		})
-	}
-
-	for _, decl := range f.Decls {
-		switch d := decl.(type) {
-		case *ast.FuncDecl:
-			if !d.Name.IsExported() {
-				continue
+			if visited[named] {
+				return
 			}
-			// Skip methods on unexported receiver types (e.g. internal adapters).
-			if d.Recv != nil && len(d.Recv.List) > 0 {
-				recvType := d.Recv.List[0].Type
-				if star, ok := recvType.(*ast.StarExpr); ok {
-					recvType = star.X
-				}
-				if id, ok := recvType.(*ast.Ident); ok && !id.IsExported() {
-					continue
+			visited[named] = true
+			walk(owner, named.Underlying())
+			for i := range named.NumMethods() {
+				m := named.Method(i)
+				if m.Exported() {
+					walk(owner+"."+m.Name(), m.Type())
 				}
 			}
-			checkExpr("func "+d.Name.Name, d.Type)
-		case *ast.GenDecl:
-			if d.Tok != token.TYPE {
-				continue
+			return
+		}
+		switch u := typ.(type) {
+		case *types.Pointer:
+			walk(owner, u.Elem())
+		case *types.Slice:
+			walk(owner, u.Elem())
+		case *types.Array:
+			walk(owner, u.Elem())
+		case *types.Map:
+			walk(owner+"[key]", u.Key())
+			walk(owner+"[val]", u.Elem())
+		case *types.Chan:
+			walk(owner, u.Elem())
+		case *types.Struct:
+			for i := range u.NumFields() {
+				fld := u.Field(i)
+				if fld.Exported() {
+					walk(owner+"."+fld.Name(), fld.Type())
+				}
 			}
-			for _, spec := range d.Specs {
-				ts := spec.(*ast.TypeSpec)
-				if !ts.Name.IsExported() || ts.Assign.IsValid() {
-					// Explicit public type aliases (type X = protocol.X) are re-exported by design.
-					continue
+		case *types.Interface:
+			for i := range u.NumMethods() {
+				m := u.Method(i)
+				if m.Exported() {
+					walk(owner+"."+m.Name(), m.Type())
 				}
-				if st, ok := ts.Type.(*ast.StructType); ok {
-					for _, field := range st.Fields.List {
-						for _, name := range field.Names {
-							if name.IsExported() {
-								checkExpr("type "+ts.Name.Name+"."+name.Name, field.Type)
-							}
-						}
-					}
-					continue
-				}
-				checkExpr("type "+ts.Name.Name, ts.Type)
+			}
+		case *types.Signature:
+			for i := range u.Params().Len() {
+				walk(owner+"(param)", u.Params().At(i).Type())
+			}
+			for i := range u.Results().Len() {
+				walk(owner+"(result)", u.Results().At(i).Type())
 			}
 		}
+	}
+
+	for _, name := range scope.Names() {
+		obj := scope.Lookup(name)
+		if !obj.Exported() {
+			continue
+		}
+		walk(name, obj.Type())
 	}
 }
 

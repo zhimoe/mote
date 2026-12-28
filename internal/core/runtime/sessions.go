@@ -25,7 +25,7 @@ func (r *Runtime) RenameSession(ctx context.Context, id, title string) error {
 	if err != nil {
 		return err
 	}
-	if sess.Workspace != r.Config.Workspace {
+	if !sameWorkspacePath(sess.Workspace, r.Config.Workspace) {
 		return store.ErrNotFound
 	}
 	sess.Title = title
@@ -119,7 +119,7 @@ func (r *Runtime) LoadSession(ctx context.Context, id string) (protocol.Session,
 	if err != nil {
 		return protocol.Session{}, nil, err
 	}
-	if sess.Workspace != r.Config.Workspace {
+	if !sameWorkspacePath(sess.Workspace, r.Config.Workspace) {
 		return protocol.Session{}, nil, store.ErrNotFound
 	}
 	msgs, err := r.Store.ListBranch(ctx, id, "")

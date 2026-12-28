@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mote_sdk import MoteRPCError, MoteSubprocessClient, __version__
+from mote_sdk import MoteRPCError, MoteSubprocessClient, MoteTimeoutError, __version__
+from mote_sdk._sse import iter_sse
+from mote_sdk._stream import collect_terminal_result
 from test_http import fixture
 
 
@@ -107,6 +109,51 @@ class TestMoteSubprocessSDK(unittest.TestCase):
             with self.assertRaises(MoteRPCError) as caught:
                 rpc.call("does.not.exist")
             self.assertEqual(caught.exception.rpc_code, -32000)
+
+    def test_rpc_callback_exception_does_not_terminate_child(self) -> None:
+        binary = os.environ.get("MOTE_TEST_BIN", "mote")
+        with tempfile.TemporaryDirectory() as home, fixture(home):
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": home,
+                "MOTE_DATA_DIR": home,
+                "MOTE_CONFIG_DIR": home,
+                "MOTE_DISABLE_RUNTIME_ENV": "1",
+                "DEEPSEEK_API_KEY": "local-fixture",
+            }
+            with patch.dict(os.environ, env):
+                args = ["--workspace", home, "--provider", "deepseek", "--model", "deepseek-flash", "--no-mcp"]
+                with MoteSubprocessClient(binary=binary, extra_args=args) as rpc:
+                    sid = rpc.create_session("cb-safe")["id"]
+
+                    def bad_cb(_ev):
+                        raise RuntimeError("boom in user callback")
+
+                    res = rpc.run_turn(sid, "hello", on_event=bad_cb)
+                    self.assertEqual(res["session_id"], sid)
+                    # Subprocess remains alive for subsequent RPC calls.
+                    self.assertGreater(rpc.doctor()["active_tools"], 0)
+
+    def test_terminal_result_stops_at_turn_user_boundary_and_sse_deadline(self) -> None:
+        class _FakeAdapter:
+            def get_traces(self, _sid: str):
+                return [{"turn_id": "t2", "stop_reason": "cancelled", "steps": 1}]
+
+            def get_messages(self, _sid: str):
+                return {
+                    "messages": [
+                        {"role": "user", "content": "turn 1"},
+                        {"role": "assistant", "content": "stale turn 1 answer"},
+                        {"role": "user", "content": "turn 2"},
+                    ]
+                }
+
+        res = collect_terminal_result(_FakeAdapter(), "s1", "t2", {"status": "finished", "stop_reason": "cancelled"})  # type: ignore[arg-type]
+        self.assertEqual(res.text, "")
+        self.assertEqual(res.stop_reason, "cancelled")
+
+        with self.assertRaises(MoteTimeoutError):
+            list(iter_sse([": ping\n", "\n"], deadline=0.0))
 
 
 if __name__ == "__main__":

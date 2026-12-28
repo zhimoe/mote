@@ -72,7 +72,7 @@ func (s *SQLiteStore) SaveArtifact(ctx context.Context, a protocol.Artifact, dat
 	}
 	// Count and insert in one statement, including concurrent uploads.
 	res, err := s.db.ExecContext(ctx, `INSERT INTO artifacts(id,session_id,metadata,content)
-    SELECT ?,id,?,? FROM sessions WHERE id=? AND (?='' OR workspace=?)
+    SELECT ?,id,?,? FROM sessions WHERE id=? AND (?='' OR `+wsMatch("workspace")+`)
     AND (SELECT count(*) FROM artifacts WHERE session_id=?)<?`,
 		a.ID, string(meta), data, a.SessionID, s.workspace, s.workspace, a.SessionID, limit)
 	if err != nil {
@@ -117,7 +117,7 @@ func (s *SQLiteStore) GetArtifact(ctx context.Context, sid, id string) (protocol
 	var a protocol.Artifact
 	var raw, data []byte
 	err := s.db.QueryRowContext(ctx, `SELECT metadata,content FROM artifacts JOIN sessions ON sessions.id=artifacts.session_id
-    WHERE session_id=? AND artifacts.id=? AND (?='' OR workspace=?)`, sid, id, s.workspace, s.workspace).Scan(&raw, &data)
+    WHERE session_id=? AND artifacts.id=? AND (?='' OR `+wsMatch("workspace")+`)`, sid, id, s.workspace, s.workspace).Scan(&raw, &data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, nil, ErrNotFound
 	}

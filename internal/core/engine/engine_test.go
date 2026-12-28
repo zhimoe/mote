@@ -247,13 +247,17 @@ func TestMaxTurnsTerminalStopReason(t *testing.T) {
 	eng.SetProvider("mock", "mock-model", alwaysToolProvider{})
 
 	var doneStopReason string
+	var notice string
 	trace, err := eng.RunTurn(t.Context(), TurnInput{
 		SessionID: "s-maxturns",
 		Prompt:    "keep calling noop",
 		MaxTurns:  2,
 	}, func(ev protocol.Event) {
-		if ev.Type == protocol.EventDone {
+		switch ev.Type {
+		case protocol.EventDone:
 			doneStopReason, _ = ev.Payload["stop_reason"].(string)
+		case protocol.EventNotice:
+			notice, _ = ev.Payload["message"].(string)
 		}
 	})
 	if err != nil {
@@ -265,9 +269,65 @@ func TestMaxTurnsTerminalStopReason(t *testing.T) {
 	if doneStopReason != "max_turns" {
 		t.Fatalf("EventDone stop_reason = %q, want max_turns", doneStopReason)
 	}
+	if !strings.Contains(notice, "agent.max_turns") || !strings.Contains(notice, "continue") {
+		t.Fatalf("notice = %q, want actionable turn-limit pause message", notice)
+	}
 	traces, err := st.ListTraces(t.Context(), "s-maxturns", 10)
 	if err != nil || len(traces) != 1 || traces[0].StopReason != "max_turns" {
 		t.Fatalf("stored trace mismatch: traces=%+v err=%v", traces, err)
+	}
+}
+
+type longToolProvider struct{ steps int }
+
+func (p *longToolProvider) Name() string { return "long-tool" }
+func (p *longToolProvider) Stream(_ context.Context, _ llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+	if p.steps >= 60 {
+		return llm.Response{Text: "done", StopReason: "end_turn"}, nil
+	}
+	p.steps++
+	return llm.Response{ToolCalls: []protocol.ToolCall{{
+		ID:        fmt.Sprintf("tc-%d", p.steps),
+		Name:      "tick",
+		Arguments: map[string]any{"step": p.steps},
+	}}}, nil
+}
+
+func TestUnlimitedTurnsByDefault(t *testing.T) {
+	eng, _ := newTestEngineWithSQLite(t, t.TempDir())
+	if eng.cfg.Agent.MaxTurns != 0 {
+		t.Fatalf("default max_turns = %d, want 0 (unlimited)", eng.cfg.Agent.MaxTurns)
+	}
+	eng.registry.Register(&tools.FuncTool{
+		ToolName: "tick",
+		Risk:     protocol.RiskRead,
+		ExecuteFn: func(_ context.Context, args map[string]any) (string, error) {
+			return fmt.Sprintf("ok-%v", args["step"]), nil
+		},
+	})
+	provider := &longToolProvider{}
+	eng.SetProvider("mock", "mock-model", provider)
+	var notices []string
+	trace, err := eng.RunTurn(t.Context(), TurnInput{SessionID: "s-unlimited", Prompt: "run 60 steps"}, func(ev protocol.Event) {
+		if ev.Type == protocol.EventNotice {
+			if msg, _ := ev.Payload["message"].(string); msg != "" {
+				notices = append(notices, msg)
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if provider.steps != 60 || trace.StopReason != "end_turn" {
+		t.Fatalf("steps=%d stop=%q, want 60/end_turn", provider.steps, trace.StopReason)
+	}
+	if trace.Steps != 61 {
+		t.Fatalf("trace.Steps = %d, want 61", trace.Steps)
+	}
+	for _, msg := range notices {
+		if strings.Contains(strings.ToLower(msg), "turn limit") || strings.Contains(msg, "maximum turns") {
+			t.Fatalf("unexpected turn-limit notice: %q", msg)
+		}
 	}
 }
 
@@ -711,9 +771,22 @@ func (p splitProvider) Stream(_ context.Context, _ llm.Request, emit func(llm.De
 	return llm.Response{}, errors.New(p.secret)
 }
 
+type splitCompleteProvider struct {
+	okProvider
+	secret string
+}
+
+func (p splitCompleteProvider) Stream(_ context.Context, _ llm.Request, emit func(llm.Delta)) (llm.Response, error) {
+	full := "before " + p.secret + " after"
+	for _, ch := range full {
+		emit(llm.Delta{Text: string(ch), Thinking: string(ch)})
+	}
+	return llm.Response{Text: full, Thinking: full, StopReason: "end_turn"}, nil
+}
+
 func TestSplitSecrets(t *testing.T) {
 	for _, secret := range []string{"test-only-secret-value", "sk-" + strings.Repeat("x", 40), "Bearer abc123456789", "ghp_" + strings.Repeat("7", 30), "AKIA1234567890123456", "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"} {
-		e, _ := newTestEngineWithSQLite(t, t.TempDir())
+		e, st := newTestEngineWithSQLite(t, t.TempDir())
 		e.redactor = security.NewRedactor("test-only-secret-value")
 		e.SetProvider("test", "test", splitProvider{secret: secret})
 		seen := map[protocol.EventType]string{}
@@ -730,6 +803,21 @@ func TestSplitSecrets(t *testing.T) {
 			want, _ := e.redactor.RedactString("before " + secret + " after")
 			if got != want {
 				t.Errorf("%s: %q", typ, got)
+			}
+		}
+
+		// Normal completion must also persist redacted user/assistant messages and FTS index text.
+		e.SetProvider("test", "test", splitCompleteProvider{secret: secret})
+		if _, err := e.RunTurn(t.Context(), TurnInput{SessionID: "split-ok", Prompt: "prompt " + secret}, nil); err != nil {
+			t.Fatalf("normal turn failed: %v", err)
+		}
+		persisted, err := st.ListBranch(t.Context(), "split-ok", "")
+		if err != nil || len(persisted) < 2 {
+			t.Fatalf("ListBranch: %v %+v", err, persisted)
+		}
+		for _, m := range persisted {
+			if strings.Contains(m.Content, secret) || strings.Contains(m.Thinking, secret) {
+				t.Fatalf("unredacted secret persisted in SQLite message (%s): content=%q thinking=%q", m.Role, m.Content, m.Thinking)
 			}
 		}
 	}

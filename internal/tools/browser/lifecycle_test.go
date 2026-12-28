@@ -133,8 +133,15 @@ func TestChromePersistentProfileRoundTrip(t *testing.T) {
 		t.Fatalf("run1 close: %v", err)
 	}
 
-	// Give Chrome a moment to flush SQLite cookie/storage files on disk.
-	time.Sleep(800 * time.Millisecond)
+	// Wait until the closed Chrome session creates its profile directory instead of sleeping blindly.
+	profDir := filepath.Join(dataDir, "browser-profile")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(profDir); statErr == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	// Run 2: brand new registry/manager/session name reusing the same browser-profile dir.
 	reg2 := tools.NewRegistry()
@@ -151,7 +158,6 @@ func TestChromePersistentProfileRoundTrip(t *testing.T) {
 	if !strings.Contains(txt, "employee-token-12345") || !strings.Contains(txt, "alice") {
 		t.Fatalf("expected persisted cookie & localStorage after close/reopen, got: %q", txt)
 	}
-	profDir := filepath.Join(dataDir, "browser-profile")
 	if _, err := os.Stat(profDir); err != nil {
 		t.Fatalf("expected profile dir to remain on disk: %v", err)
 	}
@@ -174,7 +180,7 @@ func TestProcessErrors(t *testing.T) {
 	}
 	for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
 		ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
-		if want == context.Canceled {
+		if errors.Is(want, context.Canceled) {
 			cancel()
 		}
 		_, err := tool.Execute(ctx, map[string]any{"action": "snapshot"})

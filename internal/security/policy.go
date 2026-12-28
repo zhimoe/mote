@@ -116,6 +116,17 @@ func (p *PolicyEngine) GrantSession(sessionID, toolName string, args map[string]
 			return
 		}
 	}
+	if toolName == "browser" {
+		if origin, ok := BrowserOrigin(args); ok {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.sessionGrants[sessionID] == nil {
+				p.sessionGrants[sessionID] = make(map[string]bool)
+			}
+			p.sessionGrants[sessionID]["browser:origin:"+origin] = true
+			return
+		}
+	}
 	key := grantKey(toolName, args)
 	if key == "" {
 		return
@@ -154,16 +165,28 @@ func (p *PolicyEngine) hasSessionGrant(sessionID, toolName string, args map[stri
 			return true
 		}
 	}
+	if toolName == "browser" {
+		if origin, ok := BrowserOrigin(args); ok {
+			return grants["browser:origin:"+origin]
+		}
+		if action, _ := args["action"].(string); strings.TrimSpace(action) == "open" {
+			return false
+		}
+	}
 	return grants[grantKey(toolName, args)]
 }
 
 func grantKey(name string, args map[string]any) string {
-	// Scope browser session grants per action (e.g. eval, click, open) so
-	// "always allow in this session" does not re-prompt for every distinct ref
-	// or JS expression.
+	// Scope non-navigation browser session grants per action (e.g. eval, click)
+	// while URL-bearing navigation grants are scoped by canonical origin above.
 	if name == "browser" {
-		if action, ok := args["action"].(string); ok && strings.TrimSpace(action) != "" {
-			return "browser:action:" + strings.TrimSpace(action)
+		if _, hasURL := BrowserOrigin(args); !hasURL {
+			if action, ok := args["action"].(string); ok {
+				action = strings.TrimSpace(action)
+				if action != "" && action != "open" {
+					return "browser:action:" + action
+				}
+			}
 		}
 	}
 	b, err := json.Marshal(args, json.Deterministic(true))
@@ -199,6 +222,17 @@ func WebFetchOrigin(raw string) (string, bool) {
 		return scheme + "://[" + host + "]", true
 	}
 	return scheme + "://" + host, true
+}
+
+// BrowserOrigin extracts the canonical HTTP(S) origin when browser arguments
+// specify a target URL (such as action="open").
+func BrowserOrigin(args map[string]any) (string, bool) {
+	raw, _ := args["url"].(string)
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	return WebFetchOrigin(raw)
 }
 
 // WebFetchOrigins returns the sorted unique canonical origins for all URLs in

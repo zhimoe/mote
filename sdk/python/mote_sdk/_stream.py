@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import Any, Callable, Iterator, Protocol
 
 from .errors import MoteHTTPError, MoteStreamError, MoteTimeoutError
@@ -169,7 +170,10 @@ def collect_terminal_result(adapter: StreamAdapter, session_id: str, turn_id: st
         history = None
     if isinstance(history, dict):
         for message in reversed(history.get("messages") or []):
-            if message.get("role") == "assistant" and message.get("content"):
+            role = message.get("role")
+            if role == "user" and message.get("kind", "") != "steer":
+                break
+            if role == "assistant" and message.get("content"):
                 text = str(message.get("content", ""))
                 thinking = str(message.get("thinking", "") or "")
                 break
@@ -243,6 +247,7 @@ def run_streamed_turn(
     done_seen = False
 
     stream_timeout = 0.5 if terminal_run is not None else timeout
+    deadline = (time.monotonic() + stream_timeout) if stream_timeout is not None else None
     try:
         stream = adapter.stream_events(
             session_id,
@@ -251,6 +256,8 @@ def run_streamed_turn(
             timeout=stream_timeout,
         )
         for event in stream:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise MoteTimeoutError(f"event stream timed out while waiting for {turn_id}")
             events.append(event)
             if on_event is not None:
                 on_event(event)

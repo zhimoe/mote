@@ -259,14 +259,6 @@ func (s *Session) PublishLocked(ev protocol.Event) protocol.Event {
 	if ev.SessionID == "" {
 		ev.SessionID = s.sid
 	}
-	switch ev.Type {
-	case protocol.EventTurnStart, protocol.EventToolCallStart, protocol.EventToolCallResult, protocol.EventDone:
-		s.draft.Reset()
-	case protocol.EventTextDelta:
-		if text, ok := ev.Payload["text"].(string); ok {
-			s.draft.WriteString(text)
-		}
-	}
 	nextSeq := s.lastSeq + 1
 	ev.Seq = nextSeq
 	if ev.ID == "" {
@@ -278,11 +270,19 @@ func (s *Session) PublishLocked(ev protocol.Event) protocol.Event {
 	if s.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.store.AppendEvent(ctx, ev); err != nil {
+			// Keep monotonic in-memory sequencing and live subscriber delivery
+			// intact even if SQLite persistence encounters a transient error.
 			slog.Error("append event", "session_id", s.sid, "error", err)
-			cancel()
-			return ev
 		}
 		cancel()
+	}
+	switch ev.Type {
+	case protocol.EventTurnStart, protocol.EventToolCallStart, protocol.EventToolCallResult, protocol.EventDone:
+		s.draft.Reset()
+	case protocol.EventTextDelta:
+		if text, ok := ev.Payload["text"].(string); ok {
+			s.draft.WriteString(text)
+		}
 	}
 	s.lastSeq = nextSeq
 	limit := s.maxRing

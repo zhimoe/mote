@@ -309,8 +309,13 @@ func (r *DockerRunner) Restore(ctx context.Context, inst WorkerInstance, snapsho
 	if info, err := os.Stat(absSnapshot); err != nil || !info.Mode().IsRegular() {
 		return errors.New("snapshot file not found")
 	}
+	if inst.ContainerID != "" {
+		if _, err := r.docker(ctx, "stop", inst.ContainerID); err != nil {
+			return fmt.Errorf("stop worker container before restore: %w", err)
+		}
+	}
 	script := fmt.Sprintf("find /data -mindepth 1 -delete && tar -xzf /backup/%s -C /data", rel)
-	_, err = r.docker(ctx, "run", "--rm",
+	_, restoreErr := r.docker(ctx, "run", "--rm",
 		"--network", "none",
 		"--entrypoint", "/bin/sh",
 		"-v", inst.Volume+":/data",
@@ -318,7 +323,12 @@ func (r *DockerRunner) Restore(ctx context.Context, inst WorkerInstance, snapsho
 		r.cfg.HelperImage,
 		"-c", script,
 	)
-	return err
+	if inst.ContainerID != "" {
+		if _, startErr := r.docker(ctx, "start", inst.ContainerID); startErr != nil {
+			return errors.Join(restoreErr, fmt.Errorf("restart worker container after restore: %w", startErr))
+		}
+	}
+	return restoreErr
 }
 
 func safeSnapshotName(name string) bool {

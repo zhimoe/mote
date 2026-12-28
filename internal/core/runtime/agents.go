@@ -24,7 +24,7 @@ func (r *Runtime) ListAgents(ctx context.Context, parentID string) ([]protocol.S
 	}
 	out := make([]protocol.Session, 0)
 	for _, sess := range sessions {
-		if sess.Workspace != r.Config.Workspace {
+		if !sameWorkspacePath(sess.Workspace, r.Config.Workspace) {
 			continue
 		}
 		if sess.ParentSession == parentID && strings.TrimSpace(sess.AgentProfile) != "" {
@@ -225,7 +225,7 @@ func (r *Runtime) cancelDescendants(ctx context.Context, root string) ([]string,
 	if err != nil {
 		return nil, nil, err
 	}
-	if sess.Workspace != r.Config.Workspace {
+	if !sameWorkspacePath(sess.Workspace, r.Config.Workspace) {
 		return nil, nil, store.ErrNotFound
 	}
 	sessions, err := r.Store.ListSessions(ctx, 0)
@@ -234,7 +234,7 @@ func (r *Runtime) cancelDescendants(ctx context.Context, root string) ([]string,
 	}
 	children := make(map[string][]string)
 	for _, s := range sessions {
-		if s.Workspace == sess.Workspace && strings.TrimSpace(s.AgentProfile) != "" {
+		if sameWorkspacePath(s.Workspace, sess.Workspace) && strings.TrimSpace(s.AgentProfile) != "" {
 			children[s.ParentSession] = append(children[s.ParentSession], s.ID)
 		}
 	}

@@ -756,3 +756,75 @@ func TestSessionSettingsSnapshotAndLimits(t *testing.T) {
 		t.Error(w.Code)
 	}
 }
+
+func TestLoopbackCSRFAndDNSRebinding(t *testing.T) {
+	rt, err := runtime.New(t.Context(), runtime.Options{
+		Workspace:      t.TempDir(),
+		InMemoryStore:  true,
+		ApprovalMode:   "auto",
+		DisableMCP:     true,
+		CustomProvider: echoProvider{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	srv := NewServer(rt, "", true)
+	defer srv.Shutdown(t.Context())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	send := func(method, path string, headers map[string]string, body string) int {
+		req, err := http.NewRequestWithContext(t.Context(), method, ts.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range headers {
+			if strings.EqualFold(k, "Host") {
+				req.Host = v
+			} else {
+				req.Header.Set(k, v)
+			}
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// DNS rebinding Host header is rejected on both GET and POST.
+	if code := send(http.MethodGet, "/api/v1/sessions", map[string]string{"Host": "rebind.attacker.tld"}, ""); code != http.StatusForbidden {
+		t.Fatalf("DNS rebinding GET = %d, want 403", code)
+	}
+	if code := send(http.MethodPost, "/api/v1/sessions", map[string]string{"Host": "rebind.attacker.tld", "Content-Type": "application/json"}, `{"title":"x"}`); code != http.StatusForbidden {
+		t.Fatalf("DNS rebinding POST = %d, want 403", code)
+	}
+
+	// Browser cross-origin headers (Origin / Sec-Fetch-Site) are rejected.
+	if code := send(http.MethodPost, "/api/v1/sessions", map[string]string{"Origin": "https://evil.example", "Content-Type": "application/json"}, `{"title":"x"}`); code != http.StatusForbidden {
+		t.Fatalf("cross-origin POST = %d, want 403", code)
+	}
+	if code := send(http.MethodPost, "/api/v1/sessions", map[string]string{"Origin": "null", "Content-Type": "application/json"}, `{"title":"x"}`); code != http.StatusForbidden {
+		t.Fatalf("null-origin POST = %d, want 403", code)
+	}
+	if code := send(http.MethodGet, "/api/v1/sessions", map[string]string{"Sec-Fetch-Site": "cross-site"}, ""); code != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site cross-site GET = %d, want 403", code)
+	}
+
+	// Preflight-free simple form Content-Type is rejected with 415.
+	if code := send(http.MethodPost, "/api/v1/sessions", map[string]string{"Content-Type": "text/plain"}, `{"title":"x"}`); code != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain POST = %d, want 415", code)
+	}
+	if code := send(http.MethodPost, "/api/v1/sessions", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, `title=x`); code != http.StatusUnsupportedMediaType {
+		t.Fatalf("form POST = %d, want 415", code)
+	}
+
+	// Legitimate same-origin loopback JSON request succeeds.
+	if code := send(http.MethodPost, "/api/v1/sessions", map[string]string{"Origin": ts.URL, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"}, `{"title":"ok"}`); code != http.StatusCreated {
+		t.Fatalf("same-origin loopback POST = %d, want 201", code)
+	}
+}

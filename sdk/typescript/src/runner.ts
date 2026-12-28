@@ -97,32 +97,36 @@ export async function resolveAsk(handler: AskHandler | undefined, request: AskRe
   }
 }
 
-function approvalFromEvent(event: MoteEvent<Record<string, any>>): ApprovalRequest {
-  const p = (event.payload ?? {}) as Record<string, any>;
+function approvalFromEvent(event: MoteEvent<Record<string, unknown>>): ApprovalRequest {
+  const p = (event.payload ?? {}) as Record<string, unknown>;
   const args = p.args && typeof p.args === "object" ? (p.args as JsonObject) : undefined;
+  const sessionId = typeof p.session_id === "string" && p.session_id ? p.session_id : event.session_id;
+  const turnId = typeof p.turn_id === "string" ? p.turn_id : event.turn_id;
   return {
     approval_id: String(p.approval_id ?? ""),
-    session_id: p.session_id ?? event.session_id,
-    turn_id: p.turn_id ?? event.turn_id,
+    session_id: sessionId,
+    ...(turnId !== undefined ? { turn_id: turnId } : {}),
     tool_name: String(p.tool_name ?? ""),
-    risk_level: (p.risk_level ?? "exec") as RiskLevel,
+    risk_level: (typeof p.risk_level === "string" && p.risk_level ? p.risk_level : "exec") as RiskLevel,
     summary: String(p.summary ?? ""),
     ...(typeof p.diff === "string" ? { diff: p.diff } : {}),
     ...(args !== undefined ? { args } : {}),
   };
 }
 
-function askFromEvent(event: MoteEvent<Record<string, any>>): AskRequest {
-  const p = (event.payload ?? {}) as Record<string, any>;
+function askFromEvent(event: MoteEvent<Record<string, unknown>>): AskRequest {
+  const p = (event.payload ?? {}) as Record<string, unknown>;
+  const sessionId = typeof p.session_id === "string" && p.session_id ? p.session_id : event.session_id;
+  const turnId = typeof p.turn_id === "string" ? p.turn_id : event.turn_id;
   return {
     ask_id: String(p.ask_id ?? ""),
-    session_id: p.session_id ?? event.session_id,
-    turn_id: p.turn_id ?? event.turn_id,
+    session_id: sessionId,
+    ...(turnId !== undefined ? { turn_id: turnId } : {}),
     ...(typeof p.question === "string" ? { question: p.question } : {}),
-    ...(Array.isArray(p.options) ? { options: p.options } : {}),
+    ...(Array.isArray(p.options) ? { options: p.options.map(String) } : {}),
     multiple: Boolean(p.multiple),
     allow_other: Boolean(p.allow_other),
-    ...(Array.isArray(p.questions) ? { questions: p.questions } : {}),
+    ...(Array.isArray(p.questions) ? { questions: p.questions as AskRequest["questions"] & object } : {}),
   };
 }
 
@@ -186,7 +190,11 @@ export async function runStreamedTurn(
     if (history) {
       for (let index = history.messages.length - 1; index >= 0; index -= 1) {
         const message = history.messages[index];
-        if (message && message.role === "assistant" && message.content) {
+        if (!message) continue;
+        if (message.role === "user" && message.kind !== "steer") {
+          break;
+        }
+        if (message.role === "assistant" && message.content) {
           text = message.content;
           thinking = message.thinking ?? "";
           break;
@@ -231,11 +239,19 @@ export async function runStreamedTurn(
     else external.addEventListener("abort", onExternalAbort, { once: true });
   }
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   let idleAborted = false;
+  let timedOut = false;
   const clearIdleTimer = () => {
     if (idleTimer !== undefined) {
       clearTimeout(idleTimer);
       idleTimer = undefined;
+    }
+  };
+  const clearTimeoutTimer = () => {
+    if (timeoutTimer !== undefined) {
+      clearTimeout(timeoutTimer);
+      timeoutTimer = undefined;
     }
   };
   if (terminalRun) {
@@ -245,6 +261,14 @@ export async function runStreamedTurn(
       idleAborted = true;
       streamController.abort();
     }, 500);
+  } else {
+    const turnTimeoutMs = options.timeoutMs ?? 600_000;
+    if (turnTimeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        streamController.abort(new MoteTimeoutError(`turn ${turnId} timed out after ${turnTimeoutMs}ms`));
+      }, turnTimeoutMs);
+    }
   }
 
   try {
@@ -259,8 +283,8 @@ export async function runStreamedTurn(
       if (options.onEvent) {
         await options.onEvent(event);
       }
-      const wrapped = event as MoteEvent<Record<string, any>>;
-      const p = (wrapped.payload ?? {}) as Record<string, any>;
+      const wrapped = event as MoteEvent<Record<string, unknown>>;
+      const p = (wrapped.payload ?? {}) as Record<string, unknown>;
       const relevant = !wrapped.turn_id || wrapped.turn_id === turnId;
 
       switch (wrapped.type) {
@@ -335,6 +359,9 @@ export async function runStreamedTurn(
       // Expected: no replay events for a finished idempotent turn.
       return await collectTerminal(terminalRun);
     }
+    if (timedOut) {
+      throw new MoteTimeoutError(`turn ${turnId} timed out`);
+    }
     if (isAbortError(error) && external?.aborted) {
       if (options.cancelOnAbort !== false && adapter.cancel) {
         try {
@@ -347,11 +374,15 @@ export async function runStreamedTurn(
     throw error;
   } finally {
     clearIdleTimer();
+    clearTimeoutTimer();
     external?.removeEventListener("abort", onExternalAbort);
     streamController.abort();
   }
 
   if (!doneSeen) {
+    if (timedOut) {
+      throw new MoteTimeoutError(`turn ${turnId} timed out`);
+    }
     if (terminalRun) return await collectTerminal(terminalRun);
     throw new MoteStreamError(`event stream ended before turn ${turnId} completed`);
   }

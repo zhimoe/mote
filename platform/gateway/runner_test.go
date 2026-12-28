@@ -121,12 +121,12 @@ func TestDockerRunnerProvisionIsolationDestroySnapshotRestore(t *testing.T) {
 	if err := runner.Restore(context.Background(), inst, snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if len(calls) != 1 {
+	if len(calls) != 3 || !slices.Equal(calls[0], []string{"stop", "container-abc"}) || !slices.Equal(calls[2], []string{"start", "container-abc"}) {
 		t.Fatalf("restore calls = %v", calls)
 	}
-	restoreJoin := strings.Join(calls[0], "\x00")
+	restoreJoin := strings.Join(calls[1], "\x00")
 	if !strings.Contains(restoreJoin, "mote-ws-ws-1:/data") || !strings.Contains(restoreJoin, backupDir+":/backup:ro") || !strings.Contains(restoreJoin, "tar -xzf /backup/"+filepath.Base(snapshot)) {
-		t.Fatalf("restore args = %v", calls[0])
+		t.Fatalf("restore args = %v", calls[1])
 	}
 	outside := filepath.Join(t.TempDir(), "evil.tgz")
 	_ = os.WriteFile(outside, []byte("x"), 0o600)

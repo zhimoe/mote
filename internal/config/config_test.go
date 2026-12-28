@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -125,27 +126,49 @@ func TestConfigCannotRedirectWorkspace(t *testing.T) {
 func TestDocumentedDefaults(t *testing.T) {
 	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
 	def := Default()
+	if err := def.Validate(); err != nil {
+		t.Fatalf("Default().Validate(): %v", err)
+	}
+	if def.Agent.MaxTurns != 0 {
+		t.Fatalf("Default.Agent.MaxTurns = %d, want 0 (unlimited)", def.Agent.MaxTurns)
+	}
+	if def.Files != (FileLimits{MaxUploadBytes: 8 << 20, MaxSessionArtifacts: 32}) {
+		t.Fatalf("Default.Files = %+v, want 8MiB / 32 artifacts", def.Files)
+	}
 	for _, path := range []string{"", filepath.Join("..", "..", "config.example.json")} {
-		cfg, _, err := Load(t.TempDir(), path, false)
+		ws := t.TempDir()
+		cfg, _, err := Load(ws, path, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Server.Port != def.Server.Port ||
-			cfg.Files.MaxUploadBytes != 8<<20 ||
-			cfg.Files.MaxSessionArtifacts != 32 ||
-			cfg.Sandbox.Mode != def.Sandbox.Mode ||
-			cfg.Sandbox.Require != def.Sandbox.Require ||
-			cfg.Sandbox.NoNetwork != def.Sandbox.NoNetwork ||
-			cfg.Permissions.Mode != def.Permissions.Mode ||
-			cfg.Permissions.AllowPrivateNet != def.Permissions.AllowPrivateNet ||
-			cfg.Web.FetchMaxBytes != def.Web.FetchMaxBytes ||
-			cfg.Web.FetchTimeoutSec != def.Web.FetchTimeoutSec ||
-			cfg.Agent.MaxTurns != def.Agent.MaxTurns ||
-			cfg.Agent.CompactThreshold != def.Agent.CompactThreshold ||
-			cfg.Agent.LSP != def.Agent.LSP ||
-			cfg.Agent.ShellSnapshots != def.Agent.ShellSnapshots ||
-			cfg.Profiles["deepseek"].ReasoningEffort != def.Profiles["deepseek"].ReasoningEffort {
-			t.Errorf("%q drifted from config.Default(): got=%+v want=%+v", path, cfg, def)
+		want := def
+		want.Workspace = cfg.Workspace
+		want.DataDir = cfg.DataDir
+		want.SessionDB = cfg.SessionDB
+		if path != "" {
+			// config.example.json documents illustrative permission rules, a disabled
+			// example MCP server, and macOS/Windows headed browser boolean.
+			want.Permissions.Allow = []string{"run_command(git status)", "run_command(git diff)"}
+			want.Permissions.Deny = []string{"write_file(.env*)"}
+			want.Web.BrowserHeaded = true
+			want.Agent.OpenAPIFiles = []string{}
+			want.Web.AllowedDomains = []string{}
+			want.Web.DeniedDomains = []string{}
+			want.MCPServers = map[string]MCPServerConfig{
+				"example-stdio": {
+					Enabled:                false,
+					Transport:              "stdio",
+					Command:                "npx",
+					Args:                   []string{"-y", "@modelcontextprotocol/server-everything"},
+					RequireConfirmation:    true,
+					Deferred:               true,
+					requireConfirmationSet: true,
+					deferredSet:            true,
+				},
+			}
+		}
+		if !reflect.DeepEqual(cfg, want) {
+			t.Errorf("%q drifted from config.Default():\n got=%#v\nwant=%#v", path, cfg, want)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"runtime"
 	"slices"
 	"strings"
@@ -117,8 +118,10 @@ type Dependencies struct {
 }
 
 func New(deps Dependencies) *Engine {
+	cfg := deps.Config
+	cfg.Profiles = maps.Clone(deps.Config.Profiles)
 	return &Engine{
-		cfg:              deps.Config,
+		cfg:              cfg,
 		logicalWorkspace: deps.LogicalWorkspace,
 		provider:         deps.Provider,
 		providerName:     deps.ProviderName,

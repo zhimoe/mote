@@ -117,8 +117,6 @@ func (s *Server) Serve(ctx context.Context) error {
 	defer s.bus.Clear()
 
 	if a := s.rt.Auditor; a != nil {
-		prevOnEvent := a.OnEvent
-		prevOnError := a.OnError
 		publishAudit := func(ev protocol.AuditEvent, status string) {
 			s.sendEvent(protocol.Event{
 				SessionID: ev.SessionID,
@@ -138,22 +136,11 @@ func (s *Server) Serve(ctx context.Context) error {
 				},
 			})
 		}
-		a.OnEvent = func(ev protocol.AuditEvent) {
-			if prevOnEvent != nil {
-				prevOnEvent(ev)
-			}
-			publishAudit(ev, ev.Outcome)
-		}
-		a.OnError = func(ev protocol.AuditEvent, err error) {
-			if prevOnError != nil {
-				prevOnError(ev, err)
-			}
-			publishAudit(ev, "audit_error")
-		}
-		defer func() {
-			a.OnEvent = prevOnEvent
-			a.OnError = prevOnError
-		}()
+		unsub := a.Subscribe(
+			func(ev protocol.AuditEvent) { publishAudit(ev, ev.Outcome) },
+			func(ev protocol.AuditEvent, _ error) { publishAudit(ev, "audit_error") },
+		)
+		defer unsub()
 	}
 
 	scanner := bufio.NewScanner(s.in)

@@ -163,6 +163,10 @@ type model struct {
 
 	initialPrompt string
 	evCh          chan tea.Msg
+
+	agentBadges    []statusBadge
+	agentBadgesAt  time.Time
+	agentBadgesSID string
 }
 
 // 8-dot Braille spinner with a single blank dot rotating clockwise around the
@@ -982,11 +986,23 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 			}
 		}
 	case protocol.EventToolCallStart:
-		m.flushThinking()
-		m.flushStream()
 		name, _ := ev.Payload["tool_name"].(string)
 		args, _ := ev.Payload["args"].(map[string]any)
 		callID, _ := ev.Payload["call_id"].(string)
+		if protocol.PayloadSubagentID(ev.Payload) != "" {
+			m.phase = "Subagent"
+			m.phaseDetail = name
+			for idx := len(m.entries) - 1; idx >= 0; idx-- {
+				if m.entries[idx].kind == entryTool && m.entries[idx].running && m.entries[idx].title == "spawn_agent" {
+					summary := strings.TrimSpace(cmp.Or(name, "tool") + " " + summarizeToolArgs(name, args))
+					m.showLiveOutput(idx, "▸ "+summary+"\n")
+					break
+				}
+			}
+			return waitEvent(m.ctx, m.evCh)
+		}
+		m.flushThinking()
+		m.flushStream()
 		m.phase = "Running tool"
 		m.phaseDetail = name
 		if name == "update_plan" {
@@ -1020,18 +1036,24 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		}
 		m.refreshViewport(false)
 	case protocol.EventToolOutputDelta:
+		if protocol.PayloadSubagentID(ev.Payload) != "" {
+			return waitEvent(m.ctx, m.evCh)
+		}
 		id, _ := ev.Payload["call_id"].(string)
 		if idx, ok := m.toolEntries[id]; ok && idx >= 0 && idx < len(m.entries) {
 			text, _ := ev.Payload["text"].(string)
 			m.showLiveOutput(idx, text)
 		}
 	case protocol.EventToolCallResult:
+		if protocol.PayloadSubagentID(ev.Payload) != "" {
+			return waitEvent(m.ctx, m.evCh)
+		}
 		name, _ := ev.Payload["tool_name"].(string)
 		callID, _ := ev.Payload["call_id"].(string)
 		isErr, _ := ev.Payload["is_error"].(bool)
 		content, _ := ev.Payload["content"].(string)
 		content = boundOutput(sanitizeOutput(content), 8192)
-		duration, _ := ev.Payload["duration_ms"].(int)
+		duration, _ := protocol.PayloadInt64(ev.Payload, "duration_ms")
 		if name == "update_plan" && !isErr {
 			m.phase = "Thinking"
 			m.phaseDetail = ""
@@ -1055,8 +1077,8 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		if e.detail == "" {
 			e.detail = summarizeToolResult(content)
 		}
-		e.meta = formatDurationMS(duration)
-		e.durationMS = int64(duration)
+		e.meta = formatDurationMS(int(duration))
+		e.durationMS = duration
 		e.invalidate()
 		delete(m.toolEntries, callID)
 		if len(m.toolEntries) == 0 {
@@ -1066,20 +1088,23 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		m.phaseDetail = ""
 		m.refreshViewport(false)
 	case protocol.EventUsage:
-		if in, ok := ev.Payload["input_tokens"].(int); ok {
+		isSubagent := protocol.PayloadSubagentID(ev.Payload) != ""
+		if in, ok := protocol.PayloadInt(ev.Payload, "input_tokens"); ok {
 			m.usage.InputTokens += in
-			m.contextTokens = in
+			if !isSubagent {
+				m.contextTokens = in
+			}
 		}
-		if out, ok := ev.Payload["output_tokens"].(int); ok {
+		if out, ok := protocol.PayloadInt(ev.Payload, "output_tokens"); ok {
 			m.usage.OutputTokens += out
 		}
-		if cacheRead, ok := ev.Payload["cache_read_tokens"].(int); ok {
+		if cacheRead, ok := protocol.PayloadInt(ev.Payload, "cache_read_tokens"); ok {
 			m.usage.CacheReadTokens += cacheRead
 		}
-		if cacheWrite, ok := ev.Payload["cache_write_tokens"].(int); ok {
+		if cacheWrite, ok := protocol.PayloadInt(ev.Payload, "cache_write_tokens"); ok {
 			m.usage.CacheWriteTokens += cacheWrite
 		}
-		if reasoning, ok := ev.Payload["reasoning_tokens"].(int); ok {
+		if reasoning, ok := protocol.PayloadInt(ev.Payload, "reasoning_tokens"); ok {
 			m.usage.ReasoningTokens += reasoning
 		}
 		if cost, ok := ev.Payload["cost_usd"].(float64); ok {
@@ -1101,8 +1126,10 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		count, _ := ev.Payload["messages"].(int)
 		return tea.Batch(m.showToast(fmt.Sprintf("Conversation compacted (%d messages summarized)", count), false), waitEvent(m.ctx, m.evCh))
 	case protocol.EventPlanUpdated:
-		if items, ok := ev.Payload["items"].([]protocol.PlanItem); ok {
-			m.handlePlanUpdate(items)
+		if protocol.PayloadSubagentID(ev.Payload) == "" {
+			if items, ok := ev.Payload["items"].([]protocol.PlanItem); ok {
+				m.handlePlanUpdate(items)
+			}
 		}
 	case protocol.EventSteerInjected:
 		m.flushThinking()
@@ -2100,8 +2127,9 @@ func (m *model) openModelPicker() {
 		}
 		items = append(items, pickerItem{label: label, desc: desc, value: modelChoice{provider: prov, model: mod}})
 	}
-	for _, name := range slices.Sorted(maps.Keys(m.rt.Config.Profiles)) {
-		prof := m.rt.Config.Profiles[name]
+	profiles := m.rt.Profiles()
+	for _, name := range slices.Sorted(maps.Keys(profiles)) {
+		prof := profiles[name]
 		add(name, prof.Model, "configured profile")
 		if info, ok := config.ProviderInfo(providerKind(m.rt, name)); ok {
 			for _, mod := range info.Models {
@@ -2866,7 +2894,7 @@ func (m *model) inputLines(width int) ([]string, int, int) {
 
 func (m *model) footerLine(width int) string {
 	prov, modelName := m.rt.SessionModel(m.sessionID)
-	prof := m.rt.Config.Profiles[prov]
+	prof, _ := m.rt.Profile(prov)
 	model := modelName
 	if level := profileThinking(prof); level != "" {
 		model += ":" + level
@@ -2886,22 +2914,7 @@ func (m *model) footerLine(width int) string {
 			badges = append(badges, statusBadge{text: fmt.Sprintf("%d bg", runningJobs)})
 		}
 	}
-	if agents, err := m.rt.ListAgents(m.ctx, m.sessionID); err == nil && len(agents) > 0 {
-		runningAgents, waitingAgents := 0, 0
-		for _, sess := range agents {
-			info := m.agentInfo(sess)
-			if info.Status == "waiting" || info.Question != "" {
-				waitingAgents++
-			} else if info.Status == "running" {
-				runningAgents++
-			}
-		}
-		if waitingAgents > 0 {
-			badges = append(badges, statusBadge{text: fmt.Sprintf("%d agent?", waitingAgents), warning: true})
-		} else if runningAgents > 0 {
-			badges = append(badges, statusBadge{text: fmt.Sprintf("%d sub", runningAgents)})
-		}
-	}
+	badges = append(badges, m.refreshAgentBadges(false)...)
 	return renderStatusLine(statusInfo{
 		mode:          m.rt.Policy.SessionMode(m.sessionID),
 		model:         model,
@@ -2913,6 +2926,34 @@ func (m *model) footerLine(width int) string {
 		outputTokens:  m.usage.OutputTokens,
 		badges:        badges,
 	}, width)
+}
+
+func (m *model) refreshAgentBadges(force bool) []statusBadge {
+	now := time.Now()
+	if !force && m.agentBadgesSID == m.sessionID && !m.agentBadgesAt.IsZero() && now.Sub(m.agentBadgesAt) < 2*time.Second {
+		return m.agentBadges
+	}
+	m.agentBadgesSID = m.sessionID
+	m.agentBadgesAt = now
+	var out []statusBadge
+	if agents, err := m.rt.ListAgents(m.ctx, m.sessionID); err == nil && len(agents) > 0 {
+		runningAgents, waitingAgents := 0, 0
+		for _, sess := range agents {
+			info := m.agentInfo(sess)
+			if info.Status == "waiting" || info.Question != "" {
+				waitingAgents++
+			} else if info.Status == "running" {
+				runningAgents++
+			}
+		}
+		if waitingAgents > 0 {
+			out = append(out, statusBadge{text: fmt.Sprintf("%d agent?", waitingAgents), warning: true})
+		} else if runningAgents > 0 {
+			out = append(out, statusBadge{text: fmt.Sprintf("%d sub", runningAgents)})
+		}
+	}
+	m.agentBadges = out
+	return out
 }
 
 func (m *model) approvalModal(width int) []string {
@@ -3051,7 +3092,10 @@ func approvalAlwaysActionLabel(req protocol.ApprovalRequest) string {
 			return "[a] Always (this origin)"
 		}
 	case "browser":
-		if action, ok := req.Args["action"].(string); ok && strings.TrimSpace(action) != "" {
+		if _, ok := security.BrowserOrigin(req.Args); ok {
+			return "[a] Always (this origin)"
+		}
+		if action, ok := req.Args["action"].(string); ok && strings.TrimSpace(action) != "" && strings.TrimSpace(action) != "open" {
 			return "[a] Always (this action)"
 		}
 	}
@@ -3065,7 +3109,10 @@ func approvalAlwaysNotice(req protocol.ApprovalRequest) string {
 			return "Approved origin for session: " + strings.Join(origins, ", ")
 		}
 	case "browser":
-		if action, ok := req.Args["action"].(string); ok && strings.TrimSpace(action) != "" {
+		if origin, ok := security.BrowserOrigin(req.Args); ok {
+			return "Approved browser origin for session: " + origin
+		}
+		if action, ok := req.Args["action"].(string); ok && strings.TrimSpace(action) != "" && strings.TrimSpace(action) != "open" {
 			return "Approved browser:" + strings.TrimSpace(action) + " for session"
 		}
 	}

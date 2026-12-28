@@ -26,6 +26,7 @@ import type {
   MoteEvent,
   PluginInfo,
   PromptResponse,
+  QueuedPrompt,
   QueueState,
   RewindPreview,
   RunResponse,
@@ -510,7 +511,16 @@ export class MoteClient {
     return runStreamedTurn(adapter, sessionId, prompt, options);
   }
 
-  steer(sessionId: string, instruction: string): Promise<{ ok: boolean; item: JsonObject }> {
+  steer(
+    sessionId: string,
+    instruction: string,
+  ): Promise<{
+    ok: boolean;
+    outcome?: string;
+    item?: QueuedPrompt | JsonObject | null;
+    session_id?: string;
+    trace?: TurnTrace;
+  }> {
     return this.request("POST", this.sessionPath(sessionId, "steer"), {
       json: { instruction },
     });

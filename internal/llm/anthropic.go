@@ -330,8 +330,16 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 			case "authentication_error", "permission_error":
 				kind = ErrKindAuth
 				status = http.StatusUnauthorized
+			case "request_too_large":
+				kind = ErrKindContextOverflow
+				status = http.StatusRequestEntityTooLarge
 			case "invalid_request_error":
-				kind = ErrKindBadRequest
+				lowerErr := strings.ToLower(errMsg)
+				if strings.Contains(lowerErr, "prompt is too long") || strings.Contains(lowerErr, "context_length") || strings.Contains(lowerErr, "too many tokens") || strings.Contains(lowerErr, "maximum context") {
+					kind = ErrKindContextOverflow
+				} else {
+					kind = ErrKindBadRequest
+				}
 				status = http.StatusBadRequest
 			}
 			if errType != "" && !strings.Contains(errMsg, errType) {
@@ -357,6 +365,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 				textBuf.WriteString(evt.ContentBlock.Text)
 				thinkingBuf.WriteString(evt.ContentBlock.Thinking)
 				b.signature.WriteString(evt.ContentBlock.Signature)
+				if onDelta != nil && (evt.ContentBlock.Text != "" || evt.ContentBlock.Thinking != "") {
+					onDelta(Delta{Text: evt.ContentBlock.Text, Thinking: evt.ContentBlock.Thinking})
+				}
 			}
 		case "content_block_delta":
 			if evt.Delta == nil {
@@ -473,6 +484,26 @@ func applyAnthropicMessageCacheBreakpoint(msgs []antMessage) {
 		}
 	case []map[string]any:
 		cloned := slices.Clone(c)
+		for i := len(cloned) - 1; i >= 0; i-- {
+			kind, _ := cloned[i]["type"].(string)
+			if kind == "thinking" || kind == "redacted_thinking" {
+				continue
+			}
+			blk := maps.Clone(cloned[i])
+			blk["cache_control"] = map[string]string{"type": "ephemeral"}
+			cloned[i] = blk
+			last.Content = cloned
+			return
+		}
+	case []any:
+		cloned := make([]map[string]any, 0, len(c))
+		for _, item := range c {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return
+			}
+			cloned = append(cloned, m)
+		}
 		for i := len(cloned) - 1; i >= 0; i-- {
 			kind, _ := cloned[i]["type"].(string)
 			if kind == "thinking" || kind == "redacted_thinking" {

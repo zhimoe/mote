@@ -12,6 +12,7 @@ import (
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/instructions"
 	"github.com/zhimoe/mote/internal/memory"
+	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/runtimeenv"
 )
 
@@ -200,9 +201,8 @@ func (r *Runtime) contextCheckpoint(ctx context.Context, sessionID string) strin
 		var files []string
 		for i := len(msgList) - 1; i >= 0 && len(files) < 8; i-- {
 			for _, call := range msgList[i].ToolCalls {
-				switch call.Name {
-				case "read_file", "write_file", "edit_file", "delete_file", "read", "write", "edit", "apply_patch":
-					if p, ok := call.Arguments["path"].(string); ok && p != "" && !seen[p] {
+				for _, p := range protocol.ExtractToolPaths(call.Name, call.Arguments, false) {
+					if !seen[p] && len(files) < 8 {
 						seen[p] = true
 						files = append(files, p)
 					}
