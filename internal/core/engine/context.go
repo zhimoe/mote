@@ -59,6 +59,134 @@ func (e *Engine) buildContextMessages(ctx context.Context, sessionID, headID str
 	return paired(branch), nil
 }
 
+const (
+	defaultCompactThreshold = 100000
+	maxAutoCompactThreshold = 240000
+)
+
+func (e *Engine) activeContextWindow(sessionID string) int {
+	e.mu.RLock()
+	provName := e.providerName
+	if c, ok := e.sessions[sessionID]; ok && c.Name != "" {
+		provName = c.Name
+	}
+	e.mu.RUnlock()
+	if prof, ok := e.cfg.Profiles[provName]; ok && prof.ContextWindow > 0 {
+		return prof.ContextWindow
+	}
+	return 0
+}
+
+// effectiveCompactThreshold scales the default 100k compaction threshold up
+// for large-context models (e.g. 1M context window -> 240k) while honoring any
+// explicit non-default CompactThreshold configured by the user or tests.
+func (e *Engine) effectiveCompactThreshold(sessionID string) int {
+	threshold := e.cfg.Agent.CompactThreshold
+	if threshold <= 0 {
+		return 0
+	}
+	if threshold != defaultCompactThreshold {
+		return threshold
+	}
+	if cw := e.activeContextWindow(sessionID); cw > defaultCompactThreshold*2 {
+		return min(cw/4, maxAutoCompactThreshold)
+	}
+	return threshold
+}
+
+func toolCallLabels(history []protocol.Message) map[string]string {
+	labels := make(map[string]string)
+	for _, m := range history {
+		if m.Role != protocol.RoleAssistant {
+			continue
+		}
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" {
+				labels[tc.ID] = summarizeToolCallLabel(tc)
+			}
+		}
+	}
+	return labels
+}
+
+func summarizeToolCallLabel(tc protocol.ToolCall) string {
+	name := strings.TrimSpace(tc.Name)
+	if name == "" {
+		return ""
+	}
+	strArg := func(key string) string {
+		s, _ := tc.Arguments[key].(string)
+		return strings.TrimSpace(s)
+	}
+	intArg := func(key string) (int, bool) {
+		switch v := tc.Arguments[key].(type) {
+		case int:
+			return v, v > 0
+		case int64:
+			return int(v), v > 0
+		case float64:
+			return int(v), v > 0
+		default:
+			return 0, false
+		}
+	}
+	clip := func(s string, maxLen int) string {
+		s = strings.Join(strings.Fields(s), " ")
+		if len(s) <= maxLen {
+			return s
+		}
+		return s[:maxLen] + "..."
+	}
+	switch name {
+	case "read_file":
+		p := strArg("path")
+		if p == "" {
+			return name
+		}
+		if sel := strArg("select"); sel != "" {
+			return fmt.Sprintf("read_file(%s select=%s)", clip(p, 80), clip(sel, 32))
+		}
+		s, hasS := intArg("start_line")
+		end, hasE := intArg("end_line")
+		switch {
+		case hasS && hasE:
+			return fmt.Sprintf("read_file(%s:%d-%d)", clip(p, 80), s, end)
+		case hasS:
+			return fmt.Sprintf("read_file(%s:%d-)", clip(p, 80), s)
+		default:
+			return fmt.Sprintf("read_file(%s)", clip(p, 80))
+		}
+	case "grep":
+		pat := strArg("pattern")
+		p := strArg("path")
+		if pat != "" && p != "" {
+			return fmt.Sprintf("grep(%q in %s)", clip(pat, 40), clip(p, 48))
+		}
+		if pat != "" {
+			return fmt.Sprintf("grep(%q)", clip(pat, 48))
+		}
+	case "glob":
+		if pat := strArg("pattern"); pat != "" {
+			return fmt.Sprintf("glob(%s)", clip(pat, 64))
+		}
+	case "run_command", "bash", "shell":
+		if cmd := strArg("command"); cmd != "" {
+			return fmt.Sprintf("%s(%s)", name, clip(cmd, 48))
+		}
+	}
+	return ""
+}
+
+func formatOmittedToolPlaceholder(label, msgID string, origBytes int, spillPath string) string {
+	spill := cmp.Or(spillPath, "(none)")
+	if label != "" {
+		return fmt.Sprintf("[old tool output omitted: tool=%s message_id=%s original_bytes=%d spill_path=%s]",
+			label, msgID, origBytes, spill)
+	}
+	return fmt.Sprintf("[old tool output omitted: message_id=%s original_bytes=%d spill_path=%s]",
+		msgID, origBytes, spill)
+}
+
 // pruneToolResults enforces an aggregate tool-result token budget in a KV-cache-friendly
 // manner: during warm intra-turn/session steps it avoids mutating historical messages
 // unless total tool-result tokens breach ToolResultBudgetTokens (or when the prompt
@@ -66,8 +194,10 @@ func (e *Engine) buildContextMessages(ctx context.Context, sessionID, headID str
 // 70% of the budget so subsequent steps keep a byte-stable message prefix.
 func (e *Engine) pruneToolResults(ctx context.Context, sessionID string, history []protocol.Message) []protocol.Message {
 	budget := e.cfg.Agent.ToolResultBudgetTokens
-	if budget == 0 && e.cfg.Agent.CompactThreshold > 0 {
-		budget = e.cfg.Agent.CompactThreshold / 2
+	if budget == 0 {
+		if ct := e.effectiveCompactThreshold(sessionID); ct > 0 {
+			budget = (ct * 7) / 10
+		}
 	}
 	if budget <= 0 {
 		return history
@@ -90,6 +220,7 @@ func (e *Engine) pruneToolResults(ctx context.Context, sessionID string, history
 			break
 		}
 	}
+	labels := toolCallLabels(history)
 	rs, _ := e.store.(store.ContextReplacementStore)
 	for i := 0; i < protectFrom && total > target; i++ {
 		m := &history[i]
@@ -104,8 +235,7 @@ func (e *Engine) pruneToolResults(ctx context.Context, sessionID string, history
 		if tokens <= 0 {
 			continue
 		}
-		placeholder := fmt.Sprintf("[old tool output omitted: message_id=%s original_bytes=%d spill_path=%s]",
-			m.ID, len(content), cmp.Or(m.ToolRes.SpillPath, "(none)"))
+		placeholder := formatOmittedToolPlaceholder(labels[m.ToolRes.ToolCallID], m.ID, len(content), m.ToolRes.SpillPath)
 		if rs != nil {
 			if err := rs.SaveContextReplacement(ctx, store.ContextReplacement{
 				SessionID:     sessionID,
@@ -147,6 +277,7 @@ func (e *Engine) pruneToolResultsAggressive(ctx context.Context, sessionID strin
 			}
 		}
 	}
+	labels := toolCallLabels(history)
 	rs, _ := e.store.(store.ContextReplacementStore)
 	freedBytes := 0
 	for i := 0; i < protectFrom; i++ {
@@ -163,8 +294,7 @@ func (e *Engine) pruneToolResultsAggressive(ctx context.Context, sessionID strin
 			continue
 		}
 		origBytes := len(content) + imageBytes
-		placeholder := fmt.Sprintf("[old tool output omitted: message_id=%s original_bytes=%d spill_path=%s]",
-			m.ID, origBytes, cmp.Or(m.ToolRes.SpillPath, "(none)"))
+		placeholder := formatOmittedToolPlaceholder(labels[m.ToolRes.ToolCallID], m.ID, origBytes, m.ToolRes.SpillPath)
 		if len(placeholder) >= origBytes {
 			continue
 		}

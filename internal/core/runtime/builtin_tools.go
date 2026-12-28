@@ -154,11 +154,11 @@ func (r *Runtime) registerBuiltinTools() {
 	r.Registry.MustRegister(tools.NewToolSearchTool(r.Registry))
 
 	// Register MoeJS codemode tool routed through Engine.ExecuteToolGate.
-	codemode.Register(r.Registry, func(ctx context.Context, toolName string, args map[string]any) (string, error) {
+	codemode.RegisterWithTaint(r.Registry, func(ctx context.Context, toolName string, args map[string]any) (string, bool, error) {
 		tc := turnContextFrom(ctx)
 		state := engine.CurrentTurn(ctx)
 		if state == nil || state.Exhausted() {
-			return "", fmt.Errorf("no active turn with available budget")
+			return "", false, fmt.Errorf("no active turn with available budget")
 		}
 		res, _ := r.engine.ExecuteToolGate(ctx, tc.sessionID, state.ID, protocol.ToolCall{
 			ID:        "codemode-" + uuid.New().String(),
@@ -166,9 +166,9 @@ func (r *Runtime) registerBuiltinTools() {
 			Arguments: args,
 		}, tc.readOnly, tc.approvalHook, state.Send)
 		if res.IsError {
-			return "", fmt.Errorf("%s", res.Content)
+			return "", res.Tainted, fmt.Errorf("%s", res.Content)
 		}
-		return security.StripUntrustedFrame(res.Content), nil
+		return security.StripUntrustedFrame(res.Content), res.Tainted, nil
 	}, r.Config.Plugins.MemoryLimitMB)
 
 	r.Registry.MustRegister(&tools.FuncTool{

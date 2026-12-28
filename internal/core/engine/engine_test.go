@@ -1014,3 +1014,46 @@ func TestReadOnlyGateBlocksWriteAndExecEvenWithYolo(t *testing.T) {
 		}
 	}
 }
+
+type deadlineProbeProvider struct {
+	sawDeadline bool
+	block       bool
+}
+
+func (*deadlineProbeProvider) Name() string { return "probe" }
+func (p *deadlineProbeProvider) Stream(ctx context.Context, _ llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+	_, p.sawDeadline = ctx.Deadline()
+	if p.block {
+		<-ctx.Done()
+		return llm.Response{}, fmt.Errorf("read openai stream: %w", ctx.Err())
+	}
+	return llm.Response{Text: "done", StopReason: "end_turn"}, nil
+}
+
+func TestTurnTimeoutUnlimitedByDefaultAndClearWhenConfigured(t *testing.T) {
+	eng, _ := newTestEngineWithSQLite(t, t.TempDir())
+	if eng.cfg.Agent.TurnTimeoutSec != 0 {
+		t.Fatalf("default turn_timeout_sec = %d, want 0 (unlimited)", eng.cfg.Agent.TurnTimeoutSec)
+	}
+	probe := &deadlineProbeProvider{}
+	eng.SetProvider("mock", "mock-model", probe)
+	if _, err := eng.RunTurn(t.Context(), TurnInput{SessionID: "s-no-deadline", Prompt: "hello"}, nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if probe.sawDeadline {
+		t.Fatal("expected no turn deadline when turn_timeout_sec=0")
+	}
+
+	blocking := &deadlineProbeProvider{block: true}
+	eng.SetProvider("mock", "mock-model", blocking)
+	_, err := eng.RunTurn(t.Context(), TurnInput{SessionID: "s-with-deadline", Prompt: "slow", TimeoutSec: 1}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "turn_timeout_sec (1s)") {
+		t.Fatalf("expected clear turn_timeout_sec error, got %q", err.Error())
+	}
+	if !blocking.sawDeadline {
+		t.Fatal("expected deadline when TimeoutSec > 0")
+	}
+}

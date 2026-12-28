@@ -317,7 +317,7 @@ func (e *Engine) ExecuteToolGate(
 	res := protocol.ToolResult{
 		ToolCallID: tc.ID,
 		Name:       tc.Name,
-		Tainted:    tool.Tainted() && execErr == nil,
+		Tainted:    (tool.Tainted() || out.Tainted) && execErr == nil,
 		DurationMS: dur,
 	}
 	if execErr != nil {

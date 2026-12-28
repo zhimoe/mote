@@ -187,6 +187,9 @@ func (r *RetryProvider) Stream(ctx context.Context, req Request, onDelta func(De
 }
 
 func isTransientNetErr(err error) bool {
+	if _, ok := errors.AsType[*streamIdleError](err); ok {
+		return true
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}

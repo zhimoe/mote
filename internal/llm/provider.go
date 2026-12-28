@@ -82,7 +82,7 @@ func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http
 	}
 	client := httpClient
 	if client == nil {
-		client = &http.Client{Timeout: 0} // streaming governed by context deadline
+		client = &http.Client{Timeout: 0} // streaming governed by caller context and per-stream idle watchdog
 	}
 	var base Provider
 	switch profile.Provider {

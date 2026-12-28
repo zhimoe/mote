@@ -132,6 +132,9 @@ func TestDocumentedDefaults(t *testing.T) {
 	if def.Agent.MaxTurns != 0 {
 		t.Fatalf("Default.Agent.MaxTurns = %d, want 0 (unlimited)", def.Agent.MaxTurns)
 	}
+	if def.Agent.TurnTimeoutSec != 0 {
+		t.Fatalf("Default.Agent.TurnTimeoutSec = %d, want 0 (unlimited)", def.Agent.TurnTimeoutSec)
+	}
 	if def.Files != (FileLimits{MaxUploadBytes: 8 << 20, MaxSessionArtifacts: 32}) {
 		t.Fatalf("Default.Files = %+v, want 8MiB / 32 artifacts", def.Files)
 	}

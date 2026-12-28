@@ -403,14 +403,15 @@ func TestToolResultPruningPersistsAndForks(t *testing.T) {
 	replaced := false
 	for _, m := range pruned {
 		if m.ID == "t1" && m.ToolRes != nil {
-			replaced = strings.Contains(m.ToolRes.Content, "[old tool output omitted:")
+			replaced = strings.Contains(m.ToolRes.Content, "[old tool output omitted:") &&
+				strings.Contains(m.ToolRes.Content, `tool=grep("x")`)
 		}
 		if m.ID == "t2" && (m.ToolRes == nil || m.ToolRes.Content != "fresh output") {
 			t.Fatal("recent tool result was pruned")
 		}
 	}
 	if !replaced {
-		t.Fatal("old tool result was not replaced")
+		t.Fatal("old tool result was not replaced with tool-labeled placeholder")
 	}
 	items, err := st.(store.ContextReplacementStore).ListContextReplacements(t.Context(), "s-prune")
 	if err != nil || len(items) != 1 || items[0].MessageID != "t1" || items[0].Reason != "tool_budget" {
@@ -447,6 +448,51 @@ func TestToolResultPruningPersistsAndForks(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("fork did not apply copied replacement")
+	}
+}
+
+func TestEffectiveCompactThresholdAndReadFilePlaceholder(t *testing.T) {
+	e, st := newTestEngineWithSQLite(t, t.TempDir())
+	e.cfg.Profiles["deepseek"] = config.ProviderProfile{Provider: config.ProviderDeepSeek, Model: "deepseek-flash", ContextWindow: 1000000}
+	e.SetProvider("deepseek", "deepseek-flash", &deadlineProbeProvider{})
+	if got := e.effectiveCompactThreshold("s-scale"); got != maxAutoCompactThreshold {
+		t.Fatalf("1M context window effectiveCompactThreshold = %d, want %d", got, maxAutoCompactThreshold)
+	}
+
+	e.cfg.Agent.CompactThreshold = 60000
+	if got := e.effectiveCompactThreshold("s-scale"); got != 60000 {
+		t.Fatalf("explicit non-default CompactThreshold = %d, want 60000", got)
+	}
+
+	e.cfg.Agent.ToolResultBudgetTokens = 80
+	e.ensureSessionForTest(t, "s-label")
+	now := time.Now().UTC()
+	msgs := []protocol.Message{
+		{ID: "u1", SessionID: "s-label", Role: protocol.RoleUser, Content: "audit", CreatedAt: now},
+		{ID: "a1", ParentID: "u1", SessionID: "s-label", Role: protocol.RoleAssistant, ToolCalls: []protocol.ToolCall{{
+			ID: "c1", Name: "read_file", Arguments: map[string]any{"path": "crates/ris-core/src/runtime.rs", "start_line": float64(100), "end_line": float64(300)},
+		}}, CreatedAt: now},
+		{ID: "t1", ParentID: "a1", SessionID: "s-label", Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{ToolCallID: "c1", Name: "read_file", Content: strings.Repeat("code line\n", 80)}, CreatedAt: now},
+		{ID: "a2", ParentID: "t1", SessionID: "s-label", Role: protocol.RoleAssistant, ToolCalls: []protocol.ToolCall{{ID: "c2", Name: "read_file", Arguments: map[string]any{"path": "other.rs"}}}, CreatedAt: now},
+		{ID: "t2", ParentID: "a2", SessionID: "s-label", Role: protocol.RoleTool, ToolRes: &protocol.ToolResult{ToolCallID: "c2", Name: "read_file", Content: "fresh"}, CreatedAt: now},
+	}
+	for _, m := range msgs {
+		if err := st.AppendMessage(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	history, err := e.buildContextMessages(t.Context(), "s-label", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pruned := e.pruneToolResults(t.Context(), "s-label", history)
+	for _, m := range pruned {
+		if m.ID == "t1" {
+			want := "tool=read_file(crates/ris-core/src/runtime.rs:100-300)"
+			if m.ToolRes == nil || !strings.Contains(m.ToolRes.Content, want) {
+				t.Fatalf("expected %q in pruned placeholder, got %q", want, m.ToolRes.Content)
+			}
+		}
 	}
 }
 

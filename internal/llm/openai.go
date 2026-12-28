@@ -286,8 +286,11 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 		return Response{}, fmt.Errorf("marshal openai request: %w", err)
 	}
 
+	wd := newStreamWatchdog(ctx, defaultStreamIdleTimeout)
+	defer wd.stop()
+
 	url := strings.TrimRight(p.BaseURL, "/") + "/chat/completions"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	httpReq, err := http.NewRequestWithContext(wd.ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return Response{}, err
 	}
@@ -305,12 +308,12 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 
 	httpResp, err := p.Client.Do(httpReq)
 	if err != nil {
-		return Response{}, err
+		return Response{}, wd.wrapErr(err)
 	}
 	defer httpResp.Body.Close()
 
 	if httpResp.StatusCode >= 400 {
-		errBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 8192))
+		errBody, _ := io.ReadAll(io.LimitReader(wd.wrapReader(httpResp.Body), 8192))
 		return Response{}, ClassifyHTTPStatus(p.Name(), httpResp.StatusCode, httpResp.Header, string(errBody))
 	}
 
@@ -327,7 +330,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 	}
 	tcByIndex := make(map[int]*partialTC)
 
-	scanner := bufio.NewScanner(httpResp.Body)
+	scanner := bufio.NewScanner(wd.wrapReader(httpResp.Body))
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -387,7 +390,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return Response{}, fmt.Errorf("read openai stream: %w", err)
+		return Response{}, fmt.Errorf("read openai stream: %w", wd.wrapErr(err))
 	}
 
 	if stopReason == "" {

@@ -30,7 +30,7 @@
   },
   "agent": {
     "max_turns": 0,
-    "turn_timeout_sec": 600,
+    "turn_timeout_sec": 0,
     "compact_threshold": 100000,
     "compact_max_tokens": 8192,
     "compact_input_chars": 48000,

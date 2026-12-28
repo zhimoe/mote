@@ -107,11 +107,26 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		stablePrompt = strings.ReplaceAll(stablePrompt, e.cfg.Workspace, in.ToolWorkspace)
 		sysDynamic = strings.ReplaceAll(sysDynamic, e.cfg.Workspace, in.ToolWorkspace)
 	}
-	timeoutSec := cmp.Or(in.TimeoutSec, e.cfg.Agent.TurnTimeoutSec, 600)
+	timeoutSec := in.TimeoutSec
+	if timeoutSec == 0 {
+		timeoutSec = e.cfg.Agent.TurnTimeoutSec
+	}
 	scopedCtx := tools.WithScope(ctx, sessID, in.AllowedTools)
 	scopedCtx = tools.WithInteractiveAsk(scopedCtx, in.AskHook != nil)
 	scopedCtx = tools.WithFileStateCache(scopedCtx, e.FileState(sessID))
-	turnCtx, cancel := context.WithTimeout(scopedCtx, time.Duration(timeoutSec)*time.Second)
+	var (
+		turnCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if timeoutSec > 0 {
+		turnCtx, cancel = context.WithTimeoutCause(
+			scopedCtx,
+			time.Duration(timeoutSec)*time.Second,
+			&turnTimeoutError{timeoutSec: timeoutSec},
+		)
+	} else {
+		turnCtx, cancel = context.WithCancel(scopedCtx)
+	}
 
 	e.activeMu.Lock()
 	if _, busy := e.cancels[sessID]; busy {
@@ -222,6 +237,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "ask_question")
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "memory")
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "search_sessions")
+		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "codemode")
 		if !in.NoBackground && in.Depth < e.cfg.Agent.MaxSubagentDepth {
 			e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "spawn_agent")
 		}
@@ -307,8 +323,9 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	var continuation []protocol.Message
 	var loopNudge []protocol.Message
 	invalidToolRetries := 0
-	// A zero max_turns means unlimited (matching other agent CLIs): compaction,
-	// loop detection, the turn timeout, and optional cost budget bound the loop.
+	// Zero max_turns and turn_timeout_sec mean unlimited (matching other agent
+	// CLIs): compaction, loop detection, stream idle timeouts, and optional
+	// turn_timeout_sec / cost budgets bound execution.
 	maxTurns := in.MaxTurns
 	if maxTurns == 0 {
 		maxTurns = e.cfg.Agent.MaxTurns
@@ -352,6 +369,9 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	for step := 1; maxTurns == 0 || step <= maxTurns; step++ {
 		trace.Steps = step
 		if turnCtx.Err() != nil {
+			if timeoutErr, ok := errors.AsType[*turnTimeoutError](context.Cause(turnCtx)); ok {
+				return e.finishTurn(turnCtx, trace, send, timeoutErr)
+			}
 			trace.StopReason = "cancelled"
 			trace.Error = turnCtx.Err().Error()
 			break
@@ -397,7 +417,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		specs := e.turnRegistry(turnCtx).SpecsFor(turnCtx)
 		estimate := estimateTokens(history) + estimateTextTokens(sysPrompt) + estimateTextTokens(protocol.MarshalJSONString(specs))
 		calibrated := int(float64(estimate) * tokenScale)
-		if e.cfg.Agent.CompactThreshold > 0 && max(calibrated, previousInput) > e.cfg.Agent.CompactThreshold {
+		if compactThreshold := e.effectiveCompactThreshold(sess.ID); compactThreshold > 0 && max(calibrated, previousInput) > compactThreshold {
 			newHead, cErr := e.compact(turnCtx, sess.ID, send, "auto")
 			if cErr != nil {
 				recordTransition(step, "compact_failed", cErr.Error(), true)
@@ -817,6 +837,9 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			break
 		}
 		if turnCtx.Err() != nil {
+			if timeoutErr, ok := errors.AsType[*turnTimeoutError](context.Cause(turnCtx)); ok {
+				return e.finishTurn(turnCtx, trace, send, timeoutErr)
+			}
 			trace.StopReason = "cancelled"
 			break
 		}
@@ -850,6 +873,18 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	return e.finishTurn(turnCtx, trace, send, nil)
 }
 
+type turnTimeoutError struct {
+	timeoutSec int
+}
+
+func (e *turnTimeoutError) Error() string {
+	return fmt.Sprintf("turn exceeded configured turn_timeout_sec (%ds): %v", e.timeoutSec, context.DeadlineExceeded)
+}
+
+func (e *turnTimeoutError) Unwrap() error {
+	return context.DeadlineExceeded
+}
+
 func (e *Engine) finishTurn(ctx context.Context, trace protocol.TurnTrace, send func(protocol.EventType, map[string]any), err error) (protocol.TurnTrace, error) {
 	trace.FinishedAt = time.Now().UTC()
 	trace.DurationMS = trace.FinishedAt.Sub(trace.StartedAt).Milliseconds()
@@ -859,6 +894,9 @@ func (e *Engine) finishTurn(ctx context.Context, trace protocol.TurnTrace, send 
 		trace.ToolCalls = len(trace.Tools)
 	}
 	if err != nil {
+		if timeoutErr, ok := errors.AsType[*turnTimeoutError](context.Cause(ctx)); ok {
+			err = timeoutErr
+		}
 		trace.Error = err.Error()
 		if ctx.Err() != nil {
 			trace.StopReason = "cancelled"

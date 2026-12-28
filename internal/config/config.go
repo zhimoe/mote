@@ -204,8 +204,8 @@ type AgentConfig struct {
 	ShellSnapshots bool     `json:"shell_snapshots,omitzero"`
 	OpenAPIFiles   []string `json:"openapi_files,omitempty"`
 
-	MaxTurns               int     `json:"max_turns,omitzero"` // 0 = unlimited (default); positive caps model steps per turn
-	TurnTimeoutSec         int     `json:"turn_timeout_sec,omitzero"`
+	MaxTurns               int     `json:"max_turns,omitzero"`        // 0 = unlimited (default); positive caps model steps per turn
+	TurnTimeoutSec         int     `json:"turn_timeout_sec,omitzero"` // 0 = unlimited (default); positive caps wall-clock seconds per turn
 	MaxCostUSD             float64 `json:"max_cost_usd,omitzero"`
 	CompactThreshold       int     `json:"compact_threshold,omitzero"`
 	CompactMaxTokens       int     `json:"compact_max_tokens,omitzero"`
@@ -429,7 +429,7 @@ func Default() Config {
 		Profiles:        profiles,
 		Agent: AgentConfig{
 			MaxTurns:               0,
-			TurnTimeoutSec:         600,
+			TurnTimeoutSec:         0,
 			CompactThreshold:       100000,
 			CompactMaxTokens:       8192,
 			CompactInputChars:      48000,

@@ -435,12 +435,11 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 			ApprovalMode:   spec.ApprovalMode,
 			AllowedTools:   spec.AllowedTools,
 			NoBackground:   spec.NoBackground,
-			ActivateTools:  []string{"update_plan", "spawn_agent"},
+			ActivateTools:  []string{"update_plan", "spawn_agent", "codemode"},
 			ApprovalHook:   spec.ApprovalHook,
 			AskHook:        spec.AskHook,
 			ExpandMentions: cycle == 1,
 			MaxTurns:       maxSteps,
-			TimeoutSec:     900,
 			MaxCostUSD:     remainingBudget,
 			SystemExtra:    ledgerExtra,
 		}, emit)
@@ -475,7 +474,7 @@ func (r *Runtime) RunGoal(ctx context.Context, spec GoalSpec, emit func(protocol
 			}
 		})
 
-		if goalCtx.Err() != nil || trace.StopReason == "cancelled" {
+		if goalCtx.Err() != nil || (trace.StopReason == "cancelled" && !errors.Is(err, context.DeadlineExceeded)) {
 			return finish(GoalCancelled, cmp.Or(trace.Error, "cancelled"))
 		}
 		if trace.StopReason == "cost_limit" || (spec.MaxCostUSD > 0 && st.TotalCostUSD >= spec.MaxCostUSD) {
@@ -582,7 +581,7 @@ func buildInitialGoalPrompt(goal, verifyCmd string) string {
 	b.WriteString(goal)
 	b.WriteString("\n\n[Goal Mode Instructions]\n")
 	b.WriteString("- Use update_plan to track concrete milestones and keep statuses accurate as you progress.\n")
-	b.WriteString("- Batch independent read_file/grep/glob calls in parallel in one turn, chain related shell checks with && or ;, and delegate broad codebase surveys to spawn_agent(profile=\"explore\") when available.\n")
+	b.WriteString("- Batch independent read_file/grep/glob calls in parallel (or use codemode to batch and filter read-only lookups in one step), chain related shell checks with && or ;, and split broad codebase surveys across parallel spawn_agent(profile=\"explore\") workers when available.\n")
 	b.WriteString("- Make minimal, verified changes and do not stop until the full goal is achieved.\n")
 	if verifyCmd != "" {
 		fmt.Fprintf(&b, "- Completion requires passing the verification gate: `%s`.\n", verifyCmd)

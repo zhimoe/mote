@@ -249,8 +249,11 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 		return Response{}, fmt.Errorf("marshal anthropic request: %w", err)
 	}
 
+	wd := newStreamWatchdog(ctx, defaultStreamIdleTimeout)
+	defer wd.stop()
+
 	url := strings.TrimRight(p.BaseURL, "/") + "/v1/messages"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	httpReq, err := http.NewRequestWithContext(wd.ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return Response{}, err
 	}
@@ -267,12 +270,12 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 
 	httpResp, err := p.Client.Do(httpReq)
 	if err != nil {
-		return Response{}, err
+		return Response{}, wd.wrapErr(err)
 	}
 	defer httpResp.Body.Close()
 
 	if httpResp.StatusCode >= 400 {
-		errBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 8192))
+		errBody, _ := io.ReadAll(io.LimitReader(wd.wrapReader(httpResp.Body), 8192))
 		return Response{}, ClassifyHTTPStatus("anthropic", httpResp.StatusCode, httpResp.Header, string(errBody))
 	}
 
@@ -292,7 +295,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 	}
 	blocks := make(map[int]*partialBlock)
 
-	scanner := bufio.NewScanner(httpResp.Body)
+	scanner := bufio.NewScanner(wd.wrapReader(httpResp.Body))
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -403,7 +406,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return Response{}, fmt.Errorf("read anthropic stream: %w", err)
+		return Response{}, fmt.Errorf("read anthropic stream: %w", wd.wrapErr(err))
 	}
 
 	if stopReason == "" {

@@ -198,7 +198,10 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 	if err != nil {
 		return Response{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
+	wd := newStreamWatchdog(ctx, defaultStreamIdleTimeout)
+	defer wd.stop()
+
+	req, err := http.NewRequestWithContext(wd.ctx, "POST", endpoint, bytes.NewReader(body))
 	if err != nil {
 		return Response{}, err
 	}
@@ -218,7 +221,7 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return Response{}, err
+		return Response{}, wd.wrapErr(err)
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
@@ -226,7 +229,7 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 		}
 	}()
 	if resp.StatusCode >= 400 {
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		data, readErr := io.ReadAll(io.LimitReader(wd.wrapReader(resp.Body), 8192))
 		if readErr != nil {
 			slog.Debug("incomplete HTTP error response", "status", resp.StatusCode)
 		}
@@ -234,7 +237,7 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 	}
 	out := Response{Metadata: object{}}
 	var text, thought strings.Builder
-	scan := bufio.NewScanner(resp.Body)
+	scan := bufio.NewScanner(wd.wrapReader(resp.Body))
 	scan.Buffer(nil, 16<<20)
 	for scan.Scan() {
 		data, ok := strings.CutPrefix(scan.Text(), "data:")
@@ -269,7 +272,7 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 		}
 	}
 	if err := scan.Err(); err != nil {
-		return out, err
+		return out, wd.wrapErr(err)
 	}
 	if out.StopReason == "" {
 		return out, errors.New("incomplete native model stream")

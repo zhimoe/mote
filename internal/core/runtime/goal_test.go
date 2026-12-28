@@ -212,7 +212,7 @@ func TestRunGoalCompletesOnOpenAIStopReasonAndActivatesSubagents(t *testing.T) {
 	if state.Cycle != 1 || prov.calls != 1 {
 		t.Fatalf("expected single-cycle completion on stop_reason=stop, got cycle=%d calls=%d", state.Cycle, prov.calls)
 	}
-	for _, want := range []string{"update_plan", "spawn_agent"} {
+	for _, want := range []string{"update_plan", "spawn_agent", "codemode"} {
 		if !prov.sawTools[want] {
 			t.Fatalf("expected /goal to activate %q upfront, saw tools=%v", want, prov.sawTools)
 		}

@@ -190,8 +190,8 @@ func TestDefaultDeferredToolsAndActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	interactiveSpecs := provider.requests[len(provider.requests)-1].Tools
-	if !hasTool(interactiveSpecs, "update_plan") || !hasTool(interactiveSpecs, "ask_question") {
-		t.Fatalf("expected interactive turn to activate update_plan and ask_question")
+	if !hasTool(interactiveSpecs, "update_plan") || !hasTool(interactiveSpecs, "ask_question") || !hasTool(interactiveSpecs, "codemode") {
+		t.Fatalf("expected interactive turn to activate update_plan, ask_question, and codemode")
 	}
 
 	// Plan mode activates update_plan; interactive AskHook activates ask_question.
@@ -426,4 +426,104 @@ func TestDeferredToolsBroadcastAskQuestionGatingAndSystemStableInvariance(t *tes
 	if req1.SystemStable == "" || req1.SystemStable != req2.SystemStable {
 		t.Fatalf("SystemStable mutated across turns!\nreq1: %q\nreq2: %q", req1.SystemStable, req2.SystemStable)
 	}
+}
+
+func TestCodemodePlanModeSafetyAndTaintPropagation(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "sample.txt"), []byte("hello-audit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
+
+	t.Run("plan mode allows read_file in codemode and blocks write_file", func(t *testing.T) {
+		var toolResults []string
+		prov := &contractProvider{first: protocol.ToolCall{
+			ID:   "cm-ro",
+			Name: "codemode",
+			Arguments: map[string]any{
+				"code": `
+					const content = callTool("read_file", { path: "sample.txt" });
+					let denied = "";
+					try {
+						callTool("write_file", { path: "evil.txt", content: "nope" });
+					} catch (e) {
+						denied = String(e);
+					}
+					return { content, denied };
+				`,
+			},
+		}}
+		rt, err := New(t.Context(), Options{Workspace: ws, InMemoryStore: true, ApprovalMode: "plan", DisableMCP: true, CustomProvider: prov})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+		_, err = rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "s-cm-plan", Prompt: "audit", ApprovalMode: "plan"}, func(ev protocol.Event) {
+			if ev.Type == protocol.EventToolCallResult && ev.Payload["tool_name"] == "codemode" {
+				if out, ok := ev.Payload["content"].(string); ok {
+					toolResults = append(toolResults, out)
+				}
+			}
+		})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "evil.txt")); !os.IsNotExist(err) {
+			t.Fatal("codemode bypassed read-only plan mode and wrote evil.txt")
+		}
+		if len(prov.calls) < 2 {
+			t.Fatalf("expected follow-up model call with codemode result, got %d calls", len(prov.calls))
+		}
+		var cmRes string
+		for _, m := range prov.calls[1].Messages {
+			if m.Role == protocol.RoleTool && m.ToolRes != nil && m.ToolRes.Name == "codemode" {
+				cmRes = m.ToolRes.Content
+			}
+		}
+		if !strings.Contains(cmRes, "hello-audit") {
+			t.Fatalf("expected read_file content in codemode output, got %q", cmRes)
+		}
+		if !strings.Contains(strings.ToLower(cmRes), "denied") {
+			t.Fatalf("expected inner write_file denial in codemode output, got %q", cmRes)
+		}
+		if strings.Contains(cmRes, "<untrusted-data") {
+			t.Fatalf("pure local read-only codemode must not be framed as untrusted: %q", cmRes)
+		}
+		_ = toolResults
+	})
+
+	t.Run("tainted inner tool frames codemode output as untrusted", func(t *testing.T) {
+		prov := &contractProvider{first: protocol.ToolCall{
+			ID:   "cm-taint",
+			Name: "codemode",
+			Arguments: map[string]any{
+				"code": `return callTool("mock_untrusted", {});`,
+			},
+		}}
+		rt, err := New(t.Context(), Options{Workspace: ws, InMemoryStore: true, ApprovalMode: "auto", DisableMCP: true, CustomProvider: prov})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+		rt.Registry.MustRegister(&tools.FuncTool{
+			ToolName:  "mock_untrusted",
+			Risk:      protocol.RiskRead,
+			IsTainted: true,
+			ExecuteFn: func(context.Context, map[string]any) (string, error) {
+				return "external untrusted body", nil
+			},
+		})
+		if _, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "s-cm-taint", Prompt: "fetch"}, nil); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		var cmRes string
+		for _, m := range prov.calls[1].Messages {
+			if m.Role == protocol.RoleTool && m.ToolRes != nil && m.ToolRes.Name == "codemode" {
+				cmRes = m.ToolRes.Content
+			}
+		}
+		if !strings.Contains(cmRes, "<untrusted-data") || !strings.Contains(cmRes, "external untrusted body") {
+			t.Fatalf("expected tainted inner tool to frame codemode output as untrusted, got %q", cmRes)
+		}
+	})
 }

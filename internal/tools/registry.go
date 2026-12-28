@@ -90,8 +90,9 @@ func toolAvailableInContext(ctx context.Context, t Tool) (bool, string) {
 
 // FuncTool is a convenient struct-based Tool implementation.
 type Output struct {
-	Text   string
-	Images []protocol.ImageAttachment
+	Text    string
+	Images  []protocol.ImageAttachment
+	Tainted bool
 }
 type StructuredTool interface {
 	ExecuteOutput(context.Context, map[string]any) (Output, error)
