@@ -207,6 +207,16 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	}
 
 	state := &TurnState{ID: turnID, ModelChoice: choice, Send: send, usage: &trace.Usage, Mode: e.policy.SessionMode(sessID)}
+	e.activeMu.Lock()
+	e.activeStates[sessID] = state
+	e.activeMu.Unlock()
+	defer func() {
+		e.activeMu.Lock()
+		if e.activeStates[sessID] == state {
+			delete(e.activeStates, sessID)
+		}
+		e.activeMu.Unlock()
+	}()
 	if in.ApprovalMode != "" {
 		mode, err := config.ParsePermissionMode(in.ApprovalMode)
 		if err != nil {
@@ -453,6 +463,17 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		} else if len(loopNudge) > 0 {
 			msgs = append(msgs, loopNudge...)
 		}
+		// On a multi-step subagent's final allowed step, disable tools and force
+		// a complete synthesis of all evidence gathered so far rather than
+		// discarding exploration results on max_turns.
+		finalSubagentWrapUp := sess.AgentProfile != "" && maxTurns > 1 && step == maxTurns
+		if finalSubagentWrapUp && len(correction) == 0 && len(toolCorrection) == 0 && len(continuation) == 0 {
+			msgs = append(slices.Clone(msgs), protocol.Message{
+				Role:    protocol.RoleUser,
+				Content: "<system-reminder>You have reached the final step limit for this subagent task. Tools are now disabled. Synthesize all concrete evidence, file:line citations, and findings you have gathered so far into a complete, structured final report now.</system-reminder>",
+			})
+			recordTransition(step, "subagent_final_summary", fmt.Sprintf("reached final step %d/%d; forcing tool-free summary", step, maxTurns), false)
+		}
 		req := llm.Request{
 			OutputSchema:    in.OutputSchema,
 			Model:           model,
@@ -462,7 +483,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			Messages:        msgs,
 			Tools:           specs,
 		}
-		if correction != nil {
+		if correction != nil || finalSubagentWrapUp {
 			req.Tools = nil
 		}
 		if hasProfile {
@@ -891,6 +912,7 @@ func (e *Engine) finishTurn(ctx context.Context, trace protocol.TurnTrace, send 
 	trace.FinishedAt = time.Now().UTC()
 	trace.DurationMS = trace.FinishedAt.Sub(trace.StartedAt).Milliseconds()
 	trace.ApprovalWaitMS = CurrentTurn(ctx).ApprovalWaitMS()
+	trace.Tainted = CurrentTurn(ctx).Tainted()
 	trace.CacheHitTokens = trace.Usage.CacheReadTokens
 	if trace.ToolCalls == 0 && len(trace.Tools) > 0 {
 		trace.ToolCalls = len(trace.Tools)

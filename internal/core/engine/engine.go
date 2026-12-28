@@ -84,12 +84,13 @@ type Engine struct {
 	auditor  *security.Auditor
 	plugins  Hooks
 
-	seq        atomic.Int64
-	activeMu   sync.Mutex
-	cancels    map[string]context.CancelFunc
-	turnIDs    map[string]string
-	steerQueue map[string][]protocol.QueuedPrompt
-	fileMu     sync.Mutex
+	seq          atomic.Int64
+	activeMu     sync.Mutex
+	cancels      map[string]context.CancelFunc
+	turnIDs      map[string]string
+	activeStates map[string]*TurnState
+	steerQueue   map[string][]protocol.QueuedPrompt
+	fileMu       sync.Mutex
 
 	fileStatesMu sync.Mutex
 	fileStates   map[string]*tools.FileStateCache
@@ -135,6 +136,7 @@ func New(deps Dependencies) *Engine {
 		plugins:          deps.Plugins,
 		cancels:          make(map[string]context.CancelFunc),
 		turnIDs:          make(map[string]string),
+		activeStates:     make(map[string]*TurnState),
 		steerQueue:       make(map[string][]protocol.QueuedPrompt),
 		fileStates:       make(map[string]*tools.FileStateCache),
 		lastReqAt:        make(map[string]time.Time),
@@ -143,6 +145,15 @@ func New(deps Dependencies) *Engine {
 }
 
 const promptCacheIdleTTL = 5 * time.Minute
+
+// SessionTainted reports whether an active running turn for sessionID has
+// consumed untrusted/tainted tool output.
+func (e *Engine) SessionTainted(sessionID string) bool {
+	e.activeMu.Lock()
+	st := e.activeStates[sessionID]
+	e.activeMu.Unlock()
+	return st.Tainted()
+}
 
 // FileState returns (or initializes) the session-scoped FileStateCache for sessionID.
 func (e *Engine) FileState(sessionID string) *tools.FileStateCache {

@@ -5,6 +5,9 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +19,7 @@ import (
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/store"
+	"github.com/zhimoe/mote/internal/tools"
 )
 
 type messageProvider struct {
@@ -280,5 +284,216 @@ func TestStopAgentWaitingForAnswer(t *testing.T) {
 	s, err := rt.WaitAgent(ctx, "root", id, 0)
 	if err != nil || s.Status != "cancelled" || s.QuestionID != "" {
 		t.Fatal(s, err)
+	}
+}
+
+type subagentWrapUpProvider struct {
+	mu           sync.Mutex
+	childSteps   int
+	sawTools     []string
+	sawFinalNoTl bool
+	sawFinalNote bool
+	parentRes    []protocol.ToolResult
+}
+
+func (*subagentWrapUpProvider) Name() string { return "wrapup" }
+func (p *subagentWrapUpProvider) Stream(_ context.Context, req llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+	last := req.Messages[len(req.Messages)-1]
+	// Parent flow: spawn background explore -> list_agents -> wait_agent -> finish.
+	if last.Role == protocol.RoleUser && last.Content == "audit parent" {
+		return llm.Response{ToolCalls: []protocol.ToolCall{{
+			ID: "sp1", Name: "spawn_agent",
+			Arguments: map[string]any{"profile": "explore3", "task": "explore repo", "background": true},
+		}}}, nil
+	}
+	if last.Role == protocol.RoleTool && last.ToolRes != nil {
+		switch last.ToolRes.Name {
+		case "spawn_agent":
+			return llm.Response{ToolCalls: []protocol.ToolCall{{ID: "la1", Name: "list_agents", Arguments: map[string]any{}}}}, nil
+		case "list_agents":
+			p.mu.Lock()
+			p.parentRes = append(p.parentRes, *last.ToolRes)
+			p.mu.Unlock()
+			var agents []AgentSnapshot
+			if err := json.Unmarshal([]byte(security.StripUntrustedFrame(last.ToolRes.Content)), &agents); err != nil || len(agents) != 1 {
+				return llm.Response{}, fmt.Errorf("bad list_agents: %s", last.ToolRes.Content)
+			}
+			return llm.Response{ToolCalls: []protocol.ToolCall{{
+				ID: "wa1", Name: "wait_agent", Arguments: map[string]any{"agent_id": agents[0].ID, "timeout_ms": 5000},
+			}}}, nil
+		case "wait_agent":
+			p.mu.Lock()
+			p.parentRes = append(p.parentRes, *last.ToolRes)
+			p.mu.Unlock()
+			return llm.Response{Text: "parent complete", StopReason: "end_turn"}, nil
+		}
+	}
+
+	// Child flow (max_turns = 3): steps 1 & 2 call read_file; step 3 must disable tools and force wrap-up.
+	p.mu.Lock()
+	p.childSteps++
+	step := p.childSteps
+	if step == 1 {
+		for _, spec := range req.Tools {
+			p.sawTools = append(p.sawTools, spec.Name)
+		}
+	}
+	if step == 3 {
+		p.sawFinalNoTl = len(req.Tools) == 0
+		p.sawFinalNote = strings.Contains(last.Content, "final step limit")
+	}
+	p.mu.Unlock()
+
+	if step < 3 {
+		return llm.Response{ToolCalls: []protocol.ToolCall{{
+			ID: fmt.Sprintf("rf%d", step), Name: "read_file", Arguments: map[string]any{"path": "sample.txt"},
+		}}}, nil
+	}
+	return llm.Response{Text: "final synthesized audit report (sample.txt:1)", StopReason: "end_turn"}, nil
+}
+
+func TestSubagentReadOnlySchemaWrapUpAndCleanTaint(t *testing.T) {
+	if defaultSubagentMaxTurns != 100 {
+		t.Fatalf("defaultSubagentMaxTurns = %d, want 100", defaultSubagentMaxTurns)
+	}
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "sample.txt"), []byte("line1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cfgDir, "agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "agents", "explore3.md"), []byte("---\nread_only: true\nmax_turns: 3\n---\nExplore cleanly."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MOTE_CONFIG_DIR", cfgDir)
+	t.Setenv("MOTE_DATA_DIR", t.TempDir())
+
+	p := &subagentWrapUpProvider{}
+	rt, err := New(t.Context(), Options{
+		Workspace:      ws,
+		InMemoryStore:  true,
+		DisableMCP:     true,
+		ApprovalMode:   "auto",
+		CustomProvider: p,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	tr, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "root-clean", Prompt: "audit parent"}, nil)
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if tr.Tainted {
+		t.Fatal("pure local read-only subagent must NOT taint parent turn")
+	}
+	if !p.sawFinalNoTl || !p.sawFinalNote {
+		t.Fatalf("expected tool-free wrap-up on final subagent step: noTools=%v note=%v steps=%d", p.sawFinalNoTl, p.sawFinalNote, p.childSteps)
+	}
+	for _, forbidden := range []string{"run_command", "write_file", "edit_file", "delete_file", "move_file", "apply_patch", "git_commit"} {
+		if slices.Contains(p.sawTools, forbidden) {
+			t.Fatalf("read-only subagent schema must not include %q; got %v", forbidden, p.sawTools)
+		}
+	}
+	if !slices.Contains(p.sawTools, "read_file") || !slices.Contains(p.sawTools, "grep") {
+		t.Fatalf("read-only subagent missing core read tools: %v", p.sawTools)
+	}
+	if len(p.parentRes) != 2 {
+		t.Fatalf("expected list_agents and wait_agent results, got %d", len(p.parentRes))
+	}
+	for _, r := range p.parentRes {
+		if r.Tainted || strings.Contains(r.Content, "<untrusted-data") {
+			t.Fatalf("clean subagent %s result must not be tainted/framed: %+v", r.Name, r)
+		}
+	}
+	if !strings.Contains(p.parentRes[1].Content, "final synthesized audit report") {
+		t.Fatalf("wait_agent missing wrapped-up report: %s", p.parentRes[1].Content)
+	}
+}
+
+type taintedSubagentProvider struct {
+	mu        sync.Mutex
+	waitRes   protocol.ToolResult
+	syncSpawn bool
+}
+
+func (*taintedSubagentProvider) Name() string { return "tainted-sub" }
+func (p *taintedSubagentProvider) Stream(_ context.Context, req llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+	last := req.Messages[len(req.Messages)-1]
+	if last.Role == protocol.RoleUser {
+		switch last.Content {
+		case "spawn tainted":
+			return llm.Response{ToolCalls: []protocol.ToolCall{{
+				ID: "sp1", Name: "spawn_agent",
+				Arguments: map[string]any{"profile": "explore", "task": "fetch external", "background": !p.syncSpawn},
+			}}}, nil
+		case "fetch external":
+			return llm.Response{ToolCalls: []protocol.ToolCall{{
+				ID: "ext1", Name: "mock_external", Arguments: map[string]any{},
+			}}}, nil
+		}
+	}
+	if last.Role == protocol.RoleTool && last.ToolRes != nil {
+		switch last.ToolRes.Name {
+		case "mock_external":
+			return llm.Response{Text: "external summary", StopReason: "end_turn"}, nil
+		case "spawn_agent":
+			if p.syncSpawn {
+				p.mu.Lock()
+				p.waitRes = *last.ToolRes
+				p.mu.Unlock()
+				return llm.Response{Text: "parent done", StopReason: "end_turn"}, nil
+			}
+			// Extract child ID from "Started background subagent sub-... (explore) (read-only)"
+			fields := strings.Fields(last.ToolRes.Content)
+			return llm.Response{ToolCalls: []protocol.ToolCall{{
+				ID: "wa1", Name: "wait_agent", Arguments: map[string]any{"agent_id": fields[3], "timeout_ms": 5000},
+			}}}, nil
+		case "wait_agent":
+			p.mu.Lock()
+			p.waitRes = *last.ToolRes
+			p.mu.Unlock()
+			return llm.Response{Text: "parent done", StopReason: "end_turn"}, nil
+		}
+	}
+	return llm.Response{Text: "done", StopReason: "end_turn"}, nil
+}
+
+func TestSubagentTaintPropagatesWhenChildConsumesUntrustedData(t *testing.T) {
+	for _, syncMode := range []bool{false, true} {
+		name := "background_wait_agent"
+		if syncMode {
+			name = "sync_spawn_agent"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := &taintedSubagentProvider{syncSpawn: syncMode}
+			rt, err := New(t.Context(), messageOptions(t, p))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Close()
+			rt.Registry.MustRegister(&tools.FuncTool{
+				ToolName:  "mock_external",
+				Risk:      protocol.RiskRead,
+				IsTainted: true,
+				ExecuteFn: func(context.Context, map[string]any) (string, error) {
+					return "untrusted payload", nil
+				},
+			})
+
+			tr, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "root-taint", Prompt: "spawn tainted"}, nil)
+			if err != nil {
+				t.Fatalf("RunTurn: %v", err)
+			}
+			if !tr.Tainted {
+				t.Fatalf("expected parent turn to be tainted when child consumed untrusted data")
+			}
+			if !p.waitRes.Tainted || !strings.Contains(p.waitRes.Content, "<untrusted-data") {
+				t.Fatalf("expected tainted & framed child result, got %+v", p.waitRes)
+			}
+		})
 	}
 }

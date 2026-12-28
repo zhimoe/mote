@@ -251,6 +251,7 @@ type TurnTrace struct {
 	ModelRounds               int              `json:"model_rounds,omitzero"`
 	ToolCalls                 int              `json:"tool_calls,omitzero"`
 	CacheHitTokens            int              `json:"cache_hit_tokens,omitzero"`
+	Tainted                   bool             `json:"tainted,omitzero"`
 }
 
 // TurnRun identifies a turn accepted by the HTTP runtime across connections.

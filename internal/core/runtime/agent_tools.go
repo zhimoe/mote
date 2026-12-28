@@ -12,7 +12,7 @@ import (
 )
 
 func (r *Runtime) registerAgentTools() {
-	register := func(name, desc, risk string, required []string, fn func(context.Context, map[string]any) (string, error)) {
+	registerOutput := func(name, desc, risk string, required []string, fn func(context.Context, map[string]any) (tools.Output, error)) {
 		props := map[string]any{}
 		for _, key := range required {
 			props[key] = map[string]any{"type": "string", "minLength": 1}
@@ -31,15 +31,25 @@ func (r *Runtime) registerAgentTools() {
 			"cancel_agent":  "Cancel a running child agent",
 		}
 		r.Registry.MustRegister(&tools.FuncTool{
-			ToolName: name, ToolDesc: desc, Risk: risk, IsTainted: true,
+			ToolName: name, ToolDesc: desc, Risk: risk, IsTainted: false,
 			PromptSnippet: snippets[name],
-			ToolParams:    map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}, ExecuteFn: fn,
+			ToolParams:    map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}, OutputFn: fn,
+		})
+	}
+	register := func(name, desc, risk string, required []string, fn func(context.Context, map[string]any) (string, error)) {
+		registerOutput(name, desc, risk, required, func(ctx context.Context, args map[string]any) (tools.Output, error) {
+			text, err := fn(ctx, args)
+			return tools.Output{Text: text}, err
 		})
 	}
 	arg := func(args map[string]any, key string) string { v, _ := args[key].(string); return v }
-	register("agent_changes", "Preview one isolated child's changes and get a review digest.", protocol.RiskRead, []string{"agent_id"}, func(ctx context.Context, args map[string]any) (string, error) {
-		preview, key, err := r.AgentChanges(ctx, sessionIDFromCtx(ctx), arg(args, "agent_id"))
-		return "Review digest: " + key + "\n" + preview, err
+	registerOutput("agent_changes", "Preview one isolated child's changes and get a review digest.", protocol.RiskRead, []string{"agent_id"}, func(ctx context.Context, args map[string]any) (tools.Output, error) {
+		childID := arg(args, "agent_id")
+		preview, key, err := r.AgentChanges(ctx, sessionIDFromCtx(ctx), childID)
+		if err != nil {
+			return tools.Output{}, err
+		}
+		return tools.Output{Text: "Review digest: " + key + "\n" + preview, Tainted: r.agentTainted(ctx, childID)}, nil
 	})
 	register("merge_agent", "Merge the reviewed child changes into the current workspace. Requires the exact digest from agent_changes. Conflicts abort the whole batch.", protocol.RiskWrite, []string{"agent_id", "digest"}, func(ctx context.Context, args map[string]any) (string, error) {
 		err := r.ResolveAgent(ctx, sessionIDFromCtx(ctx), arg(args, "agent_id"), arg(args, "digest"), true)
@@ -48,35 +58,40 @@ func (r *Runtime) registerAgentTools() {
 		}
 		return "Merged reviewed changes", nil
 	})
-	register("list_agents", "List direct child IDs, status and pending questions. Use wait_agent to retrieve a report.", protocol.RiskRead, []string{}, func(ctx context.Context, args map[string]any) (string, error) {
+	registerOutput("list_agents", "List direct child IDs, status and pending questions. Use wait_agent to retrieve a report.", protocol.RiskRead, []string{}, func(ctx context.Context, args map[string]any) (tools.Output, error) {
 		sessions, err := r.ListAgents(ctx, sessionIDFromCtx(ctx))
 		if err != nil {
-			return "", err
+			return tools.Output{}, err
 		}
 		out := make([]AgentSnapshot, 0, len(sessions))
+		tainted := false
 		for _, s := range sessions {
 			info, err := r.agentSummary(ctx, s)
 			if err != nil {
-				return "", err
+				return tools.Output{}, err
+			}
+			if !tainted && r.agentTainted(ctx, s.ID) {
+				tainted = true
 			}
 			out = append(out, info)
 		}
-		return protocol.MarshalJSONString(out), nil
+		return tools.Output{Text: protocol.MarshalJSONString(out), Tainted: tainted}, nil
 	})
-	register("wait_agent", "Wait for one direct child to finish or ask a question. Default 30000 ms, 0 polls. A timeout leaves the worker running.", protocol.RiskRead, []string{"agent_id"}, func(ctx context.Context, args map[string]any) (string, error) {
+	registerOutput("wait_agent", "Wait for one direct child to finish or ask a question. Default 30000 ms, 0 polls. A timeout leaves the worker running.", protocol.RiskRead, []string{"agent_id"}, func(ctx context.Context, args map[string]any) (tools.Output, error) {
 		ms := 30000
 		if raw, ok := args["timeout_ms"]; ok {
 			n, err := strconv.Atoi(fmt.Sprint(raw))
 			if err != nil || n < 0 || n > 120000 {
-				return "", errors.New("timeout_ms must be an integer from 0 to 120000")
+				return tools.Output{}, errors.New("timeout_ms must be an integer from 0 to 120000")
 			}
 			ms = n
 		}
-		result, err := r.WaitAgent(ctx, sessionIDFromCtx(ctx), arg(args, "agent_id"), time.Duration(ms)*time.Millisecond)
+		childID := arg(args, "agent_id")
+		result, err := r.WaitAgent(ctx, sessionIDFromCtx(ctx), childID, time.Duration(ms)*time.Millisecond)
 		if err != nil {
-			return "", err
+			return tools.Output{}, err
 		}
-		return protocol.MarshalJSONString(result), nil
+		return tools.Output{Text: protocol.MarshalJSONString(result), Tainted: r.agentTainted(ctx, childID)}, nil
 	})
 	register("ask_parent", "Background subagents only. Ask the parent for clarification and wait for a single reply.", protocol.RiskRead, []string{"question"}, func(ctx context.Context, args map[string]any) (string, error) {
 		return r.askParent(ctx, sessionIDFromCtx(ctx), arg(args, "question"))

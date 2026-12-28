@@ -189,3 +189,31 @@ func (r *Runtime) agentSummary(ctx context.Context, sess protocol.Session) (Agen
 	}
 	return out, nil
 }
+
+// agentTainted reports whether childID has consumed untrusted/tainted tool
+// output in its active turn or any persisted turn/tool result. Errors fail
+// closed (true) so untrusted content is never laundered on lookup failure.
+func (r *Runtime) agentTainted(ctx context.Context, childID string) bool {
+	if r.engine.SessionTainted(childID) {
+		return true
+	}
+	traces, err := r.Store.ListTraces(ctx, childID, 20)
+	if err != nil {
+		return true
+	}
+	for _, tr := range traces {
+		if tr.Tainted {
+			return true
+		}
+	}
+	msgs, err := r.Store.ListBranch(ctx, childID, "")
+	if err != nil {
+		return true
+	}
+	for _, m := range msgs {
+		if m.ToolRes != nil && m.ToolRes.Tainted {
+			return true
+		}
+	}
+	return false
+}

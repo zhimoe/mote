@@ -27,6 +27,8 @@ import (
 	"github.com/zhimoe/mote/internal/workspace"
 )
 
+const defaultSubagentMaxTurns = 100
+
 func (r *Runtime) registerBuiltinTools() {
 	codingOpts := coding.Options{
 		Sandbox:      r.Sandbox,
@@ -264,36 +266,36 @@ func (r *Runtime) registerBuiltinTools() {
 		},
 		Risk:     protocol.RiskRead,
 		Parallel: false,
-		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
+		OutputFn: func(ctx context.Context, args map[string]any) (tools.Output, error) {
 			profName, _ := args["profile"].(string)
 			taskPrompt, _ := args["task"].(string)
 			background, _ := args["background"].(bool)
 			if strings.TrimSpace(taskPrompt) == "" {
-				return "", fmt.Errorf("task is required")
+				return tools.Output{}, fmt.Errorf("task is required")
 			}
 			parentTC := turnContextFrom(ctx)
 			if background && parentTC.noBackground {
-				return "", errors.New("background agents are unavailable in one-shot mode; retry with background=false")
+				return tools.Output{}, errors.New("background agents are unavailable in one-shot mode; retry with background=false")
 			}
 			nextDepth := parentTC.depth + 1
 			maxDepth := r.Config.Agent.MaxSubagentDepth
 			if nextDepth > maxDepth {
-				return "", fmt.Errorf("subagent max depth (%d) exceeded", maxDepth)
+				return tools.Output{}, fmt.Errorf("subagent max depth (%d) exceeded", maxDepth)
 			}
 
 			r.mu.RLock()
 			prof, ok := r.Subagents[cmp.Or(profName, "general")]
 			r.mu.RUnlock()
 			if !ok || prof.MaxTurns < 0 {
-				return "", fmt.Errorf("unknown or invalid subagent profile %q", profName)
+				return tools.Output{}, fmt.Errorf("unknown or invalid subagent profile %q", profName)
 			}
 			parent := engine.CurrentTurn(ctx)
 			if parent == nil || parent.Exhausted() {
-				return "", fmt.Errorf("no active turn with available budget")
+				return tools.Output{}, fmt.Errorf("no active turn with available budget")
 			}
 			release, ok := parent.Budget().TrySubagent()
 			if !ok {
-				return "", fmt.Errorf("parallel subagent limit reached")
+				return tools.Output{}, fmt.Errorf("parallel subagent limit reached")
 			}
 			detached := false
 			defer func() {
@@ -305,20 +307,23 @@ func (r *Runtime) registerBuiltinTools() {
 			childReadOnly := parentTC.readOnly || prof.ReadOnly
 			isolation, _ := args["isolation"].(string)
 			if isolation != "" && isolation != "worktree" {
-				return "", errors.New("unknown agent isolation")
+				return tools.Output{}, errors.New("unknown agent isolation")
 			}
 			var tree *agentTree
 			if !childReadOnly && !config.IsReadOnlyMode(parent.Mode) && (background || isolation == "worktree") {
 				if _, err := os.Lstat(filepath.Join(r.Config.Workspace, ".git")); err == nil || isolation == "worktree" {
 					tree, err = r.newAgentTree(ctx)
 					if err != nil {
-						return "", err
+						return tools.Output{}, err
 					}
 				} else {
 					childReadOnly = true
 				}
 			} else if isolation != "" {
-				return "", errors.New("worktree requires a writable agent")
+				return tools.Output{}, errors.New("worktree requires a writable agent")
+			}
+			if childReadOnly {
+				allowed = intersectTools(allowed, r.Registry.ReadOnlyNames())
 			}
 			childID := "sub-" + uuid.New().String()
 			input := engine.TurnInput{
@@ -328,7 +333,7 @@ func (r *Runtime) registerBuiltinTools() {
 				ApprovalHook: parentTC.approvalHook,
 				AskHook:      parentTC.askHook,
 				ReadOnly:     childReadOnly,
-				MaxTurns:     cmp.Or(prof.MaxTurns, 15), Model: prof.Model, AllowedTools: allowed,
+				MaxTurns:     cmp.Or(prof.MaxTurns, defaultSubagentMaxTurns), Model: prof.Model, AllowedTools: allowed,
 				Depth: nextDepth,
 			}
 			childTurn := turnContext{
@@ -347,7 +352,7 @@ func (r *Runtime) registerBuiltinTools() {
 				if tree != nil {
 					err = errors.Join(err, tree.remove())
 				}
-				return "", err
+				return tools.Output{}, err
 			}
 			if background {
 				detached = true
@@ -358,7 +363,7 @@ func (r *Runtime) registerBuiltinTools() {
 				} else if childReadOnly {
 					suffix = " (read-only)"
 				}
-				return fmt.Sprintf("Started background subagent %s (%s)%s", childID, prof.Name, suffix), nil
+				return tools.Output{Text: fmt.Sprintf("Started background subagent %s (%s)%s", childID, prof.Name, suffix)}, nil
 			}
 
 			var finalBuf strings.Builder
@@ -382,14 +387,17 @@ func (r *Runtime) registerBuiltinTools() {
 				r.persistAgentWorktreeSnapshot(childID, tree, false)
 			}
 			if err != nil {
-				return "", err
+				return tools.Output{}, err
 			}
 			switch child.StopReason {
 			case "end_turn", "stop", "stop_sequence":
 			default:
-				return "", fmt.Errorf("subagent %s stopped: %s", childID, child.StopReason)
+				return tools.Output{}, fmt.Errorf("subagent %s stopped: %s", childID, child.StopReason)
 			}
-			return fmt.Sprintf("[Subagent %s (%s)]\n%s", prof.Name, childID, strings.TrimSpace(finalBuf.String())), nil
+			return tools.Output{
+				Text:    fmt.Sprintf("[Subagent %s (%s)]\n%s", prof.Name, childID, strings.TrimSpace(finalBuf.String())),
+				Tainted: child.Tainted,
+			}, nil
 		},
 	})
 

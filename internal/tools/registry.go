@@ -498,6 +498,26 @@ func (r *Registry) ListNames() (active []string, deferred []string) {
 	return active, deferred
 }
 
+// ReadOnlyNames returns sorted names of all registered tools (active and
+// deferred) whose declared risk level is read-only.
+func (r *Registry) ReadOnlyNames() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []string
+	for name, t := range r.active {
+		if t.RiskLevel() == protocol.RiskRead {
+			out = append(out, name)
+		}
+	}
+	for name, t := range r.deferred {
+		if t.RiskLevel() == protocol.RiskRead {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // AvailableDeferredNames returns the sorted names of deferred tools that are
 // permitted in ctx, available in the current environment/turn, and not already
 // active in ctx, so the model knows which capabilities can be loaded via tool_search.
