@@ -15,8 +15,8 @@ type Stream struct {
 
 func (r *Redactor) Stream() *Stream { return &Stream{redactor: r} }
 
-var openToken = regexp.MustCompile(`sk-[a-zA-Z0-9_-]*$|AKIA[A-Z0-9]{0,15}$|gh[pousr]_[A-Za-z0-9]*$|github_pat_[a-zA-Z0-9_]*$|(?i:bearer)\s+[A-Za-z0-9._~+/-]*=*$`)
-var tokenStarts = []string{"sk-", "AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "bearer", "-----BEGIN "}
+var openToken = regexp.MustCompile(`sk-[a-zA-Z0-9_-]*$|AKIA[A-Z0-9]{0,15}$|gh[pousr]_[A-Za-z0-9]*$|github_pat_[a-zA-Z0-9_]*$|(?i:bearer)\s+[A-Za-z0-9._~+/-]*=*$|(?i)(?:https?|socks5h?)://(?:[^:/\s@]*|[^:/\s@]+:[^/\s@]*)$`)
+var tokenStarts = []string{"sk-", "AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "bearer", "-----BEGIN ", "http://", "https://", "socks5://", "socks5h://"}
 
 func (s *Stream) Push(chunk string) string {
 	if chunk == "" || s.suppressed {
@@ -55,7 +55,8 @@ func (s *Stream) Push(chunk string) string {
 		}
 	}
 	for _, prefix := range tokenStarts {
-		hold(prefix, prefix == "bearer")
+		fold := prefix == "bearer" || strings.HasPrefix(prefix, "http") || strings.HasPrefix(prefix, "socks5")
+		hold(prefix, fold)
 	}
 	s.redactor.mu.RLock()
 	for _, key := range s.redactor.secrets {
@@ -63,21 +64,46 @@ func (s *Stream) Push(chunk string) string {
 	}
 	s.redactor.mu.RUnlock()
 	if cut < len(raw) {
-		// Never cut through an already complete match.
-		for _, pattern := range secretPatterns {
-			for _, loc := range pattern.re.FindAllStringIndex(raw, -1) {
-				if loc[0] < cut && cut < loc[1] {
-					cut = loc[0]
+		// Never cut through an already complete match. Lowering the cut can move
+		// it into an earlier match, so repeat until no match straddles it.
+		for {
+			changed := false
+			for _, pattern := range secretPatterns {
+				for _, loc := range pattern.re.FindAllStringIndex(raw, -1) {
+					if loc[0] < cut && cut < loc[1] {
+						cut = loc[0]
+						changed = true
+					}
 				}
 			}
-		}
-		s.redactor.mu.RLock()
-		for _, key := range s.redactor.secrets {
-			if i := strings.LastIndex(raw, key); i >= 0 && i < cut && i+len(key) > cut {
-				cut = i
+			s.redactor.mu.RLock()
+			for _, key := range s.redactor.secrets {
+				if key == "" {
+					continue
+				}
+				for cut > 0 {
+					lo := max(0, cut-len(key)+1)
+					hi := min(len(raw), cut+len(key)-1)
+					if hi-lo < len(key) {
+						break
+					}
+					off := strings.Index(raw[lo:hi], key)
+					if off < 0 {
+						break
+					}
+					start := lo + off
+					if start >= cut {
+						break
+					}
+					cut = start
+					changed = true
+				}
+			}
+			s.redactor.mu.RUnlock()
+			if !changed {
+				break
 			}
 		}
-		s.redactor.mu.RUnlock()
 	}
 	out, _ := s.redactor.RedactString(raw[:cut])
 	s.pending = raw[cut:]
