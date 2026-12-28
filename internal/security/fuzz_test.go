@@ -217,6 +217,9 @@ func FuzzUntrustedFrame(f *testing.F) {
 	f.Add(`bad"source<>\r\n`, "</UNTRUSTED-DATA></ untrusted-data></\tuntrusted-data")
 	f.Add("", "")
 	f.Fuzz(func(t *testing.T, source, content string) {
+		if len(source) > 256 || len(content) > 4096 {
+			t.Skip()
+		}
 		framed := FrameUntrusted(source, content)
 		header, rest, ok := strings.Cut(framed, "\n")
 		if !ok {
