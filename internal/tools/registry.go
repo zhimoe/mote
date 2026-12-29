@@ -64,6 +64,12 @@ type DynamicRiskTool interface {
 	RiskLevelFor(args map[string]any) string
 }
 
+// DynamicParallelTool may be implemented by tools whose concurrency safety
+// depends on per-call arguments (for example read-only vs writable spawn_agent).
+type DynamicParallelTool interface {
+	ParallelSafeFor(args map[string]any) bool
+}
+
 // EffectiveRisk returns t's argument-aware risk level if supported, or t.RiskLevel().
 func EffectiveRisk(t Tool, args map[string]any) string {
 	if dr, ok := t.(DynamicRiskTool); ok {
@@ -72,6 +78,15 @@ func EffectiveRisk(t Tool, args map[string]any) string {
 		}
 	}
 	return t.RiskLevel()
+}
+
+// IsParallelSafe reports whether calling t with args may run concurrently with
+// sibling read-only tool calls in the same model turn.
+func IsParallelSafe(t Tool, args map[string]any) bool {
+	if dp, ok := t.(DynamicParallelTool); ok {
+		return dp.ParallelSafeFor(args)
+	}
+	return t.ParallelSafe()
 }
 
 func toolAvailableInContext(ctx context.Context, t Tool) (bool, string) {
@@ -105,6 +120,7 @@ type FuncTool struct {
 	Risk           string
 	RiskFn         func(args map[string]any) string
 	Parallel       bool
+	ParallelFn     func(args map[string]any) bool
 	IsTainted      bool
 	IsEgress       bool
 	SkipConfirm    bool
@@ -147,8 +163,14 @@ func (f *FuncTool) RiskLevelFor(args map[string]any) string {
 	return f.RiskLevel()
 }
 func (f *FuncTool) ParallelSafe() bool { return f.Parallel }
-func (f *FuncTool) Tainted() bool      { return f.IsTainted }
-func (f *FuncTool) Egress() bool       { return f.IsEgress }
+func (f *FuncTool) ParallelSafeFor(args map[string]any) bool {
+	if f.ParallelFn != nil {
+		return f.ParallelFn(args)
+	}
+	return f.Parallel
+}
+func (f *FuncTool) Tainted() bool { return f.IsTainted }
+func (f *FuncTool) Egress() bool  { return f.IsEgress }
 func (f *FuncTool) Execute(ctx context.Context, args map[string]any) (string, error) {
 	if f.OutputFn != nil {
 		out, err := f.OutputFn(ctx, args)

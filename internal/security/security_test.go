@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/protocol"
@@ -352,5 +353,43 @@ func TestRedactorTypedMapSliceAndProxyUserinfo(t *testing.T) {
 	}
 	if !strings.Contains(got, "http://alice:[REDACTED]@proxy.local:8080") {
 		t.Fatalf("expected proxy userinfo redacted cleanly, got %q", got)
+	}
+}
+
+func TestAuditorTruncatesOversizedDetailsAfterRedaction(t *testing.T) {
+	var recorded protocol.AuditEvent
+	auditor := &Auditor{
+		Redactor: NewRedactor("super-secret-value-999"),
+		OnEvent: func(evt protocol.AuditEvent) {
+			recorded = evt
+		},
+	}
+	big := "exit status 1: super-secret-value-999 " + strings.Repeat("日志错误信息", 20000)
+	if err := auditor.Record(t.Context(), protocol.AuditEvent{
+		SessionID: "s1",
+		TurnID:    "t1",
+		Category:  "tool",
+		Action:    "run_command",
+		Outcome:   "exit_error",
+		Target:    strings.Repeat("x", 5000),
+		Details:   map[string]any{"reason": big},
+	}); err != nil {
+		t.Fatalf("Record failed: %v", err)
+	}
+	reason, _ := recorded.Details["reason"].(string)
+	if strings.Contains(reason, "super-secret-value-999") {
+		t.Fatalf("expected secret redacted before truncation, got %q", reason[:min(len(reason), 120)])
+	}
+	if !strings.Contains(reason, "... [truncated ") {
+		t.Fatalf("expected truncation suffix, got len=%d", len(reason))
+	}
+	if len(reason) > maxAuditDetailBytes+64 {
+		t.Fatalf("expected bounded reason length, got %d", len(reason))
+	}
+	if !utf8.ValidString(reason) {
+		t.Fatalf("truncated reason is not valid UTF-8")
+	}
+	if len(recorded.Target) > maxAuditDetailBytes+64 {
+		t.Fatalf("expected bounded target length, got %d", len(recorded.Target))
 	}
 }

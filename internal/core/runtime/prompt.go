@@ -61,7 +61,7 @@ func (r *Runtime) buildSystemPromptParts() (stable, dynamic string) {
 - Do not modify tests, specs, or fixtures unless the user explicitly asks.
 - Run the narrowest relevant test/lint/build command in the foreground (run_command background=false). Chain dependent or related shell checks in one run_command call with && or ; instead of separate single-command turns.
   Use background only for servers, watchers, or commands that do not finish.
-- When spawn_agent is available, split broad codebase surveys or multi-module audits across 2-4 parallel read-only explore subagents (one area/module per subagent) so high-volume exploration runs concurrently and stays out of the main context.
+- When spawn_agent is available, split broad codebase surveys or multi-module audits across 2-4 parallel read-only explore subagents (assign each a distinct, non-overlapping directory/module scope and avoid re-reading shared files across subagents) so high-volume exploration runs concurrently and stays out of the main context.
 - When codemode is available and a step needs many read-only lookups with local filtering or aggregation across files, prefer one codemode script using callTool(...) to avoid dozens of serial turns.
 - If a command fails, read the output and any [hint], fix the cause, and re-run. Verify before concluding.
 - Use the tool descriptions, <tools>, and <tool_rules> below to choose the right tool; do not re-search for tools already available.

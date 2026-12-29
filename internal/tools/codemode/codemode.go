@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moejs"
 	"github.com/zhimoe/mote/internal/protocol"
@@ -179,6 +180,9 @@ func RegisterWithTaint(reg *tools.Registry, invoker TaintAwareInvoker, memoryLim
 				line := strings.Join(parts, " ")
 				if logBytes+len(line) > maxLogBytes {
 					rem := max(maxLogBytes-logBytes, 0)
+					for rem > 0 && !utf8.RuneStart(line[rem]) {
+						rem--
+					}
 					if rem > 0 {
 						logs = append(logs, line[:rem])
 					}

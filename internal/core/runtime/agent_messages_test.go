@@ -245,13 +245,21 @@ func TestOneShotDeniesBackground(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
+	// In one-shot mode (NoBackground=true), background=true gracefully degrades
+	// to synchronous execution rather than spawning a detached background agent
+	// (so background-only ask_parent inside the child is rejected).
 	tr, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "root", Prompt: "parent", NoBackground: true}, nil)
-	if err != nil || len(tr.Tools) != 1 || !strings.Contains(tr.Tools[0].Error, "background=false") {
+	if err != nil || len(tr.Tools) != 1 || !strings.Contains(tr.Tools[0].Error, "ask_parent requires a background subagent") {
 		t.Fatal(tr, err)
 	}
 	agents, err := rt.ListAgents(t.Context(), "root")
-	if err != nil || len(agents) != 0 {
-		t.Fatal(agents, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range agents {
+		if rt.AgentRunning(a.ID) {
+			t.Fatalf("expected no running background agent in one-shot mode: %+v", a)
+		}
 	}
 }
 

@@ -59,6 +59,11 @@ func TestProtectedGitMetadataDeniedInEveryMode(t *testing.T) {
 		"sudo cp /tmp/x .git/config",
 		"cat .git/config | tee .git/config",
 		"find .git -name config -delete",
+		"find .git -exec rm {} +",
+		"find .git -exec env rm {} +",
+		"find .git -exec cat {} + -exec rm {} +",
+		"find .git -exec sh -c 'echo x > .git/config' ;",
+		"find .git -exec sort -o .git/config {} +",
 	}
 
 	for _, mode := range []string{"auto", "yolo"} {
@@ -113,6 +118,9 @@ func TestProtectedGitReadsRemainAllowed(t *testing.T) {
 		"sed -n '1,20p' .git/config",
 		"grep -n user .git/config",
 		"ls -la .git",
+		"find . -name '*.go' -not -path './.git/*' -exec cat {} + | wc -l",
+		"find . -not -path './.git/*' -exec wc -l {} +",
+		"find . -not -path './.git/*' -exec grep -n user {} +",
 		"python3 -c \"print(open('.git/config').read())\"",
 	}
 	for _, mode := range []string{"auto", "yolo"} {

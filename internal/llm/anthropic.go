@@ -412,7 +412,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req Request, onDelta fun
 	}
 
 	if stopReason == "" {
-		return Response{}, fmt.Errorf("incomplete anthropic stream: missing stop reason")
+		return Response{}, &incompleteStreamError{provider: "anthropic"}
 	}
 	var original []map[string]any
 	var toolCalls []protocol.ToolCall

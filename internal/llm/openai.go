@@ -396,7 +396,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, onDelta func(D
 	}
 
 	if stopReason == "" {
-		return Response{}, fmt.Errorf("incomplete openai stream: missing stop reason")
+		return Response{}, &incompleteStreamError{provider: "openai"}
 	}
 	var toolCalls []protocol.ToolCall
 	for _, i := range slices.Sorted(maps.Keys(tcByIndex)) {

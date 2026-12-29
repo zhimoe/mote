@@ -468,7 +468,7 @@ func Default() Config {
 			MaxOutputContinuations: 2,
 			MaxOutputTokensBoost:   8192,
 			MaxToolOutputBytes:     65536,
-			MaxSubagentDepth:       2,
+			MaxSubagentDepth:       1,
 			MaxParallelAgents:      4,
 			MaxParallelTools:       8,
 		},

@@ -400,7 +400,11 @@ func (e *Engine) ExecuteToolGate(
 		if changed {
 			e.recordAudit(ctx, sessionID, turnID, "redaction", tc.Name, "redacted", effectiveRisk, "scrubbed secret from tool output", nil)
 		}
+		if tTrace.Error != "" {
+			tTrace.Error, _ = e.redactor.RedactString(tTrace.Error)
+		}
 	}
+	tTrace.Error = security.TruncateAuditDetail(tTrace.Error)
 	res.Content, res.SpillPath = tools.SpillOutputLimit(e.cfg.DataDir, sessionID, res.Content, cmp.Or(e.cfg.Agent.MaxToolOutputBytes, 65536))
 	if res.Tainted && !res.IsError {
 		res.Content = security.FrameUntrusted(tc.Name, res.Content)
@@ -506,10 +510,10 @@ func (e *Engine) executeToolBatch(
 			continue
 		}
 		// Group consecutive parallel-safe read-only tools.
-		if t, ok := e.turnRegistry(ctx).Get(calls[i].Name); ok && t.ParallelSafe() && tools.EffectiveRisk(t, calls[i].Arguments) == protocol.RiskRead {
+		if t, ok := e.turnRegistry(ctx).Get(calls[i].Name); ok && tools.IsParallelSafe(t, calls[i].Arguments) && tools.EffectiveRisk(t, calls[i].Arguments) == protocol.RiskRead {
 			j := i
 			for j < len(calls) {
-				if tj, ok := e.turnRegistry(ctx).Get(calls[j].Name); ok && tj.ParallelSafe() && tools.EffectiveRisk(tj, calls[j].Arguments) == protocol.RiskRead {
+				if tj, ok := e.turnRegistry(ctx).Get(calls[j].Name); ok && tools.IsParallelSafe(tj, calls[j].Arguments) && tools.EffectiveRisk(tj, calls[j].Arguments) == protocol.RiskRead {
 					j++
 				} else {
 					break

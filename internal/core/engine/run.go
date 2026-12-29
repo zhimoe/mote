@@ -248,9 +248,9 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "memory")
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "search_sessions")
 		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "codemode")
-		if !in.NoBackground && in.Depth < e.cfg.Agent.MaxSubagentDepth {
-			e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "spawn_agent")
-		}
+	}
+	if in.Depth < e.cfg.Agent.MaxSubagentDepth {
+		e.turnRegistry(turnCtx).ActivateTurn(turnCtx, "spawn_agent")
 	}
 	for _, name := range in.ActivateTools {
 		if name == "spawn_agent" && in.Depth >= e.cfg.Agent.MaxSubagentDepth {
@@ -463,16 +463,23 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		} else if len(loopNudge) > 0 {
 			msgs = append(msgs, loopNudge...)
 		}
-		// On a multi-step subagent's final allowed step, disable tools and force
-		// a complete synthesis of all evidence gathered so far rather than
-		// discarding exploration results on max_turns.
-		finalSubagentWrapUp := sess.AgentProfile != "" && maxTurns > 1 && step == maxTurns
+		// On a multi-step subagent's final allowed step (or once its 210s soft
+		// wall-clock wrap-up budget is reached), disable tools and force a
+		// complete synthesis of all evidence gathered so far rather than
+		// discarding exploration results or letting a straggler stall the parent.
+		const subagentSoftWrapDuration = 210 * time.Second
+		subagentTimeWrap := sess.AgentProfile != "" && step > 1 && time.Since(started) >= subagentSoftWrapDuration
+		finalSubagentWrapUp := sess.AgentProfile != "" && maxTurns > 1 && (step == maxTurns || subagentTimeWrap)
 		if finalSubagentWrapUp && len(correction) == 0 && len(toolCorrection) == 0 && len(continuation) == 0 {
 			msgs = append(slices.Clone(msgs), protocol.Message{
 				Role:    protocol.RoleUser,
 				Content: "<system-reminder>You have reached the final step limit for this subagent task. Tools are now disabled. Synthesize all concrete evidence, file:line citations, and findings you have gathered so far into a complete, structured final report now.</system-reminder>",
 			})
-			recordTransition(step, "subagent_final_summary", fmt.Sprintf("reached final step %d/%d; forcing tool-free summary", step, maxTurns), false)
+			detail := fmt.Sprintf("reached final step %d/%d; forcing tool-free summary", step, maxTurns)
+			if subagentTimeWrap && step < maxTurns {
+				detail = fmt.Sprintf("reached soft wrap-up budget (%s) at step %d/%d; forcing tool-free summary", subagentSoftWrapDuration, step, maxTurns)
+			}
+			recordTransition(step, "subagent_final_summary", detail, false)
 		}
 		req := llm.Request{
 			OutputSchema:    in.OutputSchema,

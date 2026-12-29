@@ -400,6 +400,44 @@ func shellSegmentReferencesGit(words []string) bool {
 	return false
 }
 
+// isStrictlyReadOnlyFindExecCmd lists stdout-only utilities that cannot mutate
+// files on disk without a top-level shell redirection (which is checked before
+// splitting statements). Used to prevent false positives on read-only find
+// queries such as `find . -not -path './.git/*' -exec cat {} +`.
+func isStrictlyReadOnlyFindExecCmd(cmd string) bool {
+	switch cmd {
+	case "cat", "wc", "head", "tail", "grep", "egrep", "fgrep", "rg",
+		"stat", "file", "ls", "du", "sha256sum", "shasum", "md5", "md5sum", "cksum",
+		"basename", "dirname", "readlink", "realpath",
+		"echo", "printf", "nl", "tr", "cut", "diff", "cmp":
+		return true
+	default:
+		return false
+	}
+}
+
+func findInvocationMutates(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		switch strings.ToLower(args[i]) {
+		case "-delete":
+			return true
+		case "-exec", "-execdir", "-ok", "-okdir":
+			start := i + 1
+			end := start
+			for end < len(args) && args[end] != ";" && args[end] != "+" {
+				end++
+			}
+			sub := args[start:end]
+			subIdx := skipCommandWrappers(sub)
+			if subIdx >= len(sub) || !isStrictlyReadOnlyFindExecCmd(commandBase(sub[subIdx])) {
+				return true
+			}
+			i = end
+		}
+	}
+	return false
+}
+
 func shellInlineCode(words []string) (string, bool) {
 	if len(words) == 0 {
 		return "", false
@@ -594,11 +632,8 @@ func mutatingCommandTouchesGit(words []string, i int) (string, bool) {
 		}
 		return "", false
 	case "find":
-		for _, a := range args {
-			l := strings.ToLower(a)
-			if l == "-delete" || l == "-exec" || l == "-execdir" || l == "-ok" || l == "-okdir" {
-				return "shell command modifies protected Git metadata", true
-			}
+		if findInvocationMutates(args) {
+			return "shell command modifies protected Git metadata", true
 		}
 		return "", false
 	}

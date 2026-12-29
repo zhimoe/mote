@@ -26,6 +26,16 @@ const (
 	ErrKindNetwork         ErrorKind = "network"
 )
 
+// incompleteStreamError marks an SSE stream that hit EOF before emitting a
+// terminal stop/finish reason (for example an upstream provider mid-stream drop).
+type incompleteStreamError struct {
+	provider string
+}
+
+func (e *incompleteStreamError) Error() string {
+	return fmt.Sprintf("incomplete %s stream: missing stop reason", e.provider)
+}
+
 // APIError is a classified error returned by a Provider.
 type APIError struct {
 	Provider   string
@@ -134,10 +144,15 @@ func (r *RetryProvider) Stream(ctx context.Context, req Request, onDelta func(De
 
 	var lastErr error
 	idleRetries := 0
+	incompleteRetries := 0
 	for attempt := range attempts {
 		emitted := false
+		emittedText := false
 		wrappedDelta := func(d Delta) {
 			emitted = true
+			if d.Text != "" {
+				emittedText = true
+			}
 			if onDelta != nil {
 				onDelta(d)
 			}
@@ -147,12 +162,20 @@ func (r *RetryProvider) Stream(ctx context.Context, req Request, onDelta func(De
 			return resp, nil
 		}
 		lastErr = err
-		if ctx.Err() != nil || emitted || attempt == attempts-1 {
+		if ctx.Err() != nil || attempt == attempts-1 {
 			return resp, err
 		}
-
 		var delay time.Duration
-		if apiErr, ok := errors.AsType[*APIError](err); ok {
+		if _, ok := errors.AsType[*incompleteStreamError](err); ok {
+			// Retry an upstream mid-stream drop at most once when no visible
+			// assistant text has been streamed yet (thinking-only drops are safe).
+			if emittedText || incompleteRetries >= 1 {
+				return resp, err
+			}
+			incompleteRetries++
+		} else if emitted {
+			return resp, err
+		} else if apiErr, ok := errors.AsType[*APIError](err); ok {
 			if !apiErr.Retryable() {
 				return resp, err
 			}
@@ -196,6 +219,9 @@ func (r *RetryProvider) Stream(ctx context.Context, req Request, onDelta func(De
 
 func isTransientNetErr(err error) bool {
 	if _, ok := errors.AsType[*streamIdleError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*incompleteStreamError](err); ok {
 		return true
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

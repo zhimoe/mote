@@ -253,7 +253,7 @@ func (r *Runtime) registerBuiltinTools() {
 	r.Registry.MustRegister(&tools.FuncTool{
 		ToolName:      "spawn_agent",
 		PromptSnippet: "Delegate a focused independent subtask to a subagent", PromptGuidelines: []string{"Use spawn_agent for well-scoped parallel work; do not spawn for trivial tasks."},
-		ToolDesc: "Delegate a focused, independent subtask to a subagent profile (e.g., general, explore, reviewer). Synchronous by default; set background=true to return an agent ID immediately and use wait_agent for results or questions. In one-shot mode use synchronous delegation.",
+		ToolDesc: "Delegate a focused, independent subtask to a subagent profile (e.g., general, explore, reviewer). Synchronous by default; multiple read-only (explore/reviewer) calls in the same turn run in parallel automatically without background=true. Set background=true in interactive mode to return an agent ID immediately and use wait_agent for results.",
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -266,6 +266,21 @@ func (r *Runtime) registerBuiltinTools() {
 		},
 		Risk:     protocol.RiskRead,
 		Parallel: false,
+		ParallelFn: func(args map[string]any) bool {
+			profName, _ := args["profile"].(string)
+			if prof, ok := r.SubagentProfile(profName); ok && prof.ReadOnly {
+				return true
+			}
+			// Writable background spawns already return immediately; serialize
+			// them so parallel-agent slot allocation remains deterministic.
+			if bg, _ := args["background"].(bool); bg {
+				return false
+			}
+			if iso, _ := args["isolation"].(string); strings.EqualFold(strings.TrimSpace(iso), "worktree") {
+				return true
+			}
+			return false
+		},
 		OutputFn: func(ctx context.Context, args map[string]any) (tools.Output, error) {
 			profName, _ := args["profile"].(string)
 			taskPrompt, _ := args["task"].(string)
@@ -275,7 +290,10 @@ func (r *Runtime) registerBuiltinTools() {
 			}
 			parentTC := turnContextFrom(ctx)
 			if background && parentTC.noBackground {
-				return tools.Output{}, errors.New("background agents are unavailable in one-shot mode; retry with background=false")
+				// Gracefully run synchronously in one-shot mode (read-only
+				// profiles still execute concurrently in the same tool batch)
+				// instead of hard-failing and tripping semantic loop guards.
+				background = false
 			}
 			nextDepth := parentTC.depth + 1
 			maxDepth := r.Config.Agent.MaxSubagentDepth

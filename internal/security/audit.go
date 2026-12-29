@@ -8,13 +8,55 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/store"
 )
 
-const auditPersistTimeout = 5 * time.Second
+const (
+	auditPersistTimeout = 5 * time.Second
+	maxAuditDetailBytes = 2048
+)
+
+// TruncateAuditDetail caps an audit or trace diagnostic string to a bounded
+// UTF-8 byte length so oversized command stderr cannot bloat SQLite rows.
+func TruncateAuditDetail(s string) string {
+	return truncateAuditString(s, maxAuditDetailBytes)
+}
+
+func truncateAuditString(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s... [truncated %d bytes]", s[:cut], len(s)-cut)
+}
+
+func boundAuditDetails(details map[string]any) map[string]any {
+	if len(details) == 0 {
+		return details
+	}
+	var out map[string]any
+	for k, v := range details {
+		s, ok := v.(string)
+		if !ok || len(s) <= maxAuditDetailBytes {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(details)
+		}
+		out[k] = truncateAuditString(s, maxAuditDetailBytes)
+	}
+	if out != nil {
+		return out
+	}
+	return details
+}
 
 type auditSubscriber struct {
 	onEvent func(protocol.AuditEvent)
@@ -92,6 +134,8 @@ func (a *Auditor) Record(ctx context.Context, evt protocol.AuditEvent) error {
 		evt.Target, _ = a.Redactor.RedactString(evt.Target)
 		evt.Details = a.Redactor.RedactMap(evt.Details)
 	}
+	evt.Target = truncateAuditString(evt.Target, maxAuditDetailBytes)
+	evt.Details = boundAuditDetails(evt.Details)
 	onEvent, onError, subs := a.snapshotCallbacks()
 	if a.Store != nil {
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditPersistTimeout)

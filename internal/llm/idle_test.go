@@ -169,6 +169,72 @@ func TestStreamIdleWatchdogCapsRetriesAtOne(t *testing.T) {
 	}
 }
 
+func TestRetryProviderRetriesIncompleteThinkingStreamOnce(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if attempts.Add(1) == 1 {
+			// Stream drops after thinking delta with no finish_reason.
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	p := &RetryProvider{
+		Inner: &OpenAIProvider{
+			ProviderName: "openai",
+			BaseURL:      srv.URL,
+			Client:       srv.Client(),
+		},
+		MaxAttempts: 4,
+		BaseDelay:   time.Millisecond,
+	}
+
+	resp, err := p.Stream(t.Context(), Request{
+		Model:    "gpt-4.1",
+		Messages: []protocol.Message{{Role: protocol.RoleUser, Content: "test"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected retry after thinking-only incomplete stream to succeed, got %v", err)
+	}
+	if resp.Text != "final answer" || attempts.Load() != 2 {
+		t.Fatalf("resp=%q attempts=%d, want final answer / 2", resp.Text, attempts.Load())
+	}
+}
+
+func TestRetryProviderDoesNotRetryIncompleteStreamAfterVisibleText(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"already-shown\"}}]}\n\n")
+	}))
+	defer srv.Close()
+
+	p := &RetryProvider{
+		Inner: &OpenAIProvider{
+			ProviderName: "openai",
+			BaseURL:      srv.URL,
+			Client:       srv.Client(),
+		},
+		MaxAttempts: 4,
+		BaseDelay:   time.Millisecond,
+	}
+
+	_, err := p.Stream(t.Context(), Request{
+		Model:    "gpt-4.1",
+		Messages: []protocol.Message{{Role: protocol.RoleUser, Content: "test"}},
+	}, func(Delta) {})
+	if err == nil || !strings.Contains(err.Error(), "missing stop reason") {
+		t.Fatalf("expected incomplete stream error, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1 (must not duplicate already-emitted text)", attempts.Load())
+	}
+}
+
 func TestNewProviderWiresProfileStreamIdleTimeout(t *testing.T) {
 	p, err := NewProvider(config.ProviderProfile{
 		Provider:             config.ProviderOpenAI,
