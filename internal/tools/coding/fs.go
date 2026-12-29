@@ -49,23 +49,42 @@ func fileModTime(root *os.Root, rel string) time.Time {
 
 // openReadTarget resolves rawPath inside ws first, falling back to a dedicated
 // read-only os.Root on spillDir (<DataDir>/tool-output) when rawPath points to
-// a spilled tool-output file.
-func openReadTarget(ws, spillDir, rawPath string) (root *os.Root, rel string, isSpill bool, err error) {
+// a spilled tool-output file, or to an arbitrary host path when fullAccess is true.
+func openReadTarget(ws, spillDir, rawPath string, fullAccess ...bool) (root *os.Root, rel string, isSpill bool, isExternal bool, err error) {
 	rel, err = workspace.Relative(ws, rawPath)
 	if err == nil {
 		root, err = os.OpenRoot(ws)
-		return root, rel, false, err
+		return root, rel, false, false, err
 	}
 	if spillDir != "" && filepath.IsAbs(rawPath) {
 		if spillRel, sErr := workspace.Relative(spillDir, rawPath); sErr == nil {
 			sRoot, openErr := os.OpenRoot(spillDir)
 			if openErr != nil {
-				return nil, "", false, openErr
+				return nil, "", false, false, openErr
 			}
-			return sRoot, spillRel, true, nil
+			return sRoot, spillRel, true, false, nil
 		}
 	}
-	return nil, "", false, err
+	if len(fullAccess) > 0 && fullAccess[0] && strings.TrimSpace(rawPath) != "" {
+		target := rawPath
+		if !filepath.IsAbs(target) && ws != "" {
+			target = filepath.Join(ws, target)
+		}
+		target = filepath.Clean(target)
+		info, statErr := os.Stat(target)
+		if statErr == nil && info.IsDir() {
+			extRoot, openErr := os.OpenRoot(target)
+			return extRoot, ".", false, true, openErr
+		}
+		parent := filepath.Dir(target)
+		base := filepath.Base(target)
+		extRoot, openErr := os.OpenRoot(parent)
+		if openErr != nil {
+			return nil, "", false, false, openErr
+		}
+		return extRoot, base, false, true, nil
+	}
+	return nil, "", false, false, err
 }
 
 func imageMIMEType(path string) string {
@@ -287,13 +306,21 @@ func preview(ws, path string) (string, error) {
 	return strings.ToValidUTF8(string(img.Data), "\uFFFD"), err
 }
 
+var smartQuoteReplacer = strings.NewReplacer(
+	"\u201c", `"`, "\u201d", `"`, "\u201e", `"`, "\u00ab", `"`, "\u00bb", `"`,
+	"\u2018", `'`, "\u2019", `'`, "\u201a", `'`,
+)
+
 // normalizeEditCRLF adapts LF-normalized target/replacement text to CRLF files
 // when an exact match is not present, preserving the file's CRLF line endings.
-func normalizeEditCRLF(fileText, target, repl string) (string, string) {
+// When exact and CRLF matches both miss and !replaceAll, it also performs an
+// unambiguous (unique match only) fallback for smart quotes and trailing line spaces.
+func normalizeEditCRLF(fileText, target, repl string, allowFuzzy ...bool) (string, string) {
 	if strings.Contains(fileText, target) {
 		return target, repl
 	}
-	if strings.Contains(fileText, "\r\n") && !strings.Contains(target, "\r\n") && strings.Contains(target, "\n") {
+	hasCRLF := strings.Contains(fileText, "\r\n")
+	if hasCRLF && !strings.Contains(target, "\r\n") && strings.Contains(target, "\n") {
 		crlfTarget := strings.ReplaceAll(target, "\n", "\r\n")
 		if strings.Contains(fileText, crlfTarget) {
 			crlfRepl := repl
@@ -301,6 +328,59 @@ func normalizeEditCRLF(fileText, target, repl string) (string, string) {
 				crlfRepl = strings.ReplaceAll(crlfRepl, "\n", "\r\n")
 			}
 			return crlfTarget, crlfRepl
+		}
+	}
+	if len(allowFuzzy) > 0 && !allowFuzzy[0] {
+		return target, repl
+	}
+	normLine := func(s string) string {
+		s = strings.TrimRight(strings.TrimSuffix(s, "\r"), " \t")
+		return smartQuoteReplacer.Replace(s)
+	}
+	tLines := strings.Split(strings.ReplaceAll(target, "\r\n", "\n"), "\n")
+	if len(tLines) == 0 {
+		return target, repl
+	}
+	for i := range tLines {
+		tLines[i] = normLine(tLines[i])
+	}
+	lineSep := "\n"
+	fRawLines := strings.Split(fileText, "\n")
+	if hasCRLF {
+		lineSep = "\r\n"
+	}
+	fNorm := make([]string, len(fRawLines))
+	for i, l := range fRawLines {
+		fNorm[i] = normLine(l)
+	}
+	matchIdx := -1
+	for i := 0; i+len(tLines) <= len(fNorm); i++ {
+		ok := true
+		for j := range tLines {
+			if fNorm[i+j] != tLines[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			if matchIdx >= 0 {
+				return target, repl
+			}
+			matchIdx = i
+		}
+	}
+	if matchIdx >= 0 {
+		span := make([]string, len(tLines))
+		for j := range tLines {
+			span[j] = strings.TrimSuffix(fRawLines[matchIdx+j], "\r")
+		}
+		matchedSpan := strings.Join(span, lineSep)
+		if strings.Count(fileText, matchedSpan) == 1 {
+			adjRepl := repl
+			if hasCRLF && !strings.Contains(adjRepl, "\r\n") && strings.Contains(adjRepl, "\n") {
+				adjRepl = strings.ReplaceAll(adjRepl, "\n", "\r\n")
+			}
+			return matchedSpan, adjRepl
 		}
 	}
 	return target, repl
@@ -358,31 +438,66 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 	mutate := func(ctx context.Context, p string, build func(string, workspace.Image) (workspace.Image, error)) (string, workspace.Image, *os.Root, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		root, err := os.OpenRoot(ws)
+		if opts.SpillDir != "" && filepath.IsAbs(p) {
+			if _, sErr := workspace.Relative(opts.SpillDir, p); sErr == nil {
+				return "", workspace.Image{}, nil, fmt.Errorf("tool-output spill directory is read-only: %s", p)
+			}
+		}
+		rel, relErr := workspace.Relative(ws, p)
+		if relErr == nil {
+			root, err := os.OpenRoot(ws)
+			if err != nil {
+				return "", workspace.Image{}, nil, err
+			}
+			before, err := workspace.Read(root, rel)
+			if err != nil {
+				closeRoot(root)
+				return "", workspace.Image{}, nil, err
+			}
+			after, err := build(rel, before)
+			if err != nil {
+				closeRoot(root)
+				return "", workspace.Image{}, nil, err
+			}
+			changes := []workspace.Change{{Path: filepath.Join(ws, rel), Before: before, After: after}}
+			if err := apply(ctx, changes, func() error { return workspace.Replace(root, rel, after) }); err != nil {
+				closeRoot(root)
+				return "", workspace.Image{}, nil, err
+			}
+			return rel, after, root, nil
+		}
+		if !tools.FullAccess(ctx) {
+			return "", workspace.Image{}, nil, relErr
+		}
+		target := p
+		if !filepath.IsAbs(target) && ws != "" {
+			target = filepath.Join(ws, target)
+		}
+		target = filepath.Clean(target)
+		parent := filepath.Dir(target)
+		base := filepath.Base(target)
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return "", workspace.Image{}, nil, err
+		}
+		extRoot, err := os.OpenRoot(parent)
 		if err != nil {
 			return "", workspace.Image{}, nil, err
 		}
-		rel, err := workspace.Relative(ws, p)
+		before, err := workspace.Read(extRoot, base)
 		if err != nil {
-			closeRoot(root)
+			closeRoot(extRoot)
 			return "", workspace.Image{}, nil, err
 		}
-		before, err := workspace.Read(root, rel)
+		after, err := build(target, before)
 		if err != nil {
-			closeRoot(root)
+			closeRoot(extRoot)
 			return "", workspace.Image{}, nil, err
 		}
-		after, err := build(rel, before)
-		if err != nil {
-			closeRoot(root)
+		if err := workspace.Replace(extRoot, base, after); err != nil {
+			closeRoot(extRoot)
 			return "", workspace.Image{}, nil, err
 		}
-		changes := []workspace.Change{{Path: filepath.Join(ws, rel), Before: before, After: after}}
-		if err := apply(ctx, changes, func() error { return workspace.Replace(root, rel, after) }); err != nil {
-			closeRoot(root)
-			return "", workspace.Image{}, nil, err
-		}
-		return rel, after, root, nil
+		return target, after, extRoot, nil
 	}
 
 	reg.MustRegister(&tools.FuncTool{
@@ -403,11 +518,19 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 		Parallel: true,
 		OutputFn: func(ctx context.Context, args map[string]any) (tools.Output, error) {
 			p, _ := args["path"].(string)
-			root, rel, isSpill, err := openReadTarget(ws, opts.SpillDir, p)
+			root, rel, isSpill, isExternal, err := openReadTarget(ws, opts.SpillDir, p, tools.FullAccess(ctx))
 			if err != nil {
 				return tools.Output{}, err
 			}
 			defer closeRoot(root)
+			cacheKey := rel
+			if isExternal {
+				target := p
+				if !filepath.IsAbs(target) && ws != "" {
+					target = filepath.Join(ws, target)
+				}
+				cacheKey = filepath.Clean(target)
+			}
 
 			sel, _ := args["select"].(string)
 			sel = strings.TrimSpace(sel)
@@ -417,7 +540,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 					return tools.Output{}, imgErr
 				}
 				if !isSpill {
-					tools.FileStateCacheFrom(ctx).RecordRead(rel, rawBytes, fileModTime(root, rel), false)
+					tools.FileStateCacheFrom(ctx).RecordRead(cacheKey, rawBytes, fileModTime(root, rel), false)
 				}
 				return out, nil
 			}
@@ -448,7 +571,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 				value, ok := tools.SelectJSONPath(rootValue, sel)
 				if !ok {
 					if !isSpill {
-						tools.FileStateCacheFrom(ctx).RecordRead(rel, data, modTime, len(data) > 4096)
+						tools.FileStateCacheFrom(ctx).RecordRead(cacheKey, data, modTime, len(data) > 4096)
 					}
 					fallback := map[string]any{
 						"select_error": fmt.Sprintf("JSON selector %q did not match", sel),
@@ -469,7 +592,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 					return tools.Output{}, fmt.Errorf("JSON result too large. Select a narrower field or slice")
 				}
 				if !isSpill {
-					tools.FileStateCacheFrom(ctx).RecordRead(rel, data, modTime, !isFull)
+					tools.FileStateCacheFrom(ctx).RecordRead(cacheKey, data, modTime, !isFull)
 				}
 				return tools.Output{Text: string(out)}, err
 			}
@@ -486,7 +609,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			}
 			if start > len(lines) {
 				if !isSpill {
-					tools.FileStateCacheFrom(ctx).RecordRead(rel, data, modTime, true)
+					tools.FileStateCacheFrom(ctx).RecordRead(cacheKey, data, modTime, true)
 				}
 				return tools.Output{Text: fmt.Sprintf("(file has %d lines; start_line=%d is past EOF)", len(lines), start)}, nil
 			}
@@ -518,7 +641,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 
 			isPartial := start > 1 || actualEnd < len(lines) || byteTruncated
 			if !isSpill {
-				tools.FileStateCacheFrom(ctx).RecordRead(rel, data, modTime, isPartial)
+				tools.FileStateCacheFrom(ctx).RecordRead(cacheKey, data, modTime, isPartial)
 			}
 
 			var b strings.Builder
@@ -562,7 +685,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 		Parallel: true,
 		OutputFn: func(ctx context.Context, args map[string]any) (tools.Output, error) {
 			p, _ := args["path"].(string)
-			root, rel, isSpill, err := openReadTarget(ws, opts.SpillDir, p)
+			root, rel, isSpill, isExternal, err := openReadTarget(ws, opts.SpillDir, p, tools.FullAccess(ctx))
 			if err != nil {
 				return tools.Output{}, err
 			}
@@ -572,7 +695,15 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 				return tools.Output{}, err
 			}
 			if !isSpill {
-				tools.FileStateCacheFrom(ctx).RecordRead(rel, rawBytes, fileModTime(root, rel), false)
+				cacheKey := rel
+				if isExternal {
+					target := p
+					if !filepath.IsAbs(target) && ws != "" {
+						target = filepath.Join(ws, target)
+					}
+					cacheKey = filepath.Clean(target)
+				}
+				tools.FileStateCacheFrom(ctx).RecordRead(cacheKey, rawBytes, fileModTime(root, rel), false)
 			}
 			return out, nil
 		},
@@ -614,9 +745,9 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if !ok {
 				return "", fmt.Errorf("content must be a string")
 			}
-			rel, after, root, err := mutate(ctx, p, func(rel string, img workspace.Image) (workspace.Image, error) {
+			rel, after, root, err := mutate(ctx, p, func(key string, img workspace.Image) (workspace.Image, error) {
 				if img.Exists {
-					if err := tools.FileStateCacheFrom(ctx).CheckBeforeOverwrite(rel, img.Data); err != nil {
+					if err := tools.FileStateCacheFrom(ctx).CheckBeforeOverwrite(key, img.Data); err != nil {
 						return img, err
 					}
 				} else {
@@ -629,7 +760,11 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if err != nil {
 				return "", err
 			}
-			modTime := fileModTime(root, rel)
+			modKey := rel
+			if filepath.IsAbs(rel) {
+				modKey = filepath.Base(rel)
+			}
+			modTime := fileModTime(root, modKey)
 			closeRoot(root)
 			tools.FileStateCacheFrom(ctx).RecordWrite(rel, after.Data, modTime)
 			return fmt.Sprintf("Wrote %d bytes to %s", len(content), p), nil
@@ -695,16 +830,16 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if err != nil {
 				return "", err
 			}
-			rel, after, root, err := mutate(ctx, p, func(rel string, img workspace.Image) (workspace.Image, error) {
+			rel, after, root, err := mutate(ctx, p, func(key string, img workspace.Image) (workspace.Image, error) {
 				if !img.Exists {
 					return img, os.ErrNotExist
 				}
-				if err := tools.FileStateCacheFrom(ctx).CheckBeforeEdit(rel, img.Data); err != nil {
+				if err := tools.FileStateCacheFrom(ctx).CheckBeforeEdit(key, img.Data); err != nil {
 					return img, err
 				}
 				text := string(img.Data)
 				for idx, h := range hunks {
-					matchTarget, matchRepl := normalizeEditCRLF(text, h.target, h.replacement)
+					matchTarget, matchRepl := normalizeEditCRLF(text, h.target, h.replacement, !h.replaceAll)
 					count := strings.Count(text, matchTarget)
 					if count == 0 {
 						hint := diagnoseEditMismatch(text, h.target)
@@ -731,7 +866,11 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			if err != nil {
 				return "", err
 			}
-			modTime := fileModTime(root, rel)
+			modKey := rel
+			if filepath.IsAbs(rel) {
+				modKey = filepath.Base(rel)
+			}
+			modTime := fileModTime(root, modKey)
 			closeRoot(root)
 			tools.FileStateCacheFrom(ctx).RecordWrite(rel, after.Data, modTime)
 			if len(hunks) > 1 {
@@ -862,16 +1001,34 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 		},
 		Risk:     protocol.RiskRead,
 		Parallel: true,
-		ExecuteFn: func(_ context.Context, args map[string]any) (string, error) {
+		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
 			p, _ := args["path"].(string)
-			root, err := os.OpenRoot(ws)
-			if err != nil {
-				return "", err
-			}
-			defer closeRoot(root)
-			rel, err := workspace.Relative(ws, p)
-			if err != nil {
-				return "", err
+			fullAccess := tools.FullAccess(ctx)
+			rel, relErr := workspace.Relative(ws, p)
+			var root *os.Root
+			var err error
+			if relErr == nil {
+				if !fullAccess && opts.AllowRead != nil && rel != "." && !opts.AllowRead(ctx, rel) {
+					return "", os.ErrPermission
+				}
+				root, err = os.OpenRoot(ws)
+				if err != nil {
+					return "", err
+				}
+				defer closeRoot(root)
+			} else if fullAccess && strings.TrimSpace(p) != "" {
+				target := p
+				if !filepath.IsAbs(target) && ws != "" {
+					target = filepath.Join(ws, target)
+				}
+				root, err = os.OpenRoot(filepath.Clean(target))
+				if err != nil {
+					return "", err
+				}
+				defer closeRoot(root)
+				rel = "."
+			} else {
+				return "", relErr
 			}
 			entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(rel))
 			if err != nil {
@@ -880,6 +1037,15 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			var b strings.Builder
 			for _, e := range entries {
 				name := e.Name()
+				if relErr == nil && !fullAccess && opts.AllowRead != nil {
+					childRel := name
+					if rel != "." {
+						childRel = filepath.Join(rel, name)
+					}
+					if !opts.AllowRead(ctx, childRel) {
+						continue
+					}
+				}
 				if e.IsDir() {
 					name += "/"
 				}

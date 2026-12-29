@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -15,8 +14,9 @@ import (
 
 // Delta represents a single streaming increment from an LLM provider.
 type Delta struct {
-	Text     string
-	Thinking string
+	Text          string
+	Thinking      string
+	ResetThinking bool
 }
 
 // Request is the normalized provider-agnostic LLM request.
@@ -29,6 +29,9 @@ type Request struct {
 	// SystemStable is the byte-stable prefix of System (when non-empty). Providers
 	// may place a cache breakpoint at its end; it must be a prefix of System.
 	SystemStable string
+	// PromptCacheKey hints upstream providers (e.g. OpenAI Responses API) to
+	// route requests from the same session to a sticky KV-cache shard.
+	PromptCacheKey string
 	// StableToolCount is the number of leading static base tools in Tools before
 	// any per-turn/session activated deferred tools.
 	StableToolCount int
@@ -74,7 +77,8 @@ func (e *InvalidToolArgsError) Error() string {
 func (e *InvalidToolArgsError) Unwrap() error { return e.Err }
 
 // NewProvider builds a retry-wrapped streaming Provider for the given profile.
-func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http.Client) (Provider, error) {
+// An optional fallbackAPIKey supplies a pre-resolved credential for profile.Fallback.
+func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http.Client, fallbackAPIKey ...string) (Provider, error) {
 	if profile.Keyless() {
 		apiKey = ""
 	} else if strings.TrimSpace(apiKey) == "" {
@@ -141,15 +145,24 @@ func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http
 		if f.Fallback != nil || f.Model == "" {
 			return nil, fmt.Errorf("invalid nested fallback")
 		}
-		secondary, err := NewProvider(*f, strings.TrimSpace(os.Getenv(f.APIKeyEnv)), client)
-		if err != nil {
-			return nil, err
+		fKey := ""
+		if len(fallbackAPIKey) > 0 {
+			fKey = strings.TrimSpace(fallbackAPIKey[0])
 		}
-		// Use a single retry budget across both endpoints.
-		if retry, ok := secondary.(*RetryProvider); ok {
-			secondary = retry.Inner
+		if fKey == "" {
+			fKey = f.ResolveKey(nil)
 		}
-		guarded = &failover{guarded, secondary, *f}
+		if f.Keyless() || fKey != "" {
+			secondary, err := NewProvider(*f, fKey, client)
+			if err != nil {
+				return nil, err
+			}
+			// Use a single retry budget across both endpoints.
+			if retry, ok := secondary.(*RetryProvider); ok {
+				secondary = retry.Inner
+			}
+			guarded = &failover{guarded, secondary, *f}
+		}
 	}
 	return &RetryProvider{
 		Inner:       guarded,

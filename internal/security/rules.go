@@ -1,6 +1,7 @@
 package security
 
 import (
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -142,8 +143,52 @@ func (p *PolicyEngine) pathCandidates(target string) []string {
 	return cands
 }
 
+func matchURLPattern(pattern, rawURL string) bool {
+	pattern = strings.TrimSpace(pattern)
+	rawURL = strings.TrimSpace(rawURL)
+	if pattern == "" || rawURL == "" {
+		return false
+	}
+	origin, ok := WebFetchOrigin(rawURL)
+	if !ok {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	originAndPath := origin + u.EscapedPath()
+	hostAndPath := host + u.EscapedPath()
+	lowPat := strings.ToLower(pattern)
+
+	if strings.ContainsAny(lowPat, "*?") {
+		for _, cand := range []string{originAndPath, origin, hostAndPath, host} {
+			if matched, mErr := doublestar.Match(lowPat, cand); mErr == nil && matched {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.Contains(lowPat, "://") {
+		if patOrigin, ok := WebFetchOrigin(lowPat); ok {
+			patU, pErr := url.Parse(lowPat)
+			if pErr == nil && (patU.EscapedPath() == "" || patU.EscapedPath() == "/") {
+				return origin == patOrigin
+			}
+		}
+		return originAndPath == lowPat || strings.HasPrefix(originAndPath, strings.TrimRight(lowPat, "/")+"/")
+	}
+	if !strings.Contains(lowPat, "/") {
+		return host == lowPat || strings.HasSuffix(host, "."+strings.TrimPrefix(lowPat, "."))
+	}
+	return hostAndPath == lowPat || strings.HasPrefix(hostAndPath, strings.TrimRight(lowPat, "/")+"/")
+}
+
 // matchAnyRule evaluates an ordered rule list and returns the first matching rule.
-func (p *PolicyEngine) matchAnyRule(rules []string, toolName string, args map[string]any) (string, bool) {
+// When requireAllTargets is true (used for allow rules), multi-target calls
+// (such as move_file or multi-URL web_fetch) must match every target.
+func (p *PolicyEngine) matchAnyRule(rules []string, toolName string, args map[string]any, requireAllTargets bool) (string, bool) {
 	for _, raw := range rules {
 		rule := strings.TrimSpace(raw)
 		if rule == "" {
@@ -164,15 +209,46 @@ func (p *PolicyEngine) matchAnyRule(rules []string, toolName string, args map[st
 		}
 		targets := extractPathArgs(args)
 		if len(targets) > 0 {
-			for _, target := range targets {
-				if p.matchPathPattern(pattern, target) {
+			if requireAllTargets {
+				all := true
+				for _, target := range targets {
+					if !p.matchPathPattern(pattern, target) {
+						all = false
+						break
+					}
+				}
+				if all {
 					return rule, true
+				}
+			} else {
+				for _, target := range targets {
+					if p.matchPathPattern(pattern, target) {
+						return rule, true
+					}
 				}
 			}
 			continue
 		}
-		if urlStr, _ := args["url"].(string); urlStr != "" && strings.Contains(urlStr, pattern) {
-			return rule, true
+		urls := extractWebFetchURLs(args)
+		if len(urls) > 0 {
+			if requireAllTargets {
+				all := true
+				for _, u := range urls {
+					if !matchURLPattern(pattern, u) {
+						all = false
+						break
+					}
+				}
+				if all {
+					return rule, true
+				}
+			} else {
+				for _, u := range urls {
+					if matchURLPattern(pattern, u) {
+						return rule, true
+					}
+				}
+			}
 		}
 	}
 	return "", false

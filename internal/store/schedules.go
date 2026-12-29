@@ -15,7 +15,11 @@ func (s *SQLiteStore) SaveGoal(ctx context.Context, sid string, data []byte) err
 	if err != nil {
 		return err
 	}
-	if n, rErr := res.RowsAffected(); rErr == nil && n == 0 {
+	n, rErr := res.RowsAffected()
+	if rErr != nil {
+		return rErr
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -89,7 +93,11 @@ func (s *SQLiteStore) RemoveSchedule(ctx context.Context, sid, id string) error 
 	if err != nil {
 		return err
 	}
-	if n, rErr := res.RowsAffected(); rErr == nil && n == 0 {
+	n, rErr := res.RowsAffected()
+	if rErr != nil {
+		return rErr
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -101,6 +109,16 @@ func (s *SQLiteStore) AdvanceSchedule(ctx context.Context, j Schedule, next time
 	if next.IsZero() {
 		return s.RemoveSchedule(ctx, j.SessionID, j.ID)
 	}
-	_, err := s.db.ExecContext(ctx, "UPDATE schedules SET due=?,stamp=? WHERE id=? AND session_id=? AND due=?", next.UnixMilli(), j.Stamp, j.ID, j.SessionID, j.At.UnixMilli())
-	return err
+	res, err := s.db.ExecContext(ctx, "UPDATE schedules SET due=?,stamp=? WHERE id=? AND session_id=? AND due=?", next.UnixMilli(), j.Stamp, j.ID, j.SessionID, j.At.UnixMilli())
+	if err != nil {
+		return err
+	}
+	n, rErr := res.RowsAffected()
+	if rErr != nil {
+		return rErr
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

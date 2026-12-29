@@ -72,7 +72,7 @@
 
 借鉴 Ris 的设计，将**协议层展示类别（`ToolKind`）**与**TUI 聚合分组（`ToolCat`）**解耦：
 
-- **协议层 `ToolKind`（10 种，稳定、可扩展、纯数据）**：`Read`、`Edit`、`Exec`、`Search`、`Fetch`、`Task`、`Skill`、`Plan`、`Mcp`、`Other`（Mote 在 `internal/protocol` 定义 `ClassifyToolKind` 统一映射）。
+- **协议层 `ToolKind`（10 种，稳定、可扩展、纯数据）**：`Read`、`Edit`、`Exec`、`Search`、`Fetch`、`Task`、`Skill`、`Plan`、`Mcp`、`Other`（Mote 在 `internal/transport/tui/render.go` 的 `toolCategoryOf` 中统一完成工具名与 MCP 前缀到 9 类 `toolCategory` 的归类映射）。
 - **TUI 聚合层 `ToolCat`（9 种语义桶）**：消费 `ToolKind`（辅以少量精确工具名消歧，如 `web_search` 与 `mcp_search_tools`），决定折叠合并策略、文案与渲染形态。
 
 > **Ris 现有 10 种 `ToolKind` → 9 种 `ToolCat` 精确映射与现存缺口修复**：
@@ -287,7 +287,7 @@ Mote 支持非阻塞 `spawn_agent` + `wait_agent` + `send_agent` + `merge_agent`
 | 模块 | 文件 | 落地状态与要点 |
 | :--- | :--- | :--- |
 | 思考图标与宽度守卫 | `internal/transport/tui/render.go`<br>`internal/transport/tui/glyph_guard_test.go` | **已落地**：`✧`/`✦` 思考图标、顺时针 8 点盲文 spinner，以及扫描全包字符串字面量的 `TestGlyphWidthInvariants` 单列宽度守卫 |
-| 工具分类与分组 | `internal/protocol/tool_kind.go`<br>`internal/transport/tui/render.go` | **已落地**：`ToolKind` → 9 类 `toolCategory`（含 `Web`/`Git`/`Mcp`/`Agent`/`Standalone`/`SilentMeta`）、`SilentMeta` 穿越分组、组内失败升格与内联错误行、`apply_patch` 多文件路径解析 |
+| 工具分类与分组 | `internal/transport/tui/render.go` | **已落地**：`toolCategoryOf` → 9 类 `toolCategory`（含 `Web`/`Git`/`Mcp`/`Agent`/`Standalone`/`SilentMeta`）、`SilentMeta` 穿越分组、组内失败升格与内联错误行、`apply_patch` 多文件路径解析 |
 | 并行批次与墙钟耗时 | `internal/transport/tui/render.go`<br>`internal/transport/tui/tui.go`<br>`internal/transport/tui/session_view.go` | **已落地**：`batchID`、`startedAt`/`finishedAt` 区间并集墙钟耗时与并行 `(done/total)` 进度 |
 | 思考活动计数与两级展开 | `internal/transport/tui/activity.go`<br>`internal/transport/tui/mouse.go` | **已落地**：`activityCounts` 全类别统计、Turn 级折叠摘要行与鼠标单击/拖拽分离命中表 |
 | Subagent 树形与遥测 | `internal/transport/tui/render.go`<br>`internal/transport/tui/tui.go` | **已落地**：单子代理卡片、同批次树形块（`├─`/`└─`）、按 `subagent_id` 隔离的实时进度与 TTL 缓存状态栏徽标 |

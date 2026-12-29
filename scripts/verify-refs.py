@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Validate local file:line references and relative Markdown links in docs."""
 
+from __future__ import annotations
+
 import os
 import re
 import sys

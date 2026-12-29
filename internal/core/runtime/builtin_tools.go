@@ -46,8 +46,15 @@ func (r *Runtime) registerBuiltinTools() {
 	}
 
 	canReadWorkspaceFile := func(ctx context.Context, path string) bool {
+		if !tools.Allowed(ctx, "read_file") {
+			return false
+		}
+		if tools.FullAccess(ctx) {
+			dec, _ := r.Policy.EvaluateMode("yolo", sessionIDFromCtx(ctx), "read_file", protocol.RiskRead, map[string]any{"path": path}, false)
+			return dec == security.DecisionAllow
+		}
 		dec, _ := r.Policy.Evaluate(sessionIDFromCtx(ctx), "read_file", protocol.RiskRead, map[string]any{"path": path})
-		return tools.Allowed(ctx, "read_file") && dec == security.DecisionAllow && !security.IsSensitiveWorkspacePath(r.Config.Workspace, path)
+		return dec == security.DecisionAllow && !security.IsSensitiveWorkspacePath(r.Config.Workspace, path)
 	}
 	codingOpts.AllowRead = canReadWorkspaceFile
 	coding.RegisterFilesystem(r.Registry, codingOpts)
@@ -68,7 +75,7 @@ func (r *Runtime) registerBuiltinTools() {
 				cfg.NoNetwork = true
 				lspSB = sandbox.New(r.Config.Workspace, cfg)
 			}
-			r.engine.Diagnostics = coding.RegisterLSP(r.Registry, r.Config.Workspace, lspSB, canReadWorkspaceFile)
+			r.engine.Diagnostics, r.lspPool = coding.RegisterLSPPool(r.Registry, r.Config.Workspace, lspSB, canReadWorkspaceFile)
 		}
 	}
 	if r.filesEnabled {
@@ -258,9 +265,10 @@ func (r *Runtime) registerBuiltinTools() {
 			"type": "object",
 			"properties": map[string]any{
 				"profile":    map[string]any{"type": "string", "description": "Subagent profile name (default: general)"},
+				"model":      map[string]any{"type": "string", "description": "Optional model or provider/model override for this subagent"},
 				"isolation":  map[string]any{"type": "string", "enum": []string{"worktree"}, "description": "Start a detached Git HEAD worktree. Automatic for writable background tasks in Git. Review with agent_changes. Parent must merge explicitly."},
 				"task":       map[string]any{"type": "string", "description": "Clear task prompt for the subagent"},
-				"background": map[string]any{"type": "boolean", "description": "Run without blocking the parent turn. Use ask_parent for clarification; tool approvals route through session approval hooks when interactive."},
+				"background": map[string]any{"type": "boolean", "description": "Run without blocking the parent turn. Completion pushes a <background-notification> automatically; use wait_agent for full results."},
 			},
 			"required": []string{"task"},
 		},
@@ -283,6 +291,7 @@ func (r *Runtime) registerBuiltinTools() {
 		},
 		OutputFn: func(ctx context.Context, args map[string]any) (tools.Output, error) {
 			profName, _ := args["profile"].(string)
+			modelOverride, _ := args["model"].(string)
 			taskPrompt, _ := args["task"].(string)
 			background, _ := args["background"].(bool)
 			if strings.TrimSpace(taskPrompt) == "" {
@@ -344,6 +353,7 @@ func (r *Runtime) registerBuiltinTools() {
 				allowed = intersectTools(allowed, r.Registry.ReadOnlyNames())
 			}
 			childID := "sub-" + uuid.New().String()
+			subModel := cmp.Or(strings.TrimSpace(modelOverride), prof.Model)
 			input := engine.TurnInput{
 				SessionID:    childID,
 				Prompt:       taskPrompt,
@@ -351,7 +361,7 @@ func (r *Runtime) registerBuiltinTools() {
 				ApprovalHook: parentTC.approvalHook,
 				AskHook:      parentTC.askHook,
 				ReadOnly:     childReadOnly,
-				MaxTurns:     cmp.Or(prof.MaxTurns, defaultSubagentMaxTurns), Model: prof.Model, AllowedTools: allowed,
+				MaxTurns:     cmp.Or(prof.MaxTurns, defaultSubagentMaxTurns), Model: subModel, AllowedTools: allowed,
 				Depth: nextDepth,
 			}
 			childTurn := turnContext{
@@ -366,7 +376,7 @@ func (r *Runtime) registerBuiltinTools() {
 			if tree != nil {
 				tree.bind(&input)
 			}
-			if err := r.prepareAgent(ctx, parent, parentTC.sessionID, prof.Name, input, background, release, tree); err != nil {
+			if err := r.prepareAgent(ctx, parent, parentTC.sessionID, prof, &input, background, release, tree); err != nil {
 				if tree != nil {
 					err = errors.Join(err, tree.remove())
 				}

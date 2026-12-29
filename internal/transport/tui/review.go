@@ -34,15 +34,15 @@ func (m *model) cmdReview(arg string) {
 		args["path"] = arg
 		label = arg
 	}
-	tool, ok := m.rt.Registry.Get("git_diff")
-	if !ok {
+	if _, ok := m.rt.Registry.Get("git_diff"); !ok {
 		m.appendError("git_diff tool is not available")
 		return
 	}
+	sid := m.sessionID
 	m.nextCmd = m.startAsync("Loading diff for "+label, func(parent context.Context) tea.Msg {
 		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		defer cancel()
-		out, err := tool.Execute(ctx, args)
+		out, err := m.rt.RunUserGitDiff(ctx, sid, args)
 		return reviewDiffDoneMsg{label: label, diff: out, err: err}
 	})
 }

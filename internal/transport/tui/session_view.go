@@ -39,6 +39,13 @@ func (m *model) applySession(sess protocol.Session, msgs []protocol.Message) {
 	for _, msg := range msgs {
 		switch msg.Role {
 		case protocol.RoleUser:
+			if msg.Kind == "background_notice" {
+				text := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(msg.Content), "<background-notification>"), "</background-notification>"))
+				if text != "" {
+					m.entries = append(m.entries, entry{kind: entryNotice, text: oneLine(text), messageID: msg.ID})
+				}
+				continue
+			}
 			if msg.Kind == "steer" {
 				content := strings.TrimPrefix(msg.Content, "[User Steer] ")
 				m.entries = append(m.entries, entry{kind: entryUser, text: content, messageID: msg.ID})

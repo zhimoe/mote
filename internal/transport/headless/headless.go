@@ -85,7 +85,13 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 	var interactiveHook protocol.ApprovalHook
 	if isInteractive {
 		reader := bufio.NewReader(stdin)
-		interactiveHook = protocol.ApprovalHookFunc(func(_ context.Context, req protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
+		var promptMu sync.Mutex
+		interactiveHook = protocol.ApprovalHookFunc(func(ctx context.Context, req protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
+			promptMu.Lock()
+			defer promptMu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return protocol.ApprovalDecision{}, err
+			}
 			fmt.Fprintf(stderr, "\n[Approval Required] %s (%s)\n", req.ToolName, req.RiskLevel)
 			if req.Reason != "" {
 				fmt.Fprintf(stderr, "Reason: %s\n", req.Reason)
@@ -96,15 +102,28 @@ func Run(ctx context.Context, rt *runtime.Runtime, opts Options) (protocol.TurnT
 				fmt.Fprintf(stderr, "Args: %s\n", protocol.MarshalJSONString(req.Args))
 			}
 			fmt.Fprint(stderr, "Allow? [y]es / [a]lways for identical arguments / [n]o: ")
-			line, _ := reader.ReadString('\n')
-			ans := strings.ToLower(strings.TrimSpace(line))
-			switch ans {
-			case "y", "yes":
-				return protocol.ApprovalDecision{Approved: true}, nil
-			case "a", "always":
-				return protocol.ApprovalDecision{Approved: true, AlwaysAllow: true}, nil
-			default:
-				return protocol.ApprovalDecision{Approved: false, Reason: "denied on stdin"}, nil
+			type readRes struct {
+				line string
+				err  error
+			}
+			ch := make(chan readRes, 1)
+			go func() {
+				line, rErr := reader.ReadString('\n')
+				ch <- readRes{line: line, err: rErr}
+			}()
+			select {
+			case <-ctx.Done():
+				return protocol.ApprovalDecision{}, ctx.Err()
+			case res := <-ch:
+				ans := strings.ToLower(strings.TrimSpace(res.line))
+				switch ans {
+				case "y", "yes":
+					return protocol.ApprovalDecision{Approved: true}, nil
+				case "a", "always":
+					return protocol.ApprovalDecision{Approved: true, AlwaysAllow: true}, nil
+				default:
+					return protocol.ApprovalDecision{Approved: false, Reason: "denied on stdin"}, nil
+				}
 			}
 		})
 	}

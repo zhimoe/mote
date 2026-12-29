@@ -173,6 +173,9 @@ func (r *RetryProvider) Stream(ctx context.Context, req Request, onDelta func(De
 				return resp, err
 			}
 			incompleteRetries++
+			if emitted && onDelta != nil {
+				onDelta(Delta{ResetThinking: true})
+			}
 		} else if emitted {
 			return resp, err
 		} else if apiErr, ok := errors.AsType[*APIError](err); ok {

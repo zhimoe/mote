@@ -230,17 +230,28 @@ func (r *DockerRunner) Provision(ctx context.Context, spec WorkerSpec) (WorkerIn
 	}, nil
 }
 
+func isDockerNotFound(out []byte, err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error() + "\n" + string(out))
+	return strings.Contains(low, "no such container") || strings.Contains(low, "no such volume") || strings.Contains(low, "no such object")
+}
+
 func (r *DockerRunner) destroyVolume(ctx context.Context, volume string) error {
-	_, err := r.docker(ctx, "volume", "rm", volume)
+	out, err := r.docker(ctx, "volume", "rm", volume)
+	if isDockerNotFound(out, err) {
+		return nil
+	}
 	return err
 }
 
-// Destroy removes the workspace container and its named volume.
+// Destroy removes the workspace container and its named volume idempotently.
 func (r *DockerRunner) Destroy(ctx context.Context, inst WorkerInstance) error {
 	var errs []error
 	if inst.ContainerID != "" {
 		// ContainerID may be a full id; remove by id. Volume is separate.
-		if _, err := r.docker(ctx, "rm", "-f", inst.ContainerID); err != nil {
+		if out, err := r.docker(ctx, "rm", "-f", inst.ContainerID); err != nil && !isDockerNotFound(out, err) {
 			errs = append(errs, err)
 		}
 	}
@@ -324,7 +335,10 @@ func (r *DockerRunner) Restore(ctx context.Context, inst WorkerInstance, snapsho
 		"-c", script,
 	)
 	if inst.ContainerID != "" {
-		if _, startErr := r.docker(ctx, "start", inst.ContainerID); startErr != nil {
+		startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		_, startErr := r.docker(startCtx, "start", inst.ContainerID)
+		cancel()
+		if startErr != nil {
 			return errors.Join(restoreErr, fmt.Errorf("restart worker container after restore: %w", startErr))
 		}
 	}

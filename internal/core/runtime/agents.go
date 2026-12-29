@@ -4,9 +4,13 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
+	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/core/engine"
+	"github.com/zhimoe/mote/internal/instructions"
+	"github.com/zhimoe/mote/internal/llm"
 	"github.com/zhimoe/mote/internal/protocol"
 	"github.com/zhimoe/mote/internal/store"
 )
@@ -109,9 +113,82 @@ type backgroundRun struct {
 	done    chan struct{}
 }
 
+func (r *Runtime) notifyBackgroundEvent(parentID, key, msg string) {
+	if r == nil || strings.TrimSpace(parentID) == "" || strings.TrimSpace(msg) == "" {
+		return
+	}
+	if r.engine != nil {
+		r.engine.NotifySession(parentID, key, msg)
+	}
+	if r.eventSink != nil {
+		r.eventSink(protocol.Event{
+			SessionID: parentID,
+			Type:      protocol.EventNotice,
+			Payload:   map[string]any{"message": msg},
+		})
+	}
+}
+
+func (r *Runtime) resolveSubagentModelChoice(parent engine.ModelChoice, prof instructions.SubagentProfile, rawModel string) (engine.ModelChoice, string) {
+	choice := parent
+	targetProv := strings.TrimSpace(prof.Provider)
+	targetModel := strings.TrimSpace(rawModel)
+	if targetProv == "" && strings.Contains(targetModel, "/") {
+		prefix, rest, _ := strings.Cut(targetModel, "/")
+		prefix = strings.TrimSpace(prefix)
+		rest = strings.TrimSpace(rest)
+		if prefix != "" && rest != "" && (prefix == parent.Name || r.ProviderKeyConfigured(prefix)) {
+			targetProv = prefix
+			targetModel = rest
+		}
+	}
+	if targetProv != "" && targetProv != parent.Name && !r.customProvider {
+		r.mu.RLock()
+		name, pCfg := r.Config.ActiveProfile(targetProv)
+		if targetModel != "" {
+			pCfg.Model = targetModel
+		}
+		apiKey := r.Config.ResolveAPIKey(r.Credentials, name)
+		var fallbackKey string
+		if pCfg.Fallback != nil {
+			fallbackKey = pCfg.Fallback.ResolveKey(r.Credentials)
+		}
+		httpClient := r.httpClient
+		r.mu.RUnlock()
+		if pCfg.Keyless() || apiKey != "" {
+			if prov, err := llm.NewProvider(pCfg, apiKey, httpClient, fallbackKey); err == nil {
+				if r.Redactor != nil {
+					r.Redactor.AddSecrets(apiKey, fallbackKey)
+				}
+				kind := cmp.Or(pCfg.Provider, config.ProviderType(name))
+				effort := cmp.Or(strings.TrimSpace(prof.ReasoningEffort), parent.ThinkingLevel)
+				choice = engine.ModelChoice{
+					Provider:      prov,
+					Name:          name,
+					Model:         pCfg.Model,
+					ThinkingLevel: config.ClampThinkingLevel(kind, pCfg.Model, effort),
+				}
+				return choice, choice.Model
+			}
+		}
+	}
+	if targetModel != "" {
+		choice.Model = targetModel
+	}
+	if effort := strings.TrimSpace(prof.ReasoningEffort); effort != "" {
+		r.mu.RLock()
+		pCfg := r.Config.Profiles[choice.Name]
+		r.mu.RUnlock()
+		kind := cmp.Or(pCfg.Provider, config.ProviderType(choice.Name))
+		choice.ThinkingLevel = config.ClampThinkingLevel(kind, choice.Model, effort)
+	}
+	return choice, choice.Model
+}
+
 // Publishing the session and registering cancellation must be atomic with
 // respect to the deletion snapshot. No model or tool runs under this lock.
-func (r *Runtime) prepareAgent(ctx context.Context, parent *engine.TurnState, parentID, profile string, in engine.TurnInput, background bool, release func(), tree *agentTree) error {
+func (r *Runtime) prepareAgent(ctx context.Context, parent *engine.TurnState, parentID string, prof instructions.SubagentProfile, in *engine.TurnInput, background bool, release func(), tree *agentTree) error {
+	profile := prof.Name
 	r.agentMu.Lock()
 	defer r.agentMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -124,8 +201,8 @@ func (r *Runtime) prepareAgent(ctx context.Context, parent *engine.TurnState, pa
 	if err := r.Policy.SetSessionMode(id, parent.Mode); err != nil {
 		return err
 	}
-	choice := parent.ModelChoice
-	choice.Model = cmp.Or(in.Model, choice.Model)
+	choice, resolvedModel := r.resolveSubagentModelChoice(parent.ModelChoice, prof, in.Model)
+	in.Model = resolvedModel
 	r.engine.SetSessionModel(id, choice)
 	if _, err := r.EnsureSession(ctx, id, "Subagent: "+profile, parentID, profile); err != nil {
 		r.engine.ForgetSession(id)
@@ -137,6 +214,7 @@ func (r *Runtime) prepareAgent(ctx context.Context, parent *engine.TurnState, pa
 	scope := agentScope{tree: tree, budget: parent.Budget(), allowed: in.AllowedTools, mode: parent.Mode, readOnly: in.ReadOnly, depth: in.Depth, parentID: parentID, profile: profile}
 	r.agentScopes[id] = scope
 	if _, err := r.UpdateSessionSettings(ctx, id, func(settings *protocol.SessionSettings) error {
+		settings.ThinkingLevel = choice.ThinkingLevel
 		persistAgentScope(settings, scope, in.AllowedTools != nil)
 		if tree != nil && tree.baseCommit != "" {
 			settings.AgentBaseCommit = tree.baseCommit
@@ -148,7 +226,7 @@ func (r *Runtime) prepareAgent(ctx context.Context, parent *engine.TurnState, pa
 		return err
 	}
 	if background {
-		r.startAgentLocked(parentID, profile, parent.Budget(), in, release)
+		r.startAgentLocked(parentID, profile, parent.Budget(), *in, release)
 	}
 	return nil
 }
@@ -185,7 +263,16 @@ func (r *Runtime) startAgentLocked(parentID, profile string, budget *engine.Turn
 			close(run.done)
 			r.agentMu.Unlock()
 		}()
-		_, _ = r.engine.RunTurn(withTurnContext(detached, child), in, nil)
+		trace, runErr := r.engine.RunTurn(withTurnContext(detached, child), in, nil)
+		if r.baseCtx.Err() == nil && detached.Err() == nil {
+			if runErr != nil {
+				r.notifyBackgroundEvent(parentID, id, fmt.Sprintf("Background subagent %s (%s) failed: %v", id, profile, runErr))
+			} else if tree != nil {
+				r.notifyBackgroundEvent(parentID, id, fmt.Sprintf("Background subagent %s (%s) finished (%s); call wait_agent(agent_id=%q) and agent_changes(agent_id=%q) to review.", id, profile, trace.StopReason, id, id))
+			} else {
+				r.notifyBackgroundEvent(parentID, id, fmt.Sprintf("Background subagent %s (%s) finished (%s); call wait_agent(agent_id=%q) for its report.", id, profile, trace.StopReason, id))
+			}
+		}
 	})
 }
 

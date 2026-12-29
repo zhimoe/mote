@@ -85,27 +85,42 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 		Parallel: true,
 		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
 			pat := strings.ReplaceAll(stringArg(args, "pattern"), "\\", "/")
-			base, err := workspace.Relative(ws, stringArg(args, "path"))
-			if err != nil {
-				return "", err
+			rawBase := stringArg(args, "path")
+			fullAccess := tools.FullAccess(ctx)
+			base, relErr := workspace.Relative(ws, rawBase)
+			var sub *os.Root
+			if relErr == nil {
+				if !fullAccess && opts.AllowRead != nil && base != "." && !opts.AllowRead(ctx, base) {
+					return "", fmt.Errorf("reading %s denied by security policy", base)
+				}
+				root, err := os.OpenRoot(ws)
+				if err != nil {
+					return "", err
+				}
+				defer closeRoot(root)
+				sub, err = root.OpenRoot(base)
+				if err != nil {
+					return "", err
+				}
+				defer closeRoot(sub)
+			} else if fullAccess && strings.TrimSpace(rawBase) != "" {
+				target := rawBase
+				if !filepath.IsAbs(target) && ws != "" {
+					target = filepath.Join(ws, target)
+				}
+				var err error
+				sub, err = os.OpenRoot(filepath.Clean(target))
+				if err != nil {
+					return "", err
+				}
+				defer closeRoot(sub)
+			} else {
+				return "", relErr
 			}
-			if opts.AllowRead != nil && base != "." && !opts.AllowRead(ctx, base) {
-				return "", fmt.Errorf("reading %s denied by security policy", base)
-			}
-			root, err := os.OpenRoot(ws)
-			if err != nil {
-				return "", err
-			}
-			defer closeRoot(root)
-			sub, err := root.OpenRoot(base)
-			if err != nil {
-				return "", err
-			}
-			defer closeRoot(sub)
 			var b strings.Builder
 			matches := 0
-			err = doublestar.GlobWalk(sub.FS(), pat, func(m string, _ fs.DirEntry) error {
-				if opts.AllowRead != nil {
+			err := doublestar.GlobWalk(sub.FS(), pat, func(m string, _ fs.DirEntry) error {
+				if relErr == nil && !fullAccess && opts.AllowRead != nil {
 					rel := filepath.FromSlash(m)
 					if base != "." {
 						rel = filepath.Join(base, rel)
@@ -156,7 +171,8 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 				return "", fmt.Errorf("pattern is required")
 			}
 			rawPath := stringArg(args, "path")
-			root, target, isSpill, err := openReadTarget(ws, opts.SpillDir, rawPath)
+			fullAccess := tools.FullAccess(ctx)
+			root, target, isSpill, isExternal, err := openReadTarget(ws, opts.SpillDir, rawPath, fullAccess)
 			if err != nil {
 				return "", err
 			}
@@ -164,6 +180,17 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 			baseDir := ws
 			if isSpill {
 				baseDir = opts.SpillDir
+			} else if isExternal {
+				ext := rawPath
+				if !filepath.IsAbs(ext) && ws != "" {
+					ext = filepath.Join(ws, ext)
+				}
+				ext = filepath.Clean(ext)
+				if target == "." {
+					baseDir = ext
+				} else {
+					baseDir = filepath.Dir(ext)
+				}
 			}
 			globPat := strings.TrimSpace(strings.ReplaceAll(stringArg(args, "glob"), "\\", "/"))
 			globPat = strings.TrimPrefix(globPat, "./")
@@ -191,13 +218,19 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 					}
 					return filepath.Join(opts.SpillDir, path)
 				}
+				if isExternal {
+					if explicitFile && rawPath != "" {
+						return rawPath
+					}
+					return filepath.Join(baseDir, path)
+				}
 				return path
 			}
 			visit := func(path string) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if !isSpill && opts.AllowRead != nil && !opts.AllowRead(ctx, path) {
+				if !isSpill && !isExternal && !fullAccess && opts.AllowRead != nil && !opts.AllowRead(ctx, path) {
 					if explicitFile {
 						return fmt.Errorf("reading %s denied by security policy", path)
 					}

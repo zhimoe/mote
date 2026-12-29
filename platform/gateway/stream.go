@@ -114,6 +114,10 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 		case line == "":
 			if err := s.trackSSEEvent(r, ws.ID, rec.ID, userID, eventName, strings.Join(dataLines, "\n")); err != nil {
 				slog.Error("track worker event", "workspace_id", ws.ID, "session_id", rec.ID, "error", err)
+				if _, wErr := w.Write([]byte("event: error\ndata: {\"code\":\"stream_tracking_failed\",\"error\":\"failed to register worker interaction\"}\n\n")); wErr != nil {
+					slog.Debug("write SSE tracking error frame", "error", wErr)
+				}
+				flusher.Flush()
 				return
 			}
 			if _, err := frame.WriteTo(w); err != nil {

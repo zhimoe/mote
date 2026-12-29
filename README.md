@@ -21,7 +21,7 @@
 
 ---
 
-[Mote 2.4.2](https://github.com/zhimoe/mote/releases/tag/v2.4.2) adds ACP v1 session loading and history replay, MCP resources and prompt templates, and clearer queued messages in the terminal. Python and TypeScript SDKs share this version.
+[Mote 2.4.4](https://github.com/zhimoe/mote/releases/tag/v2.4.4) adds ACP v1 session loading and history replay, MCP resources and prompt templates, `/btw` zero-context side questions, lossless `/undo` & `/redo`, declarative `.mote/hooks.json` lifecycle hooks, warm incremental LSP diagnostics, and full-access `--yolo` (`--dangerously-skip-permissions`). Python and TypeScript SDKs share this version.
 
 Mote runs your terminal TUI, headless scripts, editor integrations (ACP), subprocess JSON-RPC, embedded Web Terminal, and hosted HTTP/SSE/WS workers on one shared Go engine, tool registry, approval policy, and SQLite session store.
 
@@ -29,7 +29,7 @@ Mote runs your terminal TUI, headless scripts, editor integrations (ACP), subpro
 
 - **One kernel, every surface**: interactive TUI (`mote`), headless scripts (`mote -p`), HTTP/SSE/WS server (`mote serve`), bidirectional JSON-RPC (`mote rpc`), ACP (`mote acp`), and official Go / Python / TypeScript SDKs.
 - **Built for long-horizon coding**: `/goal` autonomous outer loop with verification gates and compaction-proof Goal Ledger, 3-level progressive 413 context recovery, truncated tool-arg self-healing, semantic loop guard, and `FileStateCache` read-before-edit checks.
-- **Defense-in-depth security**: OS sandboxing on macOS (Seatbelt) and Linux (`bwrap` + `prlimit`), hard `.git` metadata deny boundary across all modes, taint-aware approvals, origin-scoped `web_fetch` grants, and file snapshots with hunk-level `/changes` & `/rewind`.
+- **Defense-in-depth security**: OS sandboxing on macOS (Seatbelt) and Linux (`bwrap` + `prlimit`), `.git` & credential protection with taint-aware approvals in `auto` mode, unrestricted host access via `--yolo` / `--dangerously-skip-permissions`, origin-scoped `web_fetch` grants, and file snapshots with hunk-level `/changes`, `/undo`, `/redo`, & `/rewind`.
 - **Rich built-in runtime**: persistent Chrome automation (`agent-browser` + interactive `handoff`), managed Python/Node document environment (`pdf`/`docx`/`xlsx`/`pptx`), cross-session personal memory, MoeJS JS/TS plugins & `codemode`, and remote MCP with OAuth 2.1.
 
 ## Quick Start
@@ -46,9 +46,10 @@ go build -o bin/mote ./cmd/mote
 ### Everyday Workflows
 
 ```sh
-# Interactive TUI (use /help, /plan, /changes, /rewind, /resume)
+# Interactive TUI (use /help, /btw, /undo, /redo, /plan, /changes, /rewind, /resume)
 ./bin/mote
 ./bin/mote "Summarize @README.md"
+./bin/mote --yolo   # or --dangerously-skip-permissions for unrestricted host access
 
 # Long-horizon autonomous goal inside TUI
 # /goal --verify "go test ./..." Refactor auth middleware

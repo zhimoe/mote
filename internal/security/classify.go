@@ -48,9 +48,8 @@ func skipCommandWrappers(toks []string) int {
 		t := toks[i]
 		base := commandBase(t)
 		switch base {
-		case "sudo", "env", "command", "nohup", "exec", "time", "setsid", "builtin":
+		case "sudo":
 			i++
-			// Skip wrapper flags (e.g. `sudo -u root`, `env -i`) and KEY=VAL assignments.
 			for i < len(toks) {
 				if toks[i] == "--" {
 					i++
@@ -59,10 +58,113 @@ func skipCommandWrappers(toks []string) int {
 				if strings.HasPrefix(toks[i], "-") {
 					flag := toks[i]
 					i++
-					if slices.Contains([]string{"-u", "-g", "-C", "-h", "-p", "-U"}, flag) && i < len(toks) {
+					if slices.Contains([]string{"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "-R", "-T"}, flag) && i < len(toks) {
 						i++
 					}
 				} else if strings.Contains(toks[i], "=") && !strings.HasPrefix(toks[i], "=") {
+					i++
+				} else {
+					break
+				}
+			}
+			continue
+		case "env":
+			envStart := i
+			i++
+			for i < len(toks) {
+				if toks[i] == "--" {
+					i++
+					break
+				}
+				if strings.HasPrefix(toks[i], "-") {
+					flag := toks[i]
+					if flag == "-S" || flag == "--split-string" || strings.HasPrefix(flag, "-S") || strings.HasPrefix(flag, "--split-string=") {
+						// Leave `env -S ...` for shellInlineCode so the split payload is classified as shell code.
+						return envStart
+					}
+					i++
+					if slices.Contains([]string{"-u", "-C", "--unset", "--chdir"}, flag) && i < len(toks) {
+						i++
+					}
+				} else if strings.Contains(toks[i], "=") && !strings.HasPrefix(toks[i], "=") {
+					i++
+				} else {
+					break
+				}
+			}
+			continue
+		case "exec":
+			i++
+			for i < len(toks) {
+				if toks[i] == "--" {
+					i++
+					break
+				}
+				if strings.HasPrefix(toks[i], "-") {
+					flag := toks[i]
+					i++
+					if flag == "-a" && i < len(toks) {
+						i++
+					}
+				} else {
+					break
+				}
+			}
+			continue
+		case "command", "builtin":
+			j := i + 1
+			lookupOnly := false
+			for j < len(toks) {
+				if toks[j] == "--" {
+					j++
+					break
+				}
+				if strings.HasPrefix(toks[j], "-") {
+					if strings.ContainsAny(toks[j][1:], "vV") {
+						lookupOnly = true
+					}
+					j++
+				} else {
+					break
+				}
+			}
+			if lookupOnly {
+				return i
+			}
+			i = j
+			continue
+		case "time":
+			timeStart := i
+			i++
+			for i < len(toks) {
+				if toks[i] == "--" {
+					i++
+					break
+				}
+				if strings.HasPrefix(toks[i], "-") {
+					flag := toks[i]
+					if flag == "-o" || flag == "--output" || strings.HasPrefix(flag, "--output=") {
+						if i+1 < len(toks) && gitMetadataWordPattern.MatchString(toks[min(i+1, len(toks)-1)]) || gitMetadataWordPattern.MatchString(flag) {
+							return timeStart
+						}
+					}
+					i++
+					if slices.Contains([]string{"-f", "-o", "--format", "--output"}, flag) && i < len(toks) {
+						i++
+					}
+				} else {
+					break
+				}
+			}
+			continue
+		case "nohup", "setsid":
+			i++
+			for i < len(toks) {
+				if toks[i] == "--" {
+					i++
+					break
+				}
+				if strings.HasPrefix(toks[i], "-") {
 					i++
 				} else {
 					break
@@ -73,6 +175,10 @@ func skipCommandWrappers(toks []string) int {
 			i++
 			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
 				flag := toks[i]
+				if flag == "--" {
+					i++
+					break
+				}
 				i++
 				if slices.Contains([]string{"-s", "--signal", "-k", "--kill-after"}, flag) && i < len(toks) {
 					i++
@@ -87,21 +193,54 @@ func skipCommandWrappers(toks []string) int {
 			i++
 			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
 				flag := toks[i]
+				if flag == "--" {
+					i++
+					break
+				}
 				i++
-				if flag == "-n" && i < len(toks) {
+				if slices.Contains([]string{"-n", "--adjustment"}, flag) && i < len(toks) {
 					i++
 				}
 			}
 			continue
-		case "ionice", "stdbuf", "xargs":
+		case "ionice":
 			i++
 			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
 				flag := toks[i]
-				i++
 				if flag == "--" {
+					i++
 					break
 				}
-				if slices.Contains([]string{"-c", "-n", "-p", "-P", "-u", "-i", "-o", "-e", "-I", "-J", "-L", "-s", "-d", "-E"}, flag) && i < len(toks) {
+				i++
+				if slices.Contains([]string{"-c", "-n", "-p", "-P", "-u"}, flag) && i < len(toks) {
+					i++
+				}
+			}
+			continue
+		case "stdbuf":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				flag := toks[i]
+				if flag == "--" {
+					i++
+					break
+				}
+				i++
+				if slices.Contains([]string{"-i", "-o", "-e"}, flag) && i < len(toks) {
+					i++
+				}
+			}
+			continue
+		case "xargs":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				flag := toks[i]
+				if flag == "--" {
+					i++
+					break
+				}
+				i++
+				if slices.Contains([]string{"-n", "-P", "-I", "-J", "-L", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--replace", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file"}, flag) && i < len(toks) {
 					i++
 				}
 			}
@@ -400,14 +539,30 @@ func shellSegmentReferencesGit(words []string) bool {
 	return false
 }
 
-// isStrictlyReadOnlyFindExecCmd lists stdout-only utilities that cannot mutate
-// files on disk without a top-level shell redirection (which is checked before
-// splitting statements). Used to prevent false positives on read-only find
-// queries such as `find . -not -path './.git/*' -exec cat {} +`.
-func isStrictlyReadOnlyFindExecCmd(cmd string) bool {
+func isStrictlyReadOnlyFindExecSubcommand(sub []string) bool {
+	if len(sub) == 0 {
+		return false
+	}
+	cmd := commandBase(sub[0])
+	rest := sub[1:]
 	switch cmd {
-	case "cat", "wc", "head", "tail", "grep", "egrep", "fgrep", "rg",
-		"stat", "file", "ls", "du", "sha256sum", "shasum", "md5", "md5sum", "cksum",
+	case "rg":
+		for _, a := range rest {
+			low := strings.ToLower(a)
+			if low == "--pre" || strings.HasPrefix(low, "--pre=") {
+				return false
+			}
+		}
+		return true
+	case "file":
+		for _, a := range rest {
+			if a == "-C" || a == "--compile" {
+				return false
+			}
+		}
+		return true
+	case "cat", "wc", "head", "tail", "grep", "egrep", "fgrep",
+		"stat", "ls", "du", "sha256sum", "shasum", "md5", "md5sum", "cksum",
 		"basename", "dirname", "readlink", "realpath",
 		"echo", "printf", "nl", "tr", "cut", "diff", "cmp":
 		return true
@@ -418,8 +573,9 @@ func isStrictlyReadOnlyFindExecCmd(cmd string) bool {
 
 func findInvocationMutates(args []string) bool {
 	for i := 0; i < len(args); i++ {
-		switch strings.ToLower(args[i]) {
-		case "-delete":
+		low := strings.ToLower(args[i])
+		switch low {
+		case "-delete", "-fprint", "-fprint0", "-fprintf", "-fls":
 			return true
 		case "-exec", "-execdir", "-ok", "-okdir":
 			start := i + 1
@@ -429,7 +585,7 @@ func findInvocationMutates(args []string) bool {
 			}
 			sub := args[start:end]
 			subIdx := skipCommandWrappers(sub)
-			if subIdx >= len(sub) || !isStrictlyReadOnlyFindExecCmd(commandBase(sub[subIdx])) {
+			if subIdx >= len(sub) || !isStrictlyReadOnlyFindExecSubcommand(sub[subIdx:]) {
 				return true
 			}
 			i = end
@@ -445,6 +601,28 @@ func shellInlineCode(words []string) (string, bool) {
 	cmd := commandBase(words[0])
 	args := words[1:]
 	switch cmd {
+	case "env":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				break
+			}
+			if a == "-S" || a == "--split-string" {
+				if i+1 < len(args) {
+					return strings.Join(args[i+1:], " "), true
+				}
+				return "", false
+			}
+			if rest, ok := strings.CutPrefix(a, "-S"); ok && rest != "" {
+				return strings.Join(append([]string{rest}, args[i+1:]...), " "), true
+			}
+			if rest, ok := strings.CutPrefix(a, "--split-string="); ok {
+				return strings.Join(append([]string{rest}, args[i+1:]...), " "), true
+			}
+			if slices.Contains([]string{"-u", "-C", "--unset", "--chdir"}, a) {
+				i++
+			}
+		}
 	case "sh", "bash", "zsh", "dash", "ksh", "fish", "ash":
 		for i := 0; i < len(args); i++ {
 			a := args[i]

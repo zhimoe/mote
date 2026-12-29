@@ -31,4 +31,12 @@ func TestRegistryActivateTurnConcurrentRace(t *testing.T) {
 		})
 	}
 	wg.Wait()
+
+	specs := reg.SpecsFor(ctx)
+	if len(specs) != 1 || specs[0].Name != "deferred_echo" {
+		t.Fatalf("expected activated deferred_echo spec, got %+v", specs)
+	}
+	if rem := reg.AvailableDeferredNames(ctx); len(rem) != 0 {
+		t.Fatalf("expected zero remaining deferred tools after activation, got %v", rem)
+	}
 }

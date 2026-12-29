@@ -536,15 +536,32 @@ func TestAuthRBACOwnershipAndCookieSession(t *testing.T) {
 	}
 	_, _ = io.Copy(io.Discard, logoutResp.Body)
 	_ = logoutResp.Body.Close()
-	me2, _ := cookieClient.Get(g.http.URL + "/api/auth/me")
-	if me2 != nil {
-		_, _ = io.Copy(io.Discard, me2.Body)
-		_ = me2.Body.Close()
-		if me2.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("cookie survived logout: %d", me2.StatusCode)
-		}
+	me2, err := cookieClient.Get(g.http.URL + "/api/auth/me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, me2.Body)
+	_ = me2.Body.Close()
+	if me2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("cookie survived logout: %d", me2.StatusCode)
 	}
 	_ = aliceID
+}
+
+func TestAuthRateLimiterPerClientIsolation(t *testing.T) {
+	var rl authRateLimiter
+	now := time.Now()
+	for i := range 20 {
+		if !rl.allow("203.0.113.10", now) {
+			t.Fatalf("client A throttled early at attempt %d", i)
+		}
+	}
+	if rl.allow("203.0.113.10", now) {
+		t.Fatal("expected client A to be rate-limited after burst")
+	}
+	if !rl.allow("198.51.100.22", now) {
+		t.Fatal("client B must not be starved by client A's auth burst")
+	}
 }
 
 func TestWorkspaceQuotasPromptUsageAndTeardown(t *testing.T) {
@@ -857,12 +874,14 @@ func TestSignedUploadsObjectStorageArtifactsAndSignedDownloads(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !bytes.Equal(signedBody, outputData) {
 		t.Fatalf("signed download = %d %q", resp.StatusCode, signedBody)
 	}
-	if resp, err := http.Get(g.http.URL + downloadURL + "tamper"); err == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("tampered download = %d", resp.StatusCode)
-		}
+	tResp, err := http.Get(g.http.URL + downloadURL + "tamper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, tResp.Body)
+	_ = tResp.Body.Close()
+	if tResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("tampered download = %d", tResp.StatusCode)
 	}
 	// Uploaded input artifact is also downloadable by its worker artifact id.
 	inputList := g.do("GET", "/api/workspaces/"+wid+"/sessions/s1/artifacts", aliceToken, nil)

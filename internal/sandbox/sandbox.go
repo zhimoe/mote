@@ -236,6 +236,16 @@ func (s *Sandbox) Command(ctx context.Context, name string, args ...string) (*ex
 	return cmd, err
 }
 
+// HostEnv returns the full host environment merged with Mote's managed runtime
+// environment overrides, used when unrestricted yolo full-access mode is active.
+func (s *Sandbox) HostEnv() []string {
+	base := os.Environ()
+	if s == nil || len(s.extraEnv) == 0 {
+		return base
+	}
+	return MergeEnvironment(base, s.extraEnv)
+}
+
 var proxyEnvKeys = []string{
 	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
@@ -648,13 +658,18 @@ func (s *Sandbox) buildBwrapArgs(mode, name string, args []string) []string {
 	}
 	if mode == "workspace-write" && s.Workspace != "" {
 		gitDir := filepath.Join(s.Workspace, ".git")
-		if info, err := os.Stat(gitDir); err == nil && !info.IsDir() {
-			out = append(out, "--ro-bind", gitDir, gitDir)
-		}
-		for _, rel := range []string{"config", "config.worktree", "hooks"} {
-			p := filepath.Join(gitDir, rel)
-			if _, err := os.Stat(p); err == nil {
-				out = append(out, "--ro-bind", p, p)
+		if info, err := os.Stat(gitDir); err == nil {
+			if !info.IsDir() {
+				out = append(out, "--ro-bind", gitDir, gitDir)
+			} else {
+				for _, rel := range []string{"config", "config.worktree", "hooks"} {
+					p := filepath.Join(gitDir, rel)
+					if _, err := os.Stat(p); err == nil {
+						out = append(out, "--ro-bind", p, p)
+					} else if rel == "hooks" {
+						out = append(out, "--tmpfs", p, "--remount-ro", p)
+					}
+				}
 			}
 		}
 	}

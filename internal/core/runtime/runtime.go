@@ -81,6 +81,7 @@ type DoctorReport struct {
 // Runtime owns all wired Mote subsystems for a workspace/process.
 type Runtime struct {
 	skillTools           []*tools.FuncTool
+	lspPool              *coding.LSPPool
 	mu                   sync.RWMutex
 	Config               config.Config
 	Credentials          *config.Credentials
@@ -400,6 +401,13 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		Plugins:          plugMgr,
 	})
 	rt.engine.SetCheckpointSource(rt.contextCheckpoint)
+	shells.OnJobExit = func(sessionID, jobID, command, status string) {
+		shortCmd := strings.Join(strings.Fields(command), " ")
+		if len(shortCmd) > 80 {
+			shortCmd = strings.ToValidUTF8(shortCmd[:80], "") + "…"
+		}
+		rt.notifyBackgroundEvent(sessionID, jobID, fmt.Sprintf("Background shell job %s (%s) %s; call bash_output(job_id=%q) for output.", jobID, shortCmd, status, jobID))
+	}
 
 	if !opts.DisableTools {
 		rt.registerBuiltinTools()
@@ -700,6 +708,9 @@ func (r *Runtime) Close() error {
 	}
 	if r.Shells != nil {
 		r.Shells.CloseAll()
+	}
+	if r.lspPool != nil {
+		r.lspPool.Close()
 	}
 	if r.Plugins != nil {
 		r.Plugins.UnloadAll()

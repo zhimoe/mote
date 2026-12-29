@@ -104,6 +104,14 @@ func parseHeadlessArgs(args []string) (headlessArgs, error) {
 				return out, err
 			}
 			out.approval = v
+		case "--yolo", "-yolo", "--dangerously-skip-permissions", "-dangerously-skip-permissions":
+			v, err := headlessBool(key, value, hasValue)
+			if err != nil {
+				return out, err
+			}
+			if v {
+				out.approval = "yolo"
+			}
 		case "--sandbox", "-sandbox":
 			v, err := takeHeadlessValue(args, &i, key, value, hasValue)
 			if err != nil {

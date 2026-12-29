@@ -97,6 +97,22 @@ func TestDockerRunnerProvisionIsolationDestroySnapshotRestore(t *testing.T) {
 		t.Fatalf("destroy calls = %v", calls)
 	}
 
+	// Idempotent retry when container/volume were already removed externally.
+	origRun := runner.run
+	runner.run = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "rm" {
+			return []byte("Error response from daemon: No such container: container-abc\n"), os.ErrNotExist
+		}
+		if len(args) > 1 && args[0] == "volume" && args[1] == "rm" {
+			return []byte("Error response from daemon: get mote-ws-ws-1: no such volume\n"), os.ErrNotExist
+		}
+		return nil, nil
+	}
+	if err := runner.Destroy(context.Background(), inst); err != nil {
+		t.Fatalf("expected Destroy to be idempotent on already-removed resources, got %v", err)
+	}
+	runner.run = origRun
+
 	calls = nil
 	snapshot, err := runner.Snapshot(context.Background(), inst)
 	if err != nil {

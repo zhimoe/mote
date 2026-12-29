@@ -10,6 +10,7 @@ import (
 	"hash/maphash"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -31,21 +32,42 @@ type Config struct {
 	SignedTTL           time.Duration
 }
 
-type authRateLimiter struct {
-	mu       sync.Mutex
+type authBucket struct {
 	windowAt time.Time
 	count    int
 }
 
-func (l *authRateLimiter) allow(now time.Time) bool {
+type authRateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*authBucket
+}
+
+func (l *authRateLimiter) allow(clientKey string, now time.Time) bool {
+	if clientKey == "" {
+		clientKey = "global"
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.windowAt.IsZero() || now.Sub(l.windowAt) >= time.Second {
-		l.windowAt = now
-		l.count = 0
+	if l.buckets == nil {
+		l.buckets = make(map[string]*authBucket)
 	}
-	l.count++
-	return l.count <= 20
+	if len(l.buckets) > 4096 {
+		for k, b := range l.buckets {
+			if now.Sub(b.windowAt) >= 2*time.Second {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	b := l.buckets[clientKey]
+	if b == nil {
+		b = &authBucket{windowAt: now}
+		l.buckets[clientKey] = b
+	} else if b.windowAt.IsZero() || now.Sub(b.windowAt) >= time.Second {
+		b.windowAt = now
+		b.count = 0
+	}
+	b.count++
+	return b.count <= 20
 }
 
 // Server is the multi-tenant gateway HTTP handler.
@@ -160,7 +182,11 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) limitAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.authRate.allow(s.now()) {
+		clientIP := strings.TrimSpace(r.RemoteAddr)
+		if host, _, err := net.SplitHostPort(clientIP); err == nil {
+			clientIP = host
+		}
+		if !s.authRate.allow(clientIP, s.now()) {
 			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many authentication attempts")
 			return

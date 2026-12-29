@@ -40,7 +40,11 @@ func (r *Runtime) switchModel(id, providerName, model string) error {
 	if apiKey == "" && !prof.Keyless() {
 		return fmt.Errorf("no API key configured for provider %q (run `mote login`)", name)
 	}
-	prov, err := llm.NewProvider(prof, apiKey, r.httpClient)
+	var fallbackKey string
+	if prof.Fallback != nil {
+		fallbackKey = prof.Fallback.ResolveKey(r.Credentials)
+	}
+	prov, err := llm.NewProvider(prof, apiKey, r.httpClient, fallbackKey)
 	if err != nil {
 		return err
 	}
@@ -49,7 +53,7 @@ func (r *Runtime) switchModel(id, providerName, model string) error {
 	}
 	r.Config.Profiles[name] = prof
 	if r.Redactor != nil {
-		r.Redactor.AddSecrets(apiKey)
+		r.Redactor.AddSecrets(apiKey, fallbackKey)
 	}
 	r.engine.SetProfile(name, prof)
 	r.engine.SetProvider(name, prof.Model, prov)
@@ -81,13 +85,17 @@ func (r *Runtime) switchSessionModel(id, providerName, model string) error {
 		prof.Model = model
 	}
 	apiKey := r.Config.ResolveAPIKey(r.Credentials, name)
+	var fallbackKey string
+	if prof.Fallback != nil {
+		fallbackKey = prof.Fallback.ResolveKey(r.Credentials)
+	}
 	httpClient := r.httpClient
 	r.mu.RUnlock()
 
 	if apiKey == "" && !prof.Keyless() {
 		return fmt.Errorf("no API key configured for provider %q (run `mote login`)", name)
 	}
-	prov, err := llm.NewProvider(prof, apiKey, httpClient)
+	prov, err := llm.NewProvider(prof, apiKey, httpClient, fallbackKey)
 	if err != nil {
 		return err
 	}
@@ -101,7 +109,7 @@ func (r *Runtime) switchSessionModel(id, providerName, model string) error {
 		return err
 	}
 	if r.Redactor != nil {
-		r.Redactor.AddSecrets(apiKey)
+		r.Redactor.AddSecrets(apiKey, fallbackKey)
 	}
 	r.engine.SetSessionModel(id, engine.ModelChoice{
 		Provider: prov, Name: name, Model: prof.Model, ThinkingLevel: settings.ThinkingLevel,

@@ -87,6 +87,7 @@ type Manager struct {
 	trusted   bool
 	plugins   map[string]*loadedPlugin
 	hooks     map[string][]*hookEntry
+	cmdHooks  map[string][]commandHookEntry
 	commands  map[string]*SlashCommand
 	onLog     func(plugin, msg string)
 }
@@ -99,6 +100,7 @@ func NewManager(cfg config.PluginsConfig, reg *tools.Registry, workspace string,
 		trusted:   trusted,
 		plugins:   make(map[string]*loadedPlugin),
 		hooks:     make(map[string][]*hookEntry),
+		cmdHooks:  make(map[string][]commandHookEntry),
 		commands:  make(map[string]*SlashCommand),
 		onLog:     onLog,
 	}
@@ -152,6 +154,15 @@ func (m *Manager) LoadAll() []PluginInfo {
 			results = append(results, info)
 		}
 	}
+	cmdEntries, cmdInfos := m.loadCommandHooks()
+	if len(cmdEntries) > 0 {
+		m.mu.Lock()
+		for _, entry := range cmdEntries {
+			m.cmdHooks[entry.event] = append(m.cmdHooks[entry.event], entry)
+		}
+		m.mu.Unlock()
+	}
+	results = append(results, cmdInfos...)
 	return results
 }
 
@@ -392,12 +403,34 @@ func (m *Manager) LoadSource(name, path, source string) PluginInfo {
 	return lp.info
 }
 
-// RunHooks invokes all plugin hooks registered for eventName.
+// RunHooks invokes all plugin and command hooks registered for eventName.
 // If a hook returns {block: true, reason: "..."}, blocked=true is returned.
 func (m *Manager) RunHooks(ctx context.Context, eventName string, payload map[string]any) (blocked bool, reason string) {
+	out := m.runHooksOutcome(ctx, eventName, payload)
+	return out.Blocked, out.Reason
+}
+
+// RunHooksDetailed invokes all MoeJS plugin hooks and declarative command hooks
+// for eventName, returning blocking/continuation decisions, rewritten tool args,
+// and additional feedback context.
+func (m *Manager) RunHooksDetailed(ctx context.Context, eventName string, payload map[string]any) (
+	blocked, cont bool, reason string, updatedArgs map[string]any, additionalCtx string,
+) {
+	out := m.runHooksOutcome(ctx, eventName, payload)
+	return out.Blocked, out.Continue, out.Reason, out.UpdatedArgs, out.AdditionalContext
+}
+
+func (m *Manager) runHooksOutcome(ctx context.Context, eventName string, payload map[string]any) HookOutcome {
 	m.mu.RLock()
 	entries := slices.Clone(m.hooks[eventName])
+	cmdEntries := slices.Clone(m.cmdHooks[eventName])
+	ws := m.workspace
 	m.mu.RUnlock()
+
+	var mergedArgs map[string]any
+	var extraCtx []string
+	var cont bool
+	var contReason string
 
 	timeout := time.Duration(cmp.Or(m.cfg.TimeoutSec, 30)) * time.Second
 	for _, h := range entries {
@@ -425,18 +458,65 @@ func (m *Manager) RunHooks(ctx context.Context, eventName string, payload map[st
 		if hookErr != nil {
 			slog.Warn("plugin hook failed", "plugin", h.plugin, "event", eventName)
 			if eventName == "before_tool" || eventName == "user_prompt" {
-				return true, fmt.Sprintf("%s hook failed in plugin %s", eventName, h.plugin)
+				return HookOutcome{Blocked: true, Reason: fmt.Sprintf("%s hook failed in plugin %s", eventName, h.plugin)}
 			}
 			continue
 		}
 		if res != nil {
 			if b, _ := res["block"].(bool); b {
 				msg, _ := res["reason"].(string)
-				return true, cmp.Or(msg, fmt.Sprintf("blocked by plugin %s", h.plugin))
+				return HookOutcome{Blocked: true, Reason: cmp.Or(msg, fmt.Sprintf("blocked by plugin %s", h.plugin))}
+			}
+			if c, _ := res["continue"].(bool); c {
+				cont = true
+				if msg, _ := res["reason"].(string); msg != "" {
+					contReason = msg
+				}
+			}
+			if ua, ok := res["updated_args"].(map[string]any); ok && len(ua) > 0 {
+				if mergedArgs == nil {
+					mergedArgs = make(map[string]any, len(ua))
+				}
+				for k, v := range ua {
+					mergedArgs[k] = v
+				}
+			}
+			if ac, _ := res["additional_context"].(string); strings.TrimSpace(ac) != "" {
+				extraCtx = append(extraCtx, strings.TrimSpace(ac))
 			}
 		}
 	}
-	return false, ""
+
+	for _, ch := range cmdEntries {
+		ho := runSingleCommandHook(ctx, ws, ch, payload)
+		if ho.Blocked {
+			return ho
+		}
+		if ho.Continue {
+			cont = true
+			if ho.Reason != "" {
+				contReason = ho.Reason
+			}
+		}
+		if len(ho.UpdatedArgs) > 0 {
+			if mergedArgs == nil {
+				mergedArgs = make(map[string]any, len(ho.UpdatedArgs))
+			}
+			for k, v := range ho.UpdatedArgs {
+				mergedArgs[k] = v
+			}
+		}
+		if ho.AdditionalContext != "" {
+			extraCtx = append(extraCtx, ho.AdditionalContext)
+		}
+	}
+
+	return HookOutcome{
+		Continue:          cont,
+		Reason:            contReason,
+		UpdatedArgs:       mergedArgs,
+		AdditionalContext: strings.Join(extraCtx, "\n"),
+	}
 }
 
 // Command looks up a plugin-registered slash command by name.
@@ -454,6 +534,7 @@ func (m *Manager) UnloadAll() {
 	_ = m.registry.ReplaceExtensions(m.registeredTools(), nil, false)
 	clear(m.plugins)
 	clear(m.hooks)
+	clear(m.cmdHooks)
 	clear(m.commands)
 }
 
@@ -479,7 +560,7 @@ func (m *Manager) Reload() []PluginInfo {
 	if err := m.registry.ReplaceExtensions(m.registeredTools(), next.registeredTools(), false); err != nil {
 		return []PluginInfo{{Error: err.Error()}}
 	}
-	m.plugins, m.hooks, m.commands = next.plugins, next.hooks, next.commands
+	m.plugins, m.hooks, m.cmdHooks, m.commands = next.plugins, next.hooks, next.cmdHooks, next.commands
 	return results
 }
 

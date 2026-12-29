@@ -1028,8 +1028,14 @@ func (m *Manager) Reload(ctx context.Context) []ServerStatus {
 	if m.closed.Load() {
 		return []ServerStatus{{Error: "MCP manager closed"}}
 	}
-	candidate := NewManager(tools.NewRegistry(), m.sandbox, m.configs)
-	candidate.SetOAuthStore(m.oauth)
+	m.mu.RLock()
+	cfgs := maps.Clone(m.configs)
+	oauth := m.oauth
+	allowPrivate := m.allowPrivateNet
+	m.mu.RUnlock()
+	candidate := NewManager(tools.NewRegistry(), m.sandbox, cfgs)
+	candidate.SetOAuthStore(oauth)
+	candidate.SetAllowPrivateNet(allowPrivate)
 	candidate.callbackTarget = m
 	candidate.skipHelperSync = true
 	statuses := candidate.ConnectAll(ctx)
@@ -1125,7 +1131,10 @@ func (m *Manager) Monitor() {
 			m.mu.RLock()
 			servers := maps.Clone(m.servers)
 			m.mu.RUnlock()
-			for _, ms := range servers {
+			for name, ms := range servers {
+				if ms.authRequired {
+					continue
+				}
 				var err error
 				if ms.session != nil {
 					probe, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1133,12 +1142,10 @@ func (m *Manager) Monitor() {
 					cancel()
 				}
 				if ms.session == nil || err != nil {
-					for _, st := range m.Reload(ctx) {
-						if !st.Connected {
-							slog.Warn("MCP reconnect failed", "server", st.Name)
-						}
+					st := m.ConnectDynamic(ctx, name, ms.cfg)
+					if !st.Connected {
+						slog.Warn("MCP reconnect failed", "server", st.Name, "error", st.Error)
 					}
-					break
 				}
 			}
 		}

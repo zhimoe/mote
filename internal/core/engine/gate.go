@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -85,16 +86,38 @@ func (e *Engine) ExecuteToolGate(
 	tTrace.RiskLevel = protocol.RiskLevel(effectiveRisk)
 
 	if e.plugins != nil {
-		if blocked, reason := e.plugins.RunHooks(ctx, "before_tool", map[string]any{
+		hookPayload := map[string]any{
 			"session_id": sessionID,
 			"tool":       tc.Name,
-			"args":       tc.Arguments,
-		}); blocked {
+			"args":       maps.Clone(tc.Arguments),
+		}
+		var (
+			blocked     bool
+			reason      string
+			updatedArgs map[string]any
+		)
+		if dh, ok := e.plugins.(DetailedHooks); ok {
+			blocked, _, reason, updatedArgs, _ = dh.RunHooksDetailed(ctx, "before_tool", hookPayload)
+		} else {
+			blocked, reason = e.plugins.RunHooks(ctx, "before_tool", hookPayload)
+		}
+		if blocked {
 			e.recordAudit(ctx, sessionID, turnID, "plugin", tc.Name, "deny", effectiveRisk, reason, tc.Arguments)
 			tTrace.Status = "denied"
 			tTrace.Error = reason
 			tTrace.DurationMS = time.Since(start).Milliseconds()
 			return protocol.ToolResult{ToolCallID: tc.ID, Name: tc.Name, Content: "Blocked by plugin: " + reason, IsError: true, DurationMS: tTrace.DurationMS}, tTrace
+		}
+		if len(updatedArgs) > 0 {
+			cloned := maps.Clone(tc.Arguments)
+			if cloned == nil {
+				cloned = make(map[string]any, len(updatedArgs))
+			}
+			maps.Copy(cloned, updatedArgs)
+			tc.Arguments = cloned
+			tTrace.Args = maps.Clone(cloned)
+			effectiveRisk = tools.EffectiveRisk(tool, tc.Arguments)
+			tTrace.RiskLevel = protocol.RiskLevel(effectiveRisk)
 		}
 	}
 
@@ -118,10 +141,18 @@ func (e *Engine) ExecuteToolGate(
 	if effectiveMode == "" {
 		effectiveMode = e.policy.SessionMode(sessionID)
 	}
-	if parsedMode, err := config.ParsePermissionMode(effectiveMode); err == nil {
-		effectiveMode = parsedMode
-	} else {
-		effectiveMode = "auto"
+	parsedMode, modeErr := config.ParsePermissionMode(effectiveMode)
+	if modeErr != nil {
+		reason := "invalid permission mode"
+		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "deny", effectiveRisk, reason, tc.Arguments, map[string]any{"provenance_stage": "invalid_mode", "provenance_detail": effectiveMode})
+		tTrace.Status = "denied"
+		tTrace.Error = reason
+		tTrace.DurationMS = time.Since(start).Milliseconds()
+		return protocol.ToolResult{ToolCallID: tc.ID, Name: tc.Name, Content: "Permission denied: " + reason, IsError: true, DurationMS: tTrace.DurationMS}, tTrace
+	}
+	effectiveMode = parsedMode
+	if effectiveMode == "yolo" && !readOnly && !e.cfg.Sandbox.NoNetwork {
+		ctx = tools.WithFullAccess(ctx, true)
 	}
 	decision, reason, provenance := e.policy.EvaluateModeDetailed(effectiveMode, sessionID, tc.Name, effectiveRisk, tc.Arguments, skipConfirm)
 	if decision == security.DecisionAllow && effectiveMode != "yolo" && state.Tainted() && !skipConfirm && !e.policy.HasSessionGrant(sessionID, tc.Name, tc.Arguments) && !isReadOnlyBrowserAction(tc.Name, tc.Arguments) && !isApprovedReadOnlyWebFetchRetry(tc.Name, tc.Arguments, state) {
@@ -325,7 +356,7 @@ func (e *Engine) ExecuteToolGate(
 	res := protocol.ToolResult{
 		ToolCallID: tc.ID,
 		Name:       tc.Name,
-		Tainted:    (tool.Tainted() || out.Tainted) && execErr == nil,
+		Tainted:    (tool.Tainted() && execErr == nil) || out.Tainted,
 		DurationMS: dur,
 	}
 	if execErr != nil {
@@ -406,18 +437,55 @@ func (e *Engine) ExecuteToolGate(
 	}
 	tTrace.Error = security.TruncateAuditDetail(tTrace.Error)
 	res.Content, res.SpillPath = tools.SpillOutputLimit(e.cfg.DataDir, sessionID, res.Content, cmp.Or(e.cfg.Agent.MaxToolOutputBytes, 65536))
-	if res.Tainted && !res.IsError {
+	if res.Tainted {
 		res.Content = security.FrameUntrusted(tc.Name, res.Content)
 		state.MarkTainted()
 	}
 
 	if e.plugins != nil {
-		e.plugins.RunHooks(ctx, "after_tool", map[string]any{
+		afterPayload := map[string]any{
 			"session_id": sessionID,
 			"tool":       tc.Name,
+			"args":       maps.Clone(tc.Arguments),
 			"is_error":   res.IsError,
 			"duration":   dur,
-		})
+		}
+		var extraCtx string
+		if dh, ok := e.plugins.(DetailedHooks); ok {
+			_, _, _, _, extraCtx = dh.RunHooksDetailed(ctx, "after_tool", afterPayload)
+		} else {
+			e.plugins.RunHooks(ctx, "after_tool", afterPayload)
+		}
+		if !res.IsError && e.turnRegistry(ctx) == e.registry {
+			// Refresh FileStateCache for any workspace files mutated by this tool in
+			// case an after_tool auto-formatter (e.g. gofmt/prettier) rewrote them.
+			if mutated := protocol.ExtractToolPaths(tc.Name, tc.Arguments, true); len(mutated) > 0 {
+				if cache := e.FileState(sessionID); cache != nil && e.cfg.Workspace != "" {
+					if root, rErr := os.OpenRoot(e.cfg.Workspace); rErr == nil {
+						for _, mp := range mutated {
+							if rel, relErr := workspace.Relative(e.cfg.Workspace, mp); relErr == nil {
+								if img, imgErr := workspace.Read(root, rel); imgErr == nil && img.Exists {
+									modTime := time.Now().UTC()
+									if info, stErr := root.Lstat(rel); stErr == nil {
+										modTime = info.ModTime()
+									}
+									cache.RecordWrite(rel, img.Data, modTime)
+								}
+							}
+						}
+						if closeErr := root.Close(); closeErr != nil {
+							e.recordAudit(ctx, sessionID, turnID, "tool", "close_workspace", "error", protocol.RiskRead, closeErr.Error(), nil)
+						}
+					}
+				}
+			}
+		}
+		if extraCtx != "" {
+			if e.redactor != nil {
+				extraCtx, _ = e.redactor.RedactString(extraCtx)
+			}
+			res.Content += "\n[Hook context]\n" + extraCtx
+		}
 	}
 
 	return res, tTrace

@@ -54,9 +54,16 @@ type TurnInput struct {
 	Depth            int
 }
 
-// Hooks is the only extension capability required by the engine.
+// Hooks is the base extension capability required by the engine.
 type Hooks interface {
 	RunHooks(context.Context, string, map[string]any) (blocked bool, reason string)
+}
+
+// DetailedHooks optionally extends Hooks with argument rewriting, additional
+// context feedback, and stop-hook continuation decisions.
+type DetailedHooks interface {
+	Hooks
+	RunHooksDetailed(ctx context.Context, eventName string, payload map[string]any) (blocked, cont bool, reason string, updatedArgs map[string]any, additionalCtx string)
 }
 
 // Engine is the transport-neutral Agent orchestrator shared by CLI TUI, headless,
@@ -100,6 +107,11 @@ type Engine struct {
 
 	compactMu       sync.Mutex
 	compactFailures map[string]int
+
+	notifyMu  sync.Mutex
+	bgNotices map[string][]bgNotice
+
+	redoStack map[string][]redoEntry
 }
 
 // Dependencies bundles the subsystems wired into Engine.
@@ -141,7 +153,66 @@ func New(deps Dependencies) *Engine {
 		fileStates:       make(map[string]*tools.FileStateCache),
 		lastReqAt:        make(map[string]time.Time),
 		compactFailures:  make(map[string]int),
+		bgNotices:        make(map[string][]bgNotice),
+		redoStack:        make(map[string][]redoEntry),
 	}
+}
+
+type bgNotice struct {
+	key  string
+	text string
+}
+
+// NotifySession enqueues an asynchronous background task/subagent notification
+// to be delivered in the dynamic <system-reminder> on the session's next model step.
+func (e *Engine) NotifySession(sessionID, key, notice string) {
+	sessionID = strings.TrimSpace(sessionID)
+	notice = strings.TrimSpace(notice)
+	if sessionID == "" || notice == "" {
+		return
+	}
+	e.notifyMu.Lock()
+	defer e.notifyMu.Unlock()
+	if e.bgNotices == nil {
+		e.bgNotices = make(map[string][]bgNotice)
+	}
+	list := e.bgNotices[sessionID]
+	if key != "" {
+		list = slices.DeleteFunc(list, func(n bgNotice) bool { return n.key == key })
+	}
+	list = append(list, bgNotice{key: key, text: notice})
+	if len(list) > 32 {
+		list = list[len(list)-32:]
+	}
+	e.bgNotices[sessionID] = list
+}
+
+// ClearNotification removes any pending notification for key on sessionID (for
+// example when wait_agent or bash_output already retrieved the result directly).
+func (e *Engine) ClearNotification(sessionID, key string) {
+	if sessionID == "" || key == "" {
+		return
+	}
+	e.notifyMu.Lock()
+	defer e.notifyMu.Unlock()
+	if list := e.bgNotices[sessionID]; len(list) > 0 {
+		e.bgNotices[sessionID] = slices.DeleteFunc(list, func(n bgNotice) bool { return n.key == key })
+	}
+}
+
+func (e *Engine) drainNotifications(sessionID string) []string {
+	e.notifyMu.Lock()
+	defer e.notifyMu.Unlock()
+	list := e.bgNotices[sessionID]
+	delete(e.bgNotices, sessionID)
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]string, len(list))
+	for i, n := range list {
+		out[i] = n.text
+	}
+	return out
 }
 
 const promptCacheIdleTTL = 5 * time.Minute

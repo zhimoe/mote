@@ -599,7 +599,7 @@ type PermissionModeSpec struct {
 var PermissionModes = []PermissionModeSpec{
 	{Name: "auto", Description: "Auto-approve workspace reads, writes, and ordinary commands; prompt for outside-workspace or sensitive paths, destructive commands, and explicit ask rules."},
 	{Name: "plan", ReadOnly: true, Description: "Read-only planning and review; writes and command execution are blocked."},
-	{Name: "yolo", Description: "Auto-approve file and shell operations; deny rules, protected/sensitive paths, and credential-access commands still apply."},
+	{Name: "yolo", Description: "Unrestricted full-host access (equivalent to --dangerously-skip-permissions): auto-approve all file, shell, credential, and browser operations without OS sandbox confinement unless explicit user deny/ask rules apply."},
 }
 
 // ParsePermissionMode validates a canonical permission mode string.
@@ -827,6 +827,41 @@ func mergeConfigFile(cfg *Config, path string) error {
 	return json.Unmarshal(data, cfg, json.RejectUnknownMembers(true))
 }
 
+// ResolveKey resolves an API key for this standalone profile (such as a Fallback
+// profile) from saved credentials, explicit APIKeyEnv, or default provider env vars.
+func (p ProviderProfile) ResolveKey(creds *Credentials) string {
+	if p.Keyless() {
+		return ""
+	}
+	if p.APIKeyEnv != "" {
+		if v := strings.TrimSpace(os.Getenv(p.APIKeyEnv)); v != "" {
+			return v
+		}
+	}
+	prov := string(p.Provider)
+	if creds != nil && prov != "" {
+		if entry, ok := creds.Providers[prov]; ok && strings.TrimSpace(entry.APIKey) != "" {
+			return strings.TrimSpace(entry.APIKey)
+		}
+	}
+	if info, ok := ProviderInfo(p.Provider); ok && info.EnvVar != "" {
+		if v := strings.TrimSpace(os.Getenv(info.EnvVar)); v != "" {
+			return v
+		}
+	}
+	switch p.Provider {
+	case ProviderResponses, ProviderOpenAI:
+		return strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	case ProviderGemini:
+		return strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+	case ProviderAnthropic:
+		return strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+	case ProviderDeepSeek:
+		return strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY"))
+	}
+	return ""
+}
+
 // ResolveAPIKey finds the API key for a provider from credentials, env, or profile env.
 func (c *Config) ResolveAPIKey(creds *Credentials, providerName string) string {
 	if creds != nil {
@@ -834,8 +869,8 @@ func (c *Config) ResolveAPIKey(creds *Credentials, providerName string) string {
 			return strings.TrimSpace(entry.APIKey)
 		}
 	}
-	if prof, ok := c.Profiles[providerName]; ok && prof.APIKeyEnv != "" {
-		if v := strings.TrimSpace(os.Getenv(prof.APIKeyEnv)); v != "" {
+	if prof, ok := c.Profiles[providerName]; ok {
+		if v := prof.ResolveKey(creds); v != "" {
 			return v
 		}
 	}
@@ -843,6 +878,12 @@ func (c *Config) ResolveAPIKey(creds *Credentials, providerName string) string {
 		if v := strings.TrimSpace(os.Getenv(info.EnvVar)); v != "" {
 			return v
 		}
+	}
+	switch ProviderType(providerName) {
+	case ProviderResponses:
+		return strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	case ProviderGemini:
+		return strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 	}
 	return ""
 }

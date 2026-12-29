@@ -723,6 +723,9 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case reviewDiffDoneMsg:
 		return m, m.handleReviewDiffDone(msg)
 
+	case btwDoneMsg:
+		return m, m.handleBtwDone(msg)
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -1874,8 +1877,7 @@ func (m *model) showLiveOutput(idx int, text string) {
 }
 
 func (m *model) runShellEscape(command string) tea.Cmd {
-	tool, ok := m.rt.Registry.Get("run_command")
-	if !ok {
+	if _, ok := m.rt.Registry.Get("run_command"); !ok {
 		return m.showToast("Shell disabled", true)
 	}
 	m.entries = append(m.entries, entry{kind: entryTool, title: "shell", detail: command, running: true})
@@ -1888,6 +1890,7 @@ func (m *model) runShellEscape(command string) tea.Cmd {
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.shellCancel = cancel
+	sid := m.sessionID
 	go func() {
 		defer cancel()
 		var streamMu sync.Mutex
@@ -1911,7 +1914,7 @@ func (m *model) runShellEscape(command string) tea.Cmd {
 			streamMu.Unlock()
 			send(out)
 		})
-		out, err := tool.Execute(runCtx, map[string]any{"command": command})
+		out, err := m.rt.RunUserShell(runCtx, sid, command)
 		streamMu.Lock()
 		flushed := make([]string, 0, len(streams))
 		for _, stream := range streams {
@@ -2383,6 +2386,12 @@ func (m *model) handleSlash(line string) (quit bool) {
 		m.cmdChanges(arg)
 	case "/rewind":
 		m.cmdRewind(arg)
+	case "/undo":
+		m.cmdUndo()
+	case "/redo":
+		m.cmdRedo()
+	case "/btw":
+		m.cmdBtw(arg)
 	case "/diff":
 		m.cmdDiff(arg)
 	case "/copy":

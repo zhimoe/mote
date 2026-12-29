@@ -197,12 +197,20 @@ func WithApprovalMode(ctx context.Context, mode string) context.Context {
 	if strings.TrimSpace(mode) == "" || CurrentTurn(ctx) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, stateKey{}, &TurnState{Mode: mode})
+	return context.WithValue(ctx, stateKey{}, &TurnState{
+		Mode:   mode,
+		budget: newTurnBudget(0, 1),
+		usage:  &protocol.Usage{},
+	})
 }
-func (s *TurnState) Exhausted() bool { return s != nil && s.budget.Exhausted() }
+func (s *TurnState) Exhausted() bool { return s != nil && s.budget != nil && s.budget.Exhausted() }
 
 // Account rolls usage into a trace. Requests charge the shared budget separately.
-func (s *TurnState) Account(u protocol.Usage) { s.usage.Add(u) }
+func (s *TurnState) Account(u protocol.Usage) {
+	if s != nil && s.usage != nil {
+		s.usage.Add(u)
+	}
+}
 
 func missingResult(tc protocol.ToolCall, reason string) protocol.ToolResult {
 	return protocol.ToolResult{ToolCallID: tc.ID, Name: tc.Name, Content: reason, IsError: true}

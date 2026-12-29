@@ -6,11 +6,13 @@ import (
 
 	"github.com/zhimoe/mote/internal/core/engine"
 	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/store"
 )
 
 // Shared turn contracts keep adapters independent of the engine package.
 type TurnInput = engine.TurnInput
 type ContextEstimate = engine.ContextEstimate
+type UndoResult = engine.UndoResult
 
 var (
 	ErrSessionBusy       = engine.ErrSessionBusy
@@ -60,6 +62,44 @@ func (r *Runtime) Rewind(ctx context.Context, id, messageID string) (int, error)
 		return 0, ErrEngineUnavailable
 	}
 	return r.engine.Rewind(ctx, id, messageID)
+}
+
+func (r *Runtime) Undo(ctx context.Context, id string) (UndoResult, error) {
+	if !r.HasEngine() {
+		return UndoResult{}, ErrEngineUnavailable
+	}
+	return r.engine.Undo(ctx, id)
+}
+
+func (r *Runtime) Redo(ctx context.Context, id string) (int, error) {
+	if !r.HasEngine() {
+		return 0, ErrEngineUnavailable
+	}
+	return r.engine.Redo(ctx, id)
+}
+
+// AskSideQuestion runs a zero-context-pollution read-only side question ("/btw")
+// reusing the active session's warm prompt and message prefix.
+func (r *Runtime) AskSideQuestion(ctx context.Context, id, question string, emit func(protocol.Event)) (string, protocol.Usage, error) {
+	if !r.HasEngine() {
+		return "", protocol.Usage{}, ErrEngineUnavailable
+	}
+	var allowed []string
+	if id != "" && r.Store != nil {
+		if sess, err := r.Store.GetSession(ctx, id); err == nil && len(sess.Settings.DisabledTools) > 0 {
+			disabled := make(map[string]bool, len(sess.Settings.DisabledTools))
+			for _, d := range sess.Settings.DisabledTools {
+				disabled[d] = true
+			}
+			active, deferred := r.Registry.ListNames()
+			for _, name := range append(active, deferred...) {
+				if !disabled[name] {
+					allowed = append(allowed, name)
+				}
+			}
+		}
+	}
+	return r.engine.RunSideQuestion(ctx, store.NewMemory(), id, question, allowed, emit)
 }
 
 func (r *Runtime) EstimateContext(ctx context.Context, id string, allowed []string) (ContextEstimate, error) {

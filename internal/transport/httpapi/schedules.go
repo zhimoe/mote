@@ -122,6 +122,7 @@ func (s *Server) dispatchDue(db scheduleStore, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
+		nextStamp := j.Stamp
 		if j.Watch != "" {
 			stamp, err := s.rt.WatchStamp(j.SessionID, j.Watch)
 			if err != nil {
@@ -137,7 +138,7 @@ func (s *Server) dispatchDue(db scheduleStore, now time.Time) {
 				}
 				continue
 			}
-			j.Stamp = stamp
+			nextStamp = stamp
 		}
 		// A crash between durable enqueue and advancement reuses the same key.
 		_, _, err := s.startTurn(ctx, store.Job{Run: protocol.TurnRun{SessionID: j.SessionID}, Key: fmt.Sprintf("schedule/%s/%d", j.ID, j.At.UnixMilli()), Prompt: j.Prompt, AllowQueue: true}, false)
@@ -152,6 +153,7 @@ func (s *Server) dispatchDue(db scheduleStore, now time.Time) {
 			}
 			continue
 		}
+		j.Stamp = nextStamp
 		var next time.Time
 		if j.Every > 0 {
 			next = now.Add(time.Duration(j.Every) * time.Second)

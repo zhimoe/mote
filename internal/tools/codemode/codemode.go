@@ -239,7 +239,7 @@ func RegisterWithTaint(reg *tools.Registry, invoker TaintAwareInvoker, memoryLim
 				return callErr
 			})
 			if err != nil {
-				return tools.Output{}, fmt.Errorf("codemode error: %w", err)
+				return tools.Output{Tainted: anyTainted}, fmt.Errorf("codemode error: %w", err)
 			}
 
 			var out strings.Builder

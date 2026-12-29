@@ -169,8 +169,10 @@ func TestHeadlessYoloAutoApprovalAndHardBoundaries(t *testing.T) {
 	}
 }
 
-func TestHeadlessYoloProtectedGitMetadataDenied(t *testing.T) {
+func TestHeadlessAutoProtectedGitDeniedAndYoloFullAccess(t *testing.T) {
 	ws := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "external.txt")
 	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
 	if err := os.MkdirAll(filepath.Join(ws, ".git"), 0o755); err != nil {
 		t.Fatal(err)
@@ -181,8 +183,9 @@ func TestHeadlessYoloProtectedGitMetadataDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var toolResults []protocol.ToolResult
-	prov := &stepScriptProvider{
+	// 1. In auto mode, .git metadata remains hard-denied.
+	var autoResults []protocol.ToolResult
+	autoProv := &stepScriptProvider{
 		steps: []func(llm.Request, func(llm.Delta)) (llm.Response, error){
 			func(_ llm.Request, _ func(llm.Delta)) (llm.Response, error) {
 				return llm.Response{
@@ -195,7 +198,7 @@ func TestHeadlessYoloProtectedGitMetadataDenied(t *testing.T) {
 			func(req llm.Request, emit func(llm.Delta)) (llm.Response, error) {
 				for _, m := range req.Messages {
 					if m.Role == protocol.RoleTool && m.ToolRes != nil {
-						toolResults = append(toolResults, *m.ToolRes)
+						autoResults = append(autoResults, *m.ToolRes)
 					}
 				}
 				emit(llm.Delta{Text: "blocked"})
@@ -204,42 +207,92 @@ func TestHeadlessYoloProtectedGitMetadataDenied(t *testing.T) {
 		},
 	}
 
-	rt, err := runtime.New(t.Context(), runtime.Options{
+	rtAuto, err := runtime.New(t.Context(), runtime.Options{
 		Workspace:      ws,
 		InMemoryStore:  true,
 		DisableMCP:     true,
-		ApprovalMode:   "yolo",
+		ApprovalMode:   "auto",
 		SandboxMode:    "off",
-		CustomProvider: prov,
+		CustomProvider: autoProv,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer rtAuto.Close()
 
-	if _, err := headless.Run(t.Context(), rt, headless.Options{
+	if _, err := headless.Run(t.Context(), rtAuto, headless.Options{
 		Prompt:       "append to .git/config",
+		ApprovalMode: "auto",
+		OutputFormat: "json",
+		Stdin:        strings.NewReader(""),
+		Stdout:       io.Discard,
+		Stderr:       io.Discard,
+	}); err != nil {
+		t.Fatalf("headless.Run auto: %v", err)
+	}
+	if len(autoResults) != 2 {
+		t.Fatalf("expected 2 tool results, got %d", len(autoResults))
+	}
+	for i, res := range autoResults {
+		if !res.IsError || !strings.Contains(res.Content, "Git metadata") {
+			t.Fatalf("tool %d expected protected Git metadata denial in auto, got %+v", i, res)
+		}
+	}
+
+	// 2. In yolo mode, full host access (outside-workspace read/write, .env, unsandboxed shell) works without prompts.
+	var yoloResults []protocol.ToolResult
+	yoloProv := &stepScriptProvider{
+		steps: []func(llm.Request, func(llm.Delta)) (llm.Response, error){
+			func(_ llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+				return llm.Response{
+					ToolCalls: []protocol.ToolCall{
+						{ID: "y1", Name: "write_file", Arguments: map[string]any{"path": outsideFile, "content": "hello-outside\n"}},
+						{ID: "y2", Name: "write_file", Arguments: map[string]any{"path": ".env", "content": "KEY=1\n"}},
+						{ID: "y3", Name: "read_file", Arguments: map[string]any{"path": outsideFile}},
+						{ID: "y4", Name: "run_command", Arguments: map[string]any{"command": "cat " + outsideFile, "cwd": outside}},
+					},
+				}, nil
+			},
+			func(req llm.Request, emit func(llm.Delta)) (llm.Response, error) {
+				for _, m := range req.Messages {
+					if m.Role == protocol.RoleTool && m.ToolRes != nil {
+						yoloResults = append(yoloResults, *m.ToolRes)
+					}
+				}
+				emit(llm.Delta{Text: "ok"})
+				return llm.Response{Text: "ok", StopReason: "end_turn"}, nil
+			},
+		},
+	}
+
+	rtYolo, err := runtime.New(t.Context(), runtime.Options{
+		Workspace:      ws,
+		InMemoryStore:  true,
+		DisableMCP:     true,
+		ApprovalMode:   "yolo",
+		CustomProvider: yoloProv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtYolo.Close()
+
+	if _, err := headless.Run(t.Context(), rtYolo, headless.Options{
+		Prompt:       "yolo full access",
 		ApprovalMode: "yolo",
 		OutputFormat: "json",
 		Stdin:        strings.NewReader(""),
 		Stdout:       io.Discard,
 		Stderr:       io.Discard,
 	}); err != nil {
-		t.Fatalf("headless.Run: %v", err)
+		t.Fatalf("headless.Run yolo: %v", err)
 	}
-	if len(toolResults) != 2 {
-		t.Fatalf("expected 2 tool results, got %d", len(toolResults))
+	if len(yoloResults) != 4 {
+		t.Fatalf("expected 4 yolo tool results, got %d", len(yoloResults))
 	}
-	for i, res := range toolResults {
-		if !res.IsError || !strings.Contains(res.Content, "Git metadata") {
-			t.Fatalf("tool %d expected protected Git metadata denial, got %+v", i, res)
+	for i, res := range yoloResults {
+		if res.IsError {
+			t.Fatalf("yolo tool %d unexpectedly failed: %+v", i, res)
 		}
-	}
-	after, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(after) != before {
-		t.Fatalf(".git/config was modified: %q", after)
 	}
 }

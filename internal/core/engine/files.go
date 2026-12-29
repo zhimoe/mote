@@ -87,6 +87,28 @@ func (e *Engine) Journal(ctx context.Context, sid string, changes []workspace.Ch
 	return err
 }
 
+type redoEntry struct {
+	fromHeadID string
+	toHeadID   string
+	prompt     string
+	changes    []workspace.Change
+}
+
+// UndoResult reports the outcome of stepping backward one user turn via Undo.
+type UndoResult struct {
+	TargetMessageID string `json:"target_message_id"`
+	UndonePrompt    string `json:"undone_prompt"`
+	FilesRestored   int    `json:"files_restored"`
+}
+
+func (e *Engine) clearRedoStack(sessionID string) {
+	e.fileMu.Lock()
+	if e.redoStack != nil {
+		delete(e.redoStack, sessionID)
+	}
+	e.fileMu.Unlock()
+}
+
 // Rewind verifies the full set before changing disk and rolls back on failure.
 func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int, error) {
 	release, err := e.ReserveSession(sessionID)
@@ -96,21 +118,32 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 	defer release()
 	e.fileMu.Lock()
 	defer e.fileMu.Unlock()
+	restored, _, err := e.rewindLocked(ctx, sessionID, targetMsgID)
+	if err == nil && e.redoStack != nil {
+		delete(e.redoStack, sessionID)
+	}
+	return restored, err
+}
+
+func (e *Engine) rewindLocked(ctx context.Context, sessionID, targetMsgID string) (int, []workspace.Change, error) {
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	// A transport may request rewind before the first turn loads the saved policy.
 	if config.IsReadOnlyMode(sess.PermissionMode) || config.IsReadOnlyMode(e.policy.SessionMode(sessionID)) {
-		return 0, errors.New("plan mode is read-only; exit plan mode before rewinding")
+		return 0, nil, errors.New("plan mode is read-only; exit plan mode before rewinding")
 	}
 	branch, err := e.store.ListBranch(ctx, sessionID, sess.HeadEventID)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	targetIdx := slices.IndexFunc(branch, func(m protocol.Message) bool { return m.ID == targetMsgID })
-	if targetIdx < 0 {
-		return 0, fmt.Errorf("message %q not found on current branch", targetMsgID)
+	targetIdx := -1
+	if targetMsgID != "" {
+		targetIdx = slices.IndexFunc(branch, func(m protocol.Message) bool { return m.ID == targetMsgID })
+		if targetIdx < 0 {
+			return 0, nil, fmt.Errorf("message %q not found on current branch", targetMsgID)
+		}
 	}
 	undoMsgIDs := make(map[string]bool)
 	for _, m := range branch[targetIdx+1:] {
@@ -119,7 +152,7 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 
 	snaps, err := e.store.ListFileSnapshots(ctx, sessionID)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 
 	type restoreStep struct {
@@ -138,18 +171,18 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 			continue
 		}
 		if sn.BeforeHash == "" {
-			return 0, fmt.Errorf("cannot rewind %s: before-image snapshot unavailable (file exceeded limit or failed to store)", sn.Path)
+			return 0, nil, fmt.Errorf("cannot rewind %s: before-image snapshot unavailable (file exceeded limit or failed to store)", sn.Path)
 		}
 		data, err := e.store.GetBlob(ctx, sn.BeforeHash)
 		if err != nil {
-			return 0, fmt.Errorf("cannot rewind %s: missing snapshot blob %s: %w", sn.Path, sn.BeforeHash, err)
+			return 0, nil, fmt.Errorf("cannot rewind %s: missing snapshot blob %s: %w", sn.Path, sn.BeforeHash, err)
 		}
 		steps = append(steps, restoreStep{snap: sn, data: data})
 	}
 
 	root, err := os.OpenRoot(e.cfg.Workspace)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer func() {
 		if err := root.Close(); err != nil {
@@ -158,19 +191,17 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 	}()
 	restored := 0
 	var batch []workspace.Change
-	// Collapse repeated writes to one restore per path so retries also recognize
-	// the oldest preimage after a later file or head update failed.
 	oldest := map[string]restoreStep{}
 	for _, step := range steps {
 		key := e.snapshotPath(step.snap.Path)
 		if later, ok := oldest[key]; ok && (step.snap.AfterHash != "" || !step.snap.AfterExist) && (later.snap.BeforeExist != step.snap.AfterExist || later.snap.BeforeHash != step.snap.AfterHash) {
-			return 0, fmt.Errorf("rewind conflict: history diverged at %s", key)
+			return 0, nil, fmt.Errorf("rewind conflict: history diverged at %s", key)
 		}
 		oldest[key] = step
 	}
 	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		last := step.snap
 		key := e.snapshotPath(last.Path)
@@ -181,11 +212,11 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 		delete(oldest, key)
 		rel, err := workspace.Relative(e.cfg.Workspace, key)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		current, err := workspace.Read(root, rel)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		hash := ""
 		if current.Exists {
@@ -197,7 +228,7 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 			continue
 		}
 		if (!last.AfterExist || last.AfterHash != "") && (current.Exists != last.AfterExist || hash != last.AfterHash) {
-			return 0, fmt.Errorf("rewind conflict: %s changed outside this turn", last.Path)
+			return 0, nil, fmt.Errorf("rewind conflict: %s changed outside this turn", last.Path)
 		}
 		mode := os.FileMode(0600)
 		if first.BeforeMode != nil {
@@ -211,7 +242,7 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 	sess.HeadEventID = targetMsgID
 	sess.UpdatedAt = time.Now().UTC()
 	if err := workspace.ApplyBatch(ctx, root, batch, func() error { return e.store.UpdateSession(ctx, sess) }); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if cache := e.FileState(sessionID); cache != nil {
 		now := time.Now().UTC()
@@ -227,7 +258,136 @@ func (e *Engine) Rewind(ctx context.Context, sessionID, targetMsgID string) (int
 			}
 		}
 	}
-	return restored, nil
+	return restored, batch, nil
+}
+
+// Undo steps back one user turn, restoring workspace files and recording the
+// undone branch head and file images so Redo can restore them losslessly.
+func (e *Engine) Undo(ctx context.Context, sessionID string) (UndoResult, error) {
+	release, err := e.ReserveSession(sessionID)
+	if err != nil {
+		return UndoResult{}, err
+	}
+	defer release()
+	e.fileMu.Lock()
+	defer e.fileMu.Unlock()
+
+	sess, err := e.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return UndoResult{}, err
+	}
+	if config.IsReadOnlyMode(sess.PermissionMode) || config.IsReadOnlyMode(e.policy.SessionMode(sessionID)) {
+		return UndoResult{}, errors.New("plan mode is read-only; exit plan mode before undoing")
+	}
+	branch, err := e.store.ListBranch(ctx, sessionID, sess.HeadEventID)
+	if err != nil {
+		return UndoResult{}, err
+	}
+	userIdx := -1
+	for i := len(branch) - 1; i >= 0; i-- {
+		m := branch[i]
+		if m.Role == protocol.RoleUser && m.Kind != "steer" && m.Kind != "local_init" && m.Kind != "background_notice" {
+			userIdx = i
+			break
+		}
+	}
+	if userIdx < 0 {
+		return UndoResult{}, errors.New("nothing to undo")
+	}
+	prevHead := sess.HeadEventID
+	targetHead := branch[userIdx].ParentID
+	prompt := branch[userIdx].Content
+	restored, batch, err := e.rewindLocked(ctx, sessionID, targetHead)
+	if err != nil {
+		return UndoResult{}, err
+	}
+	inverse := make([]workspace.Change, len(batch))
+	for i, c := range batch {
+		inverse[i] = workspace.Change{Path: c.Path, Before: c.After, After: c.Before}
+	}
+	if e.redoStack == nil {
+		e.redoStack = make(map[string][]redoEntry)
+	}
+	e.redoStack[sessionID] = append(e.redoStack[sessionID], redoEntry{
+		fromHeadID: targetHead,
+		toHeadID:   prevHead,
+		prompt:     prompt,
+		changes:    inverse,
+	})
+	return UndoResult{
+		TargetMessageID: targetHead,
+		UndonePrompt:    prompt,
+		FilesRestored:   restored,
+	}, nil
+}
+
+// Redo re-applies the most recently undone user turn and its file changes.
+func (e *Engine) Redo(ctx context.Context, sessionID string) (int, error) {
+	release, err := e.ReserveSession(sessionID)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	e.fileMu.Lock()
+	defer e.fileMu.Unlock()
+
+	sess, err := e.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	if config.IsReadOnlyMode(sess.PermissionMode) || config.IsReadOnlyMode(e.policy.SessionMode(sessionID)) {
+		return 0, errors.New("plan mode is read-only; exit plan mode before redoing")
+	}
+	stack := e.redoStack[sessionID]
+	if len(stack) == 0 {
+		return 0, errors.New("nothing to redo")
+	}
+	top := stack[len(stack)-1]
+	if sess.HeadEventID != top.fromHeadID {
+		delete(e.redoStack, sessionID)
+		return 0, errors.New("redo history invalidated by intervening changes")
+	}
+	root, err := os.OpenRoot(e.cfg.Workspace)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			e.recordAudit(ctx, sessionID, "", "tool", "close_workspace", "error", protocol.RiskRead, closeErr.Error(), nil)
+		}
+	}()
+
+	// Verify none of the files to redo were modified externally since Undo.
+	for _, c := range top.changes {
+		cur, rErr := workspace.Read(root, c.Path)
+		if rErr != nil {
+			return 0, rErr
+		}
+		if cur.Exists != c.Before.Exists || (cur.Exists && store.HashBytes(cur.Data) != store.HashBytes(c.Before.Data)) {
+			return 0, fmt.Errorf("redo conflict: %s changed on disk after undo", c.Path)
+		}
+	}
+	sess.HeadEventID = top.toHeadID
+	sess.UpdatedAt = time.Now().UTC()
+	if err := workspace.ApplyBatch(ctx, root, top.changes, func() error { return e.store.UpdateSession(ctx, sess) }); err != nil {
+		return 0, err
+	}
+	e.redoStack[sessionID] = stack[:len(stack)-1]
+	if cache := e.FileState(sessionID); cache != nil {
+		now := time.Now().UTC()
+		for _, c := range top.changes {
+			if c.After.Exists {
+				modTime := now
+				if info, statErr := root.Lstat(c.Path); statErr == nil {
+					modTime = info.ModTime()
+				}
+				cache.RecordWrite(c.Path, c.After.Data, modTime)
+			} else {
+				cache.RecordDelete(c.Path)
+			}
+		}
+	}
+	return len(top.changes), nil
 }
 
 // PreviewRewind inspects the workspace and snapshots without modifying disk or

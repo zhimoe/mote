@@ -85,7 +85,7 @@ func TestAutoModeAsksDestructiveCommandsAndDeniesCatastrophic(t *testing.T) {
 	}
 }
 
-func TestSensitivePathsRequireApprovalInEveryMode(t *testing.T) {
+func TestSensitivePathsRequireApprovalInAutoAndAllowInYolo(t *testing.T) {
 	ws := t.TempDir()
 	pol := NewPolicyEngine(ws, config.PermissionsConfig{Mode: "auto"})
 	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
@@ -94,12 +94,16 @@ func TestSensitivePathsRequireApprovalInEveryMode(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, ".env.example"), []byte("EXAMPLE=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"auto", "yolo"} {
-		pol.SetMode(mode)
-		for _, path := range []string{".env", ".env.local", "id_rsa", "certs/.netrc"} {
-			if d, reason := pol.Evaluate("s1", "write_file", protocol.RiskWrite, map[string]any{"path": path, "content": "x"}); d != DecisionAsk {
-				t.Errorf("%s expected ask for sensitive path %q, got %s (%s)", mode, path, d, reason)
-			}
+	pol.SetMode("auto")
+	for _, path := range []string{".env", ".env.local", "id_rsa", "certs/.netrc"} {
+		if d, reason := pol.Evaluate("s1", "write_file", protocol.RiskWrite, map[string]any{"path": path, "content": "x"}); d != DecisionAsk {
+			t.Errorf("auto expected ask for sensitive path %q, got %s (%s)", path, d, reason)
+		}
+	}
+	pol.SetMode("yolo")
+	for _, path := range []string{".env", ".env.local", "id_rsa", "certs/.netrc"} {
+		if d, reason := pol.Evaluate("s1", "write_file", protocol.RiskWrite, map[string]any{"path": path, "content": "x"}); d != DecisionAllow {
+			t.Errorf("yolo expected allow for sensitive path %q, got %s (%s)", path, d, reason)
 		}
 	}
 	pol.SetMode("auto")
@@ -111,7 +115,7 @@ func TestSensitivePathsRequireApprovalInEveryMode(t *testing.T) {
 	}
 }
 
-func TestCredentialCommandsRequireApprovalInEveryMode(t *testing.T) {
+func TestCredentialCommandsRequireApprovalInAutoAndAllowInYolo(t *testing.T) {
 	pol := NewPolicyEngine(t.TempDir(), config.PermissionsConfig{Mode: "auto"})
 	credential := []string{
 		"cat ~/.ssh/id_rsa",
@@ -121,18 +125,22 @@ func TestCredentialCommandsRequireApprovalInEveryMode(t *testing.T) {
 		"cat auth.json",
 		"cat ~/.config/mote/credentials.json",
 	}
-	for _, mode := range []string{"auto", "yolo"} {
-		pol.SetMode(mode)
-		for _, cmd := range credential {
-			if d, reason := pol.Evaluate("s1", "run_command", protocol.RiskExec, map[string]any{"command": cmd}); d != DecisionAsk {
-				t.Errorf("%s expected ask for credential command %q, got %s (%s)", mode, cmd, d, reason)
-			}
+	pol.SetMode("auto")
+	for _, cmd := range credential {
+		if d, reason := pol.Evaluate("s1", "run_command", protocol.RiskExec, map[string]any{"command": cmd}); d != DecisionAsk {
+			t.Errorf("auto expected ask for credential command %q, got %s (%s)", cmd, d, reason)
 		}
 	}
-	// Session grants must not bypass sensitive credential checks.
+	// Session grants must not bypass sensitive credential checks in auto mode.
 	pol.GrantSession("s1", "run_command", map[string]any{"command": "cat auth.json"})
 	if d, _ := pol.Evaluate("s1", "run_command", protocol.RiskExec, map[string]any{"command": "cat auth.json"}); d != DecisionAsk {
 		t.Fatalf("session grant bypassed credential check: %s", d)
+	}
+	pol.SetMode("yolo")
+	for _, cmd := range credential {
+		if d, reason := pol.Evaluate("s1", "run_command", protocol.RiskExec, map[string]any{"command": cmd}); d != DecisionAllow {
+			t.Errorf("yolo expected allow for credential command %q, got %s (%s)", cmd, d, reason)
+		}
 	}
 }
 
@@ -214,25 +222,34 @@ func TestAutoModeWriteStdin(t *testing.T) {
 		t.Fatalf("auto expected destructive write_stdin ask, got %s (%s)", d, reason)
 	}
 	pol.SetMode("yolo")
-	if d, _ := pol.Evaluate("s1", "write_stdin", protocol.RiskExec, map[string]any{"text": "git reset --hard\n"}); d != DecisionAllow {
-		t.Fatalf("yolo expected destructive write_stdin allow, got %s", d)
+	if d, reason := pol.Evaluate("s1", "write_stdin", protocol.RiskExec, map[string]any{"text": "git reset --hard\n"}); d != DecisionAllow {
+		t.Fatalf("yolo expected destructive write_stdin allow, got %s (%s)", d, reason)
 	}
-	if d, _ := pol.Evaluate("s1", "write_stdin", protocol.RiskExec, map[string]any{"text": "cat auth.json\n"}); d != DecisionAsk {
-		t.Fatalf("yolo expected sensitive write_stdin ask, got %s", d)
+	if d, reason := pol.Evaluate("s1", "write_stdin", protocol.RiskExec, map[string]any{"text": "cat auth.json\n"}); d != DecisionAllow {
+		t.Fatalf("yolo expected sensitive write_stdin allow, got %s (%s)", d, reason)
 	}
 }
 
 func TestBrowserConfirmationAndGrants(t *testing.T) {
 	pol := NewPolicyEngine(t.TempDir(), config.PermissionsConfig{Mode: "auto"})
-	for _, mode := range []string{"auto", "yolo"} {
-		pol.SetMode(mode)
-		for _, action := range []string{"eval", "download"} {
-			args := map[string]any{"action": action, "ref": "@e1", "value": "x"}
-			if d, _ := pol.Evaluate("s1", "browser", protocol.RiskExec, args); d != DecisionAsk {
-				t.Errorf("%s expected browser %s ask, got %s", mode, action, d)
-			}
+	for _, action := range []string{"eval", "download"} {
+		args := map[string]any{"action": action, "ref": "@e1", "value": "x"}
+		if d, _ := pol.Evaluate("s1", "browser", protocol.RiskExec, args); d != DecisionAsk {
+			t.Errorf("auto expected browser %s ask, got %s", action, d)
 		}
 	}
+	pol.GrantSession("s1", "browser", map[string]any{"action": "open", "url": "https://example.com/app"})
+	if d, _ := pol.Evaluate("s1", "browser", protocol.RiskExec, map[string]any{"action": "eval", "value": "document.cookie", "url": "https://example.com/app"}); d != DecisionAsk {
+		t.Fatalf("browser origin grant bypassed eval confirmation: %s", d)
+	}
+	pol.SetMode("yolo")
+	for _, action := range []string{"eval", "download"} {
+		args := map[string]any{"action": action, "ref": "@e1", "value": "x"}
+		if d, _ := pol.Evaluate("s1", "browser", protocol.RiskExec, args); d != DecisionAllow {
+			t.Errorf("yolo expected browser %s allow, got %s", action, d)
+		}
+	}
+	pol.SetMode("auto")
 	args := map[string]any{"action": "eval", "value": "1+1"}
 	pol.GrantSession("s1", "browser", args)
 	if d, _ := pol.Evaluate("s1", "browser", protocol.RiskExec, args); d != DecisionAllow {
@@ -245,5 +262,20 @@ func TestBrowserConfirmationAndGrants(t *testing.T) {
 	}
 	if d, _ := pol.Evaluate("s1", "browser", protocol.RiskExec, map[string]any{"action": "download", "ref": "@e1"}); d != DecisionAsk {
 		t.Fatalf("browser eval grant must not waive download confirmation, got %s", d)
+	}
+
+	urlPol := NewPolicyEngine(t.TempDir(), config.PermissionsConfig{
+		Mode: "auto",
+		Deny: []string{"web_fetch(evil.example)"},
+		Ask:  []string{"web_fetch(https://good.example)"},
+	})
+	if d, _ := urlPol.Evaluate("s1", "web_fetch", protocol.RiskRead, map[string]any{"url": "https://good.example/docs"}); d != DecisionAsk {
+		t.Fatalf("expected ask on good.example, got %s", d)
+	}
+	if d, _ := urlPol.Evaluate("s1", "web_fetch", protocol.RiskRead, map[string]any{"url": "https://other.test/?ref=https://good.example"}); d != DecisionAllow {
+		t.Fatalf("URL query substring must not falsely trigger host rule, got %s", d)
+	}
+	if d, _ := urlPol.Evaluate("s1", "web_fetch", protocol.RiskRead, map[string]any{"urls": []string{"https://ok.test", "https://api.evil.example/v1"}}); d != DecisionDeny {
+		t.Fatalf("expected multi-URL deny match on subdomain of evil.example, got %s", d)
 	}
 }

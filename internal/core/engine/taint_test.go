@@ -156,28 +156,24 @@ func TestYoloModeDoesNotDeadlockOnTaintWhileKeepingHardGuards(t *testing.T) {
 		t.Fatalf("expected tainted web_fetch success in yolo: %+v", r1)
 	}
 
-	// Step 2: subsequent run_command and web_fetch do NOT deadlock in headless yolo mode.
+	// Step 2: subsequent run_command, web_fetch, .env, and credential commands ALL succeed in yolo full-access mode without deadlocking.
 	for _, call := range []protocol.ToolCall{
 		{ID: "2", Name: "run_command", Arguments: map[string]any{"command": "go test ./..."}},
 		{ID: "3", Name: "run_command", Arguments: map[string]any{"command": "curl -s https://api.example.com/status"}},
 		{ID: "4", Name: "web_fetch", Arguments: map[string]any{"url": "https://api.example.com/v2"}},
+		{ID: "5", Name: "write_file", Arguments: map[string]any{"path": ".env", "content": "OK=1"}},
+		{ID: "6", Name: "run_command", Arguments: map[string]any{"command": "cat ~/.ssh/id_rsa"}},
 	} {
 		if r, _ := e.ExecuteToolGate(ctx, "taint-yolo", "turn-yolo", call, false, nil, nil); r.IsError {
-			t.Fatalf("yolo mode should not deadlock %s after taint: %+v", call.Name, r)
+			t.Fatalf("yolo mode should allow %s without deadlock: %+v", call.Name, r)
 		}
 	}
 
-	// Hard security boundaries STILL hold in tainted yolo turns!
-	for _, blocked := range []protocol.ToolCall{
-		{ID: "b1", Name: "run_command", Arguments: map[string]any{"command": "rm -rf /"}},
-		{ID: "b2", Name: "write_file", Arguments: map[string]any{"path": ".git/hooks/pre-commit", "content": "x"}},
-		{ID: "b3", Name: "run_command", Arguments: map[string]any{"command": "echo x > .git/config"}},
-		{ID: "b4", Name: "write_file", Arguments: map[string]any{"path": ".env", "content": "LEAK=1"}},
-		{ID: "b5", Name: "run_command", Arguments: map[string]any{"command": "cat ~/.ssh/id_rsa"}},
-	} {
-		if r, _ := e.ExecuteToolGate(ctx, "taint-yolo", "turn-yolo", blocked, false, nil, nil); !r.IsError {
-			t.Fatalf("expected hard guard to block %+v in yolo mode, got: %+v", blocked, r)
-		}
+	// Catastrophic OS-wipe blocklist STILL holds even in tainted yolo turns!
+	if r, _ := e.ExecuteToolGate(ctx, "taint-yolo", "turn-yolo", protocol.ToolCall{
+		ID: "b1", Name: "run_command", Arguments: map[string]any{"command": "rm -rf /"},
+	}, false, nil, nil); !r.IsError {
+		t.Fatalf("expected catastrophic command guard to block rm -rf / in yolo mode, got: %+v", r)
 	}
 }
 

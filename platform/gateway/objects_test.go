@@ -62,6 +62,22 @@ func TestLocalObjectStoreAndTempSpool(t *testing.T) {
 	if err := obj.Delete(context.Background(), "missing/key"); err != nil {
 		t.Fatal(err)
 	}
+
+	spoolDir := t.TempDir()
+	path, size, digest, err := WriteTempSpool(spoolDir, strings.NewReader("spooled"), 10)
+	if err != nil || size != 7 || digest != hashBytes([]byte("spooled")) {
+		t.Fatalf("spool = %q %d %q %v", path, size, digest, err)
+	}
+	if runtimeMode(t, dir) == 0o700 {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("spool file = %v err=%v", info, err)
+		}
+	}
+	_ = os.Remove(path)
+	if _, _, _, err := WriteTempSpool(spoolDir, strings.NewReader(strings.Repeat("x", 12)), 10); !errors.Is(err, ErrObjectTooLarge) {
+		t.Fatalf("oversized spool error = %v", err)
+	}
+
 	if runtimeMode(t, dir) != 0o700 {
 		t.Skip("directory permissions not enforced on this platform")
 	}
@@ -73,19 +89,6 @@ func TestLocalObjectStoreAndTempSpool(t *testing.T) {
 		}
 	}
 	_ = filepath.Separator
-
-	spoolDir := t.TempDir()
-	path, size, digest, err := WriteTempSpool(spoolDir, strings.NewReader("spooled"), 10)
-	if err != nil || size != 7 || digest != hashBytes([]byte("spooled")) {
-		t.Fatalf("spool = %q %d %q %v", path, size, digest, err)
-	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("spool file = %v err=%v", info, err)
-	}
-	_ = os.Remove(path)
-	if _, _, _, err := WriteTempSpool(spoolDir, strings.NewReader(strings.Repeat("x", 12)), 10); !errors.Is(err, ErrObjectTooLarge) {
-		t.Fatalf("oversized spool error = %v", err)
-	}
 }
 
 func runtimeMode(t *testing.T, dir string) os.FileMode {

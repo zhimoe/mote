@@ -117,14 +117,16 @@ func (p *PolicyEngine) GrantSession(sessionID, toolName string, args map[string]
 		}
 	}
 	if toolName == "browser" {
-		if origin, ok := BrowserOrigin(args); ok {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			if p.sessionGrants[sessionID] == nil {
-				p.sessionGrants[sessionID] = make(map[string]bool)
+		if action, _ := args["action"].(string); strings.TrimSpace(action) == "open" {
+			if origin, ok := BrowserOrigin(args); ok {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if p.sessionGrants[sessionID] == nil {
+					p.sessionGrants[sessionID] = make(map[string]bool)
+				}
+				p.sessionGrants[sessionID]["browser:origin:"+origin] = true
+				return
 			}
-			p.sessionGrants[sessionID]["browser:origin:"+origin] = true
-			return
 		}
 	}
 	key := grantKey(toolName, args)
@@ -166,10 +168,10 @@ func (p *PolicyEngine) hasSessionGrant(sessionID, toolName string, args map[stri
 		}
 	}
 	if toolName == "browser" {
-		if origin, ok := BrowserOrigin(args); ok {
-			return grants["browser:origin:"+origin]
-		}
 		if action, _ := args["action"].(string); strings.TrimSpace(action) == "open" {
+			if origin, ok := BrowserOrigin(args); ok {
+				return grants["browser:origin:"+origin]
+			}
 			return false
 		}
 	}
@@ -177,15 +179,13 @@ func (p *PolicyEngine) hasSessionGrant(sessionID, toolName string, args map[stri
 }
 
 func grantKey(name string, args map[string]any) string {
-	// Scope non-navigation browser session grants per action (e.g. eval, click)
-	// while URL-bearing navigation grants are scoped by canonical origin above.
+	// Scope non-navigation browser session grants per action (e.g. eval, click,
+	// download) while action=="open" navigation grants are scoped by canonical origin above.
 	if name == "browser" {
-		if _, hasURL := BrowserOrigin(args); !hasURL {
-			if action, ok := args["action"].(string); ok {
-				action = strings.TrimSpace(action)
-				if action != "" && action != "open" {
-					return "browser:action:" + action
-				}
+		if action, ok := args["action"].(string); ok {
+			action = strings.TrimSpace(action)
+			if action != "" && action != "open" {
+				return "browser:action:" + action
 			}
 		}
 	}
@@ -349,32 +349,35 @@ func (p *PolicyEngine) EvaluateModeDetailed(mode, sessionID, toolName, riskLevel
 	shellCmd := shellCommandArg(toolName, args)
 	shell := isShellTool(toolName)
 
-	// 1. Protected paths on write/exec tools across all affected path args.
-	if riskLevel == protocol.RiskWrite || riskLevel == protocol.RiskExec {
-		for _, target := range extractPathArgs(args) {
-			if p.isProtectedGitPath(target) {
-				return DecisionDeny, "target path is protected: Git metadata (" + target + ")", provenance("protected_path", "builtin:git_metadata", target)
-			}
-			if p.isProtectedPath(target) {
-				return DecisionDeny, "target path is protected: " + target, provenance("protected_path", "", target)
+	// 1. Protected paths and Git metadata boundary (enforced in auto and plan modes;
+	// yolo mode grants full unrestricted access like Claude --dangerously-skip-permissions).
+	if mode != "yolo" {
+		if riskLevel == protocol.RiskWrite || riskLevel == protocol.RiskExec {
+			for _, target := range extractPathArgs(args) {
+				if p.isProtectedGitPath(target) {
+					return DecisionDeny, "target path is protected: Git metadata (" + target + ")", provenance("protected_path", "builtin:git_metadata", target)
+				}
+				if p.isProtectedPath(target) {
+					return DecisionDeny, "target path is protected: " + target, provenance("protected_path", "", target)
+				}
 			}
 		}
-	}
-	if shell && shellCmd != "" {
-		if why, matched := classifyProtectedGitCommand(shellCmd); matched {
-			return DecisionDeny, why, provenance("protected_path", "builtin:git_metadata", why)
+		if shell && shellCmd != "" {
+			if why, matched := classifyProtectedGitCommand(shellCmd); matched {
+				return DecisionDeny, why, provenance("protected_path", "builtin:git_metadata", why)
+			}
 		}
 	}
 
-	// 2. Catastrophic shell commands are denied in every mode.
+	// 2. Catastrophic OS-destroying shell commands are denied in every mode.
 	if shell && shellCmd != "" {
 		if bad, matched := isDangerousShellCommand(shellCmd); matched {
 			return DecisionDeny, "command matches dangerous blocklist: " + bad, provenance("dangerous_command", bad, "")
 		}
 	}
 
-	// 3. Explicit deny rules always win.
-	if rule, ok := p.matchAnyRule(p.denyRules, toolName, args); ok {
+	// 3. Explicit user-configured deny rules always win.
+	if rule, ok := p.matchAnyRule(p.denyRules, toolName, args, false); ok {
 		return DecisionDeny, "matched deny rule: " + rule, provenance("deny_rule", rule, "")
 	}
 
@@ -383,13 +386,17 @@ func (p *PolicyEngine) EvaluateModeDetailed(mode, sessionID, toolName, riskLevel
 		return DecisionDeny, "plan mode blocks mutating/exec tools", provenance("plan_boundary", "", mode)
 	}
 
-	// 5. Explicit ask rules.
-	if rule, ok := p.matchAnyRule(p.askRules, toolName, args); ok {
+	// 5. Explicit user-configured ask rules apply even in yolo mode.
+	if rule, ok := p.matchAnyRule(p.askRules, toolName, args, false); ok {
 		return DecisionAsk, "matched ask rule: " + rule, provenance("ask_rule", rule, "")
 	}
 
-	// 6. Sensitive paths and credential-access commands require approval in every
-	// mode, including yolo. Session grants do not bypass these checks.
+	// 6. Yolo mode grants full unrestricted access.
+	if mode == "yolo" {
+		return DecisionAllow, "yolo mode", provenance("mode_default", "", "yolo")
+	}
+
+	// 7. Sensitive paths and credential-access commands require approval in auto mode.
 	if riskLevel == protocol.RiskWrite || riskLevel == protocol.RiskExec {
 		for _, target := range extractPathArgs(args) {
 			if sensitive, why := p.isSensitivePath(target); sensitive {
@@ -403,16 +410,15 @@ func (p *PolicyEngine) EvaluateModeDetailed(mode, sessionID, toolName, riskLevel
 		}
 	}
 
-	// 7. Destructive shell commands (git reset --hard, force-push, ...) require
-	// approval in auto and are not waived by allow rules. Yolo skips them,
-	// matching its permissive shell contract.
-	if shell && mode != "yolo" && !p.hasSessionGrant(sessionID, toolName, args) {
+	// 8. Destructive shell commands (git reset --hard, force-push, ...) require
+	// approval in auto and are not waived by allow rules.
+	if shell && !p.hasSessionGrant(sessionID, toolName, args) {
 		if why, destructive := classifyDestructiveCommand(shellCmd); destructive {
 			return DecisionAsk, "destructive command: " + why, provenance("destructive_command", "", why)
 		}
 	}
 
-	// 8. Browser eval and downloads always require confirmation (unless granted).
+	// 9. Browser eval and downloads require confirmation in auto mode (unless granted).
 	if toolName == "browser" && !p.hasSessionGrant(sessionID, toolName, args) {
 		switch args["action"] {
 		case "eval":
@@ -422,15 +428,13 @@ func (p *PolicyEngine) EvaluateModeDetailed(mode, sessionID, toolName, riskLevel
 		}
 	}
 
-	// 9. Explicit allow rules.
-	if rule, ok := p.matchAnyRule(p.allowRules, toolName, args); ok {
+	// 10. Explicit allow rules.
+	if rule, ok := p.matchAnyRule(p.allowRules, toolName, args, true); ok {
 		return DecisionAllow, "matched allow rule: " + rule, provenance("allow_rule", rule, "")
 	}
 
-	// 10. Mode-based evaluation.
+	// 11. Mode-based evaluation.
 	switch mode {
-	case "yolo":
-		return DecisionAllow, "yolo mode", provenance("mode_default", "", "yolo")
 	case "plan":
 		if IsReadOnlyAllowed(riskLevel) {
 			return DecisionAllow, "plan mode allows read tools", provenance("mode_default", "", "plan")

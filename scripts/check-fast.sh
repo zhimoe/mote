@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 files=$(git ls-files -z -- '*.go' | xargs -0 gofmt -l)
 if [[ -n "$files" ]]; then printf '%s\n' "$files"; exit 1; fi
 go mod tidy -diff
+go vet ./...
 go test -count=1 ./internal/architecture
 go test ./internal/protocol ./internal/config
 route_test=TestDocumentedRoutesRequireAuth

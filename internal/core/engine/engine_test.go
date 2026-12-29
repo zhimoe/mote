@@ -30,6 +30,7 @@ func newTestEngineWithSQLite(t *testing.T, ws string) (*Engine, store.Store) {
 	t.Cleanup(func() { _ = st.Close() })
 	cfg := config.Default()
 	cfg.Workspace = ws
+	cfg.DataDir = t.TempDir()
 	eng := New(Dependencies{
 		Config:   cfg,
 		Store:    st,

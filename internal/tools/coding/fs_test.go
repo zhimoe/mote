@@ -536,3 +536,50 @@ func TestSpilledToolOutputReadableViaReadFileAndGrep(t *testing.T) {
 		t.Fatal("read_file must only allow <DataDir>/tool-output, not sibling files in DataDir")
 	}
 }
+
+func TestEditFileSmartQuoteAndTrailingSpaceFallback(t *testing.T) {
+	ws := t.TempDir()
+	target := filepath.Join(ws, "quotes.txt")
+	if err := os.WriteFile(target, []byte("msg := \u201chello\u201d   \ncomment := \"it\u2019s fine\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := tools.NewRegistry()
+	RegisterFilesystem(reg, Options{Workspace: ws})
+	ef, _ := reg.Get("edit_file")
+
+	// Unambiguous smart-quote + trailing-whitespace target succeeds and preserves curly quotes outside replacement.
+	if _, err := ef.Execute(t.Context(), map[string]any{
+		"path":        "quotes.txt",
+		"target":      "msg := \"hello\"\ncomment := \"it's fine\"",
+		"replacement": "msg := \"updated\"\ncomment := \"it's fine\"",
+	}); err != nil {
+		t.Fatalf("expected unambiguous smart-quote/trailing-space fallback to succeed, got %v", err)
+	}
+	after, err := os.ReadFile(target)
+	if err != nil || !strings.Contains(string(after), "msg := \"updated\"") {
+		t.Fatalf("unexpected content after fuzzy edit: %q err=%v", after, err)
+	}
+
+	// Ambiguous smart-quote match (two lines normalize to the same ASCII quotes) must fail closed.
+	ambig := filepath.Join(ws, "ambig.txt")
+	if err := os.WriteFile(ambig, []byte("say(\u201chi\u201d)\nsay(\"hi\")\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ef.Execute(t.Context(), map[string]any{
+		"path":        "ambig.txt",
+		"target":      "say(\"hi\")",
+		"replacement": "say(\"bye\")",
+	}); err != nil {
+		t.Fatalf("expected exact match on line 2 to succeed, got %v", err)
+	}
+	if err := os.WriteFile(ambig, []byte("say(\u201chi\u201d)  \nsay(\u201chi\u201d)\t\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ef.Execute(t.Context(), map[string]any{
+		"path":        "ambig.txt",
+		"target":      "say(\"hi\")",
+		"replacement": "say(\"bye\")",
+	}); err == nil {
+		t.Fatal("expected ambiguous fuzzy match to fail closed")
+	}
+}

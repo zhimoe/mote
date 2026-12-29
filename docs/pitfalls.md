@@ -6,14 +6,14 @@
 
 ## 1. 安全、污点与 OS 沙箱
 
-- **`.git` 元数据是全模式硬拒绝边界**：即使在 `yolo` 或 `plan` 模式下，直接写工具（含符号链接、worktree `.git` 指针文件）和 Shell 写入（重定向、`tee`、`sed -i`、`perl -pi`、`cp/mv/rm`、修改配置的 `git config`、解释器写入、`sh -c` 嵌套）指向 `.git` 都必须直接拒绝且不进入审批；OS 沙箱在 `workspace-write` 下同时把 `.git/config`、`.git/config.worktree`、`.git/hooks` 设只读并保护 `~/.gitconfig` / `~/.config/git`。只读查询（`git status`、`git config --list` 等）放行。
+- **`.git` 元数据在 `auto` 与 `plan` 下是硬拒绝边界**：在默认的 `auto` 与只读 `plan` 模式下，直接写工具（含符号链接、worktree `.git` 指针文件）和 Shell 写入（重定向、`tee`、`sed -i`、`perl -pi`、`cp/mv/rm`、修改配置的 `git config`、解释器写入、`sh -c` 嵌套）指向 `.git` 都必须直接拒绝且不进入审批；OS 沙箱在 `workspace-write` 下同时把 `.git/config`、`.git/config.worktree`、`.git/hooks`（在 Linux `bwrap` 中即使初始不存在也以只读 tmpfs 占位防新建）设只读并保护 `~/.gitconfig` / `~/.config/git`。只读查询（`git status`、`git config --list` 等）放行。
 - **macOS Seatbelt 的四个隐坑**：
   1. 系统 `/tmp` 在 macOS 沙箱下**不可写**，临时文件与 `GOCACHE` 必须落在按工作区哈希隔离的 `runtime/cache/ws/<hash>/{tmp,go-build}`（防止跨工作区构建缓存投毒）。
   2. `HOME` 为符号链接时若未先 `EvalSymlinks`，凭据目录保护可能被绕过。
   3. 不能在 Seatbelt 受限子进程内直接派生桌面 Chrome（Unix socket 路径长度超限 + Seatbelt 拦截）；`scripts/test-chrome.sh` 需用短路径 `HOME` 且 Chrome 独立启动，客户端在 Seatbelt 内通过 CDP 连接。
   4. `workspace-write` 允许 `/dev/ptmx` 与 `/dev/ttys[0-9]+` 写入以支持交互式 PTY 工具，意味着沙箱内进程理论上可向宿主机其他用户 TTY 写入 ANSI/OSC 序列；`read-only` 模式严禁放开 `/dev/ptmx`。代理环境变量含内嵌凭据（`http://user:pass@proxy`）时默认过滤不透传给子进程。
 - **Linux `bwrap` 与容器**：宿主机/镜像装了 `bwrap` 不等于可用，Docker 默认 seccomp / 非特权容器常拒绝创建 user namespace；验收必须在目标环境跑 `MOTE_REQUIRE_NATIVE=1 go test -count=1 -v ./internal/sandbox`。`sandbox.require=true` 且后端不可用时必须拒绝受保护命令；`no_network=true` 必须有真实后端。
-- **Windows 明确不做原生 OS 沙箱（非目标）**：原生 Windows 上报 `backend=none`，走应用层策略与审批，`no_network=true` 直接拒绝；Job Object 只负责进程树清理，不是文件/网络沙箱。
+- **Windows 明确不做原生 OS 沙箱（非目标）**：原生 Windows 上报 `backend=none`，走应用层策略与审批，`no_network=true` 直接拒绝；`sandbox.require=true` 在原生 Windows 上豁免硬阻断（仅记录非原生降级），Job Object 只负责进程树清理，不是文件/网络沙箱。
 - **`permissions.allow_private_net` 默认 `false`**：拦截回环、RFC1918 私网与 `169.254.169.254` 元数据地址（`browser` 连接自身托管的本机 CDP 端口除外）。序列化配置时必须显式保留 `false`，**绝不允许单次工具参数覆盖宿主私网授权**。
 - **外网域名规则与重定向**：`web.allowed_domains` / `denied_domains` 必须在初始请求、DNS 拨号前和每次重定向时校验，并拒绝 URL 内嵌凭据；`browser` 仅配 `denied_domains` 时只校验 `open` 初始 URL，配置 `allowed_domains` 才会向 `agent-browser` 传 `--allowed-domains`。
 - **污点（Taint）审批精细规则**：
@@ -22,7 +22,7 @@
   - `web_search` 与 `browser` 只读观察动作（`snapshot`/`get_text`/`diff`/`tabs`/`console`/`network`/`screenshot`）**免重复弹窗**，但输出仍包裹 `<untrusted-data>`（并转义内部闭合标签）且**维持轮次污点标记**。
   - 显式 `ReadOnlyHint=true` 且 `require_confirmation: false` 的 MCP 工具不追加 taint 审批，但同样维持污点包裹。
   - 用户/配置目录和受信任工作区的技能资源（`read_skill_resource`）不标记污点，但后续执行脚本仍走 Shell 策略与沙箱。
-- **敏感操作不可被 `yolo` 绕过**：写 `.env`/凭据、访问凭据的命令、`browser eval/download`、保护路径、显式 `ask`/`deny` 在 `yolo` 下仍然生效；其中 `ask_rule`/`sensitive_path`/`sensitive_command` 亦不可被会话持续授权绕过（`browser eval/download` 允许按会话/动作显式授权）。
+- **`yolo` 完全宿主访问模式（`--yolo` / `--dangerously-skip-permissions`）**：`auto` 与 `plan` 严格保留敏感路径（`.env`/凭据）、访问凭据命令、`browser eval/download`、保护路径与工作区边界（其中 `ask_rule`/`sensitive_path`/`sensitive_command` 在 `auto` 下不可被会话持续授权绕过，且 `browser:origin:<origin>` 仅豁免同源 `open`，绝不顺带豁免 `eval`/`download`）。而在显式开启 `yolo` 模式时，对齐 Claude Code `bypassPermissions`：免除上述全部审批、默认绕过 OS 沙箱（除非显式配置 `sandbox.no_network=true`）、透传宿主完整环境变量并放开工作区外路径读写（`<data_dir>/tool-output` 只读溢出目录除外），**仅保留毁灭性系统抹除黑名单（如 `rm -rf /`、`mkfs.`）与用户显式配置的 `deny`/`ask` 规则**。
 - **流式脱敏熔断**：文本流与思考流分别缓冲疑似凭据片段，待判定内容超过 `16 KiB` 时停止该通道输出，防止长秘钥绕过缓冲。
 
 ---
@@ -38,7 +38,7 @@
   3. `overflow_compact_halved_retry`：压缩输入本身超限时按折半字符预算重试压缩。
   - 压缩摘要失败**绝不能静默回退到本地截断摘要**，连续达到 `compact_max_failures`（默认 3）必须熔断报错。
 - **Prompt KV Cache 稳定性**：System 提示拆为稳定前缀（身份、生成式 `<tools>`/`<tool_rules>`、`system_prompt_file`）与动态块（`<runtime_environment>`、`<project_instructions>`、`<personal_memory>`、`<skills>`）；内置工具稳定排序在前，插件/MCP 与按需激活的 deferred 工具追加在后；Anthropic 在稳定前缀末尾放置缓存断点。不要把易变运行时状态、时间戳或非确定性 map 遍历顺序塞进稳定前缀。
-- **`FileStateCache` 同步陷阱**：引擎强制对已有文件先读后改并检测外部并发修改；`Rewind` 与 `ApplyReviewed` 修改磁盘后**必须同步更新或删除 `FileStateCache` 条目**，否则后续合法编辑会误报外部修改冲突。
+- **`FileStateCache` 同步陷阱**：引擎强制对已有文件先读后改并检测外部并发修改；`Rewind`（含 `/undo`、`/redo`）、`ApplyReviewed` 以及 `after_tool` 命令钩子（如自动格式化器）修改磁盘后**必须同步更新或删除 `FileStateCache` 条目**，否则后续合法编辑会误报外部修改冲突。
 - **`/goal` 抗压缩漂移**：`contextCheckpoint` 必须通过 `GoalLedgerSummary` 回调把活跃目标与验收命令重注为 `[Active Goal Ledger]`，否则跨轮压缩后模型会遗忘长期目标或提前宣布完成。
 - **Unicode Token 估算**：禁止退回“字节数 / 4”，中文 CJK 与图片会严重低估；保持按字符类别加权 + 图片固定预算 + 上次实际 `input_tokens` 有界校准。
 - **仅活动注册表含 `tool_search` 时生成检索说明**：自定义工具过滤（如会话禁用列表或 subagent 白名单）必须始终作用于最终下发给模型的 Schema，防止 `tool_search` 绕过权限激活禁用工具。

@@ -586,17 +586,18 @@ func (m *MemoryStore) PopFollowUp(_ context.Context, sid string) (protocol.Queue
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	list := m.followUps[sid]
-	for idx, item := range list {
-		if slices.ContainsFunc(m.runs[sid], func(r protocol.TurnRun) bool {
-			return r.TurnID == item.ID && r.Status == protocol.TurnRunQueued
-		}) {
-			continue
-		}
-		m.followUps[sid] = slices.Delete(list, idx, idx+1)
-		m.revisions[sid]++
-		return item, true, nil
+	if len(list) == 0 {
+		return protocol.QueuedPrompt{}, false, nil
 	}
-	return protocol.QueuedPrompt{}, false, nil
+	head := list[0]
+	if slices.ContainsFunc(m.runs[sid], func(r protocol.TurnRun) bool {
+		return r.TurnID == head.ID && r.Status == protocol.TurnRunQueued
+	}) {
+		return protocol.QueuedPrompt{}, false, nil
+	}
+	m.followUps[sid] = slices.Delete(list, 0, 1)
+	m.revisions[sid]++
+	return head, true, nil
 }
 
 func (m *MemoryStore) RemoveFollowUp(_ context.Context, sid, id string) (bool, error) {

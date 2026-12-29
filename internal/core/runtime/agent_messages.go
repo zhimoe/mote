@@ -154,6 +154,9 @@ func (r *Runtime) WaitAgent(ctx context.Context, parent, id string, timeout time
 	if result.Status == "completed" && strings.TrimSpace(result.Report) == "" {
 		result.Status = "interrupted"
 	}
+	if result.Status != "running" && r.engine != nil {
+		r.engine.ClearNotification(parent, id)
+	}
 	return result, nil
 }
 

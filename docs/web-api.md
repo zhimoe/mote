@@ -115,7 +115,7 @@ curl -fsS -H "$auth" "$api/sessions/$sid/state"
 
 ## 6. 探针、指标与请求关联
 
-- **探针（免认证、无正文）**：`GET /healthz`（进程存活）、`GET /readyz`（未关闭、引擎就绪、SQLite 可连、工作区可读写临时文件、所有 `required=true` MCP 可列工具，未就绪 503）。
+- **探针（免认证）**：`GET /healthz`（无正文进程存活）、`GET /health`（JSON `{"status":"ok","version":...}` 存活摘要）、`GET /readyz`（无正文就绪探针：未关闭、引擎就绪、SQLite 可连、工作区可读写临时文件、所有 `required=true` MCP 可列工具，未就绪 503）。
 - **指标（仅配置令牌时注册，需 Bearer）**：`GET /metrics`，暴露 `mote_active_turns`、`mote_audit_failures_total`、`mote_queue_depth`、`mote_llm_request_duration_seconds`、`mote_llm_tokens_total`、`mote_tool_calls_total`。
 - **请求关联**：透传合法 `X-Request-ID`（1–128 字符，命中脱敏规则则重生）到响应头与 stderr JSON 轮次日志（`request_id`/`session_id`/`turn_id`）。
 
@@ -158,7 +158,7 @@ curl -fsS -H "$auth" "$api/sessions/$sid/state"
 | `GET /api/v1/sessions/{id}/goal` | 获取最近一次目标状态。进程中断的 SQLite 检查点标为 interrupted，不自动重放。 |
 | `GET /api/v1/sessions/{id}/goal/recovery` | 只读核对最近目标检查点与当前工作区现场（HEAD 变更、未提交文件、剩余预算与外部副作用提示），不自动重放。 |
 | `POST /api/v1/sessions/{id}/goal/stop` | 取消目标并返回 stopped。 |
-| `POST /api/v1/sessions/{id}/schedules` | SQLite 模式下创建任务。给出 prompt 和 RFC3339 格式的 at，或用 watch 指定工作区相对文件路径。可选 every_sec 为 60 到 31536000。 |
+| `POST /api/v1/sessions/{id}/schedules` | SQLite 模式下创建任务（每会话上限 64 项，超限返回 400）。给出 prompt 和 RFC3339 格式的 at，或用 watch 指定工作区相对文件路径。可选 every_sec 为 60 到 31536000。 |
 | `GET /api/v1/sessions/{id}/schedules` | 按下一次检查时间列出最多 256 项。 |
 | `DELETE /api/v1/sessions/{id}/schedules/{task}` | 删除未来触发，已入队的轮次单独取消。 |
 

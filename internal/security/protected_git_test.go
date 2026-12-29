@@ -64,9 +64,17 @@ func TestProtectedGitMetadataDeniedInEveryMode(t *testing.T) {
 		"find .git -exec cat {} + -exec rm {} +",
 		"find .git -exec sh -c 'echo x > .git/config' ;",
 		"find .git -exec sort -o .git/config {} +",
+		"find . -maxdepth 0 -fprintf .git/config x",
+		"find . -maxdepth 0 -fprint .git/hooks/pre-commit",
+		"find .git -exec rg --pre ./pwn user {} +",
+		"command -p git config user.name Eval",
+		"command -p tee .git/config < /dev/null",
+		"time -p git config user.name Eval",
+		"env -S \"rm -f .git/config\"",
+		"exec -a safe git config user.name Eval",
 	}
 
-	for _, mode := range []string{"auto", "yolo"} {
+	for _, mode := range []string{"auto", "plan"} {
 		pol.SetMode(mode)
 		for _, tc := range writeCases {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
@@ -84,16 +92,22 @@ func TestProtectedGitMetadataDeniedInEveryMode(t *testing.T) {
 				}
 			})
 		}
-		// write_stdin runs through the same shell boundary.
+		// write_stdin runs through the same shell boundary in auto/plan.
 		if d, reason := pol.Evaluate("s1", "write_stdin", protocol.RiskExec, map[string]any{"text": "printf x >> .git/config\n"}); d != DecisionDeny {
 			t.Fatalf("%s expected write_stdin deny, got %s (%s)", mode, d, reason)
 		}
 	}
-	// Session grants must not bypass the Git metadata boundary.
+	// Session grants must not bypass the Git metadata boundary in auto mode.
+	pol.SetMode("auto")
 	args := map[string]any{"command": "printf x >> .git/config"}
 	pol.GrantSession("s1", "run_command", args)
-	if d, _ := pol.Evaluate("s1", "run_command", protocol.RiskExec, args); d != DecisionDeny {
+	if d, _ := pol.Evaluate("s1", "run_command", args["command"].(string)[:0]+protocol.RiskExec, args); d != DecisionDeny {
 		t.Fatalf("session grant bypassed Git metadata boundary: %s", d)
+	}
+	// Yolo mode allows full unrestricted access (like Claude --dangerously-skip-permissions).
+	pol.SetMode("yolo")
+	if d, _ := pol.Evaluate("s1", "run_command", protocol.RiskExec, map[string]any{"command": "git config user.name Eval"}); d != DecisionAllow {
+		t.Fatalf("expected git config allowed in yolo mode, got %s", d)
 	}
 }
 

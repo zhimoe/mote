@@ -106,8 +106,20 @@ func (r *Runtime) newAgentTree(ctx context.Context) (*agentTree, error) {
 		}
 		return nil, err
 	}
-	coding.RegisterFilesystem(t.registry, coding.Options{Workspace: t.dir, Journal: t.journal})
-	coding.RegisterSearch(t.registry, t.dir)
+	canReadTreeFile := func(ctx context.Context, path string) bool {
+		if !tools.Allowed(ctx, "read_file") {
+			return false
+		}
+		if tools.FullAccess(ctx) {
+			dec, _ := r.Policy.EvaluateMode("yolo", sessionIDFromCtx(ctx), "read_file", protocol.RiskRead, map[string]any{"path": path}, false)
+			return dec == security.DecisionAllow
+		}
+		dec, _ := r.Policy.Evaluate(sessionIDFromCtx(ctx), "read_file", protocol.RiskRead, map[string]any{"path": path})
+		return dec == security.DecisionAllow && !security.IsSensitiveWorkspacePath(t.dir, path)
+	}
+	treeOpts := coding.Options{Workspace: t.dir, Journal: t.journal, AllowRead: canReadTreeFile}
+	coding.RegisterFilesystem(t.registry, treeOpts)
+	coding.RegisterSearchWithOptions(t.registry, treeOpts)
 	for _, name := range []string{"ask_parent", "update_plan"} {
 		if tool, ok := r.Registry.Get(name); ok {
 			t.registry.MustRegister(tool)

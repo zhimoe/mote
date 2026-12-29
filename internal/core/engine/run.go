@@ -16,6 +16,7 @@ import (
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/llm"
 	"github.com/zhimoe/mote/internal/protocol"
+	"github.com/zhimoe/mote/internal/security"
 	"github.com/zhimoe/mote/internal/store"
 	"github.com/zhimoe/mote/internal/tools"
 )
@@ -58,8 +59,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	choice := ModelChoice{Provider: e.provider, Name: e.providerName, Model: e.model}
 	if c, ok := e.sessions[in.SessionID]; ok {
 		choice = c
-	}
-	if parent := CurrentTurn(ctx); parent != nil {
+	} else if parent := CurrentTurn(ctx); parent != nil {
 		choice = parent.ModelChoice
 	}
 	choice.Model = cmp.Or(in.Model, choice.Model)
@@ -298,6 +298,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	if err := e.store.AppendMessage(turnCtx, e.redactMessageForStore(userMsg)); err != nil {
 		return e.finishTurn(turnCtx, trace, send, err)
 	}
+	e.clearRedoStack(sess.ID)
 	headID := userMsg.ID
 
 	buildSystemForStep := func() string {
@@ -313,6 +314,9 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		}
 		if block := runtimePromptBlock(provName, model, state.Mode, e.cfg.Sandbox.Mode, in.ReadOnly); block != "" {
 			dynamicParts = append(dynamicParts, block)
+		}
+		if bgList := e.drainNotifications(sess.ID); len(bgList) > 0 {
+			dynamicParts = append(dynamicParts, "<background_notifications>\n"+strings.Join(bgList, "\n")+"\n</background_notifications>")
 		}
 		if schema != nil {
 			dynamicParts = append(dynamicParts, "Return only valid JSON matching this schema in the final answer:\n"+in.OutputSchema)
@@ -350,6 +354,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 	var previousInput int
 	tokenScale := 1.0
 	continuations := 0
+	stopHookContinuations := 0
 	boostApplied := false
 	requestMaxTokensBoost := 0
 	maxContinuations := e.cfg.Agent.MaxOutputContinuations
@@ -486,6 +491,7 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			Model:           model,
 			System:          sysPrompt,
 			SystemStable:    stablePrompt,
+			PromptCacheKey:  sess.ID,
 			StableToolCount: len(stableSpecs),
 			Messages:        msgs,
 			Tools:           specs,
@@ -498,6 +504,8 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 			req.Temperature = prof.Temperature
 			req.ReasoningEffort = prof.ReasoningEffort
 			req.ThinkingBudget = prof.ThinkingBudget
+		} else if choice.ThinkingLevel != "" && choice.ThinkingLevel != "off" {
+			req.ReasoningEffort = choice.ThinkingLevel
 		}
 
 		text, thinking := e.redactor.Stream(), e.redactor.Stream()
@@ -509,6 +517,11 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 		}
 		requestStart := time.Now()
 		resp, err := state.budget.stream(turnCtx, prov, req, func(d llm.Delta) {
+			if d.ResetThinking {
+				thinking = e.redactor.Stream()
+				partialThinking.Reset()
+				return
+			}
 			if trace.TimeToFirstTokenMS == 0 && (d.Text != "" || d.Thinking != "") {
 				trace.TimeToFirstTokenMS = max(time.Since(started).Milliseconds(), 1)
 			}
@@ -757,9 +770,48 @@ func (e *Engine) RunTurn(ctx context.Context, in TurnInput, emit func(protocol.E
 				return e.finishTurn(turnCtx, trace, send, errors.New("subagent returned an empty report"))
 			}
 			if !state.Exhausted() && turnCtx.Err() == nil && (maxTurns == 0 || step < maxTurns) {
-				if pending, pErr := e.PendingSteers(turnCtx, sess.ID); pErr == nil && len(pending) > 0 {
+				pending, pErr := e.PendingSteers(turnCtx, sess.ID)
+				if pErr != nil {
+					e.logPersistenceFailure("pending_steers", sess.ID, trace.TurnID, pErr)
+				} else if len(pending) > 0 {
 					recordTransition(step, "steer_continue", "pending steer message queued", false)
 					continue
+				}
+				if e.plugins != nil && sess.AgentProfile == "" && !in.ReadOnly && stopHookContinuations < 3 {
+					stopPayload := map[string]any{
+						"session_id":  sess.ID,
+						"turn_id":     turnID,
+						"stop_reason": rawStop,
+						"step":        step,
+					}
+					var shouldCont bool
+					var stopReason string
+					if dh, ok := e.plugins.(DetailedHooks); ok {
+						blocked, cont, reason, _, _ := dh.RunHooksDetailed(turnCtx, "stop", stopPayload)
+						shouldCont = blocked || cont
+						stopReason = reason
+					} else {
+						shouldCont, stopReason = e.plugins.RunHooks(turnCtx, "stop", stopPayload)
+					}
+					if shouldCont {
+						stopHookContinuations++
+						prompt := cmp.Or(strings.TrimSpace(stopReason), "Complete any remaining verification required by stop hook before finishing.")
+						sm := protocol.Message{
+							ID:        uuid.New().String(),
+							ParentID:  headID,
+							SessionID: sess.ID,
+							Role:      protocol.RoleUser,
+							Content:   "[Stop Hook] " + prompt,
+							Kind:      "steer",
+							CreatedAt: time.Now().UTC(),
+						}
+						if err := e.store.AppendMessage(turnCtx, sm); err != nil {
+							return e.finishTurn(turnCtx, trace, send, err)
+						}
+						headID = sm.ID
+						recordTransition(step, "stop_hook_continue", prompt, true)
+						continue
+					}
 				}
 			}
 			trace.StopReason, err = protocol.ParseStopReason(rawStop)
@@ -956,6 +1008,7 @@ func (e *Engine) finishTurn(ctx context.Context, trace protocol.TurnTrace, send 
 			t.Error, _ = e.redactor.RedactString(t.Error)
 		}
 	}
+	trace.Error = security.TruncateAuditDetail(trace.Error)
 	persisted := true
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()

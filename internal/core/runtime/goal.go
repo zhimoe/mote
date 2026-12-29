@@ -646,7 +646,16 @@ func traceHadMutation(trace protocol.TurnTrace) bool {
 			continue
 		}
 		switch t.ToolName {
-		case "write_file", "edit_file", "apply_patch", "delete_file", "move_file", "git_commit", "spawn_agent":
+		case "write_file", "edit_file", "apply_patch", "delete_file", "move_file", "git_commit", "merge_agent":
+			return true
+		case "spawn_agent":
+			prof, _ := t.Args["profile"].(string)
+			prof = strings.ToLower(strings.TrimSpace(prof))
+			iso, _ := t.Args["isolation"].(string)
+			bg, _ := t.Args["background"].(bool)
+			if bg || strings.EqualFold(strings.TrimSpace(iso), "worktree") || prof == "explore" || prof == "reviewer" {
+				continue
+			}
 			return true
 		case "project_check":
 			if act, _ := t.Args["action"].(string); act == "format" {

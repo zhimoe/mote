@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,6 +68,7 @@ type bgJob struct {
 
 // ShellManager tracks background shell jobs with bounded output and finished-job retention.
 type ShellManager struct {
+	OnJobExit      func(sessionID, jobID, command, status string)
 	background     sync.WaitGroup
 	closed         bool
 	second         time.Duration
@@ -161,26 +163,49 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 			if strings.TrimSpace(command) == "" {
 				return "", fmt.Errorf("command is required")
 			}
-			rel, err := ws.Relative(workspace, stringArg(args, "cwd"))
-			if err != nil {
-				return "", err
+			rawCwd := strings.TrimSpace(stringArg(args, "cwd"))
+			fullAccess := tools.FullAccess(ctx)
+			runSB := sb
+			if fullAccess && (sb == nil || !sb.Cfg.NoNetwork) {
+				runSB = nil
 			}
+			var cwd, logicalCwd string
 			root, err := filepath.EvalSymlinks(workspace)
 			if err != nil {
 				return "", err
 			}
-			cwd, err := filepath.EvalSymlinks(filepath.Join(root, rel))
-			if err != nil {
-				return "", err
+			rel, relErr := ws.Relative(workspace, rawCwd)
+			if relErr == nil {
+				cwd, err = filepath.EvalSymlinks(filepath.Join(root, rel))
+				if err != nil {
+					return "", err
+				}
+				if !fullAccess {
+					if _, err = ws.Relative(root, cwd); err != nil {
+						return "", err
+					}
+				}
+				logicalCwd = resolveLogicalShellCwd(workspace, root, rel, cwd, runSB)
+			} else if fullAccess && rawCwd != "" {
+				target := rawCwd
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(workspace, target)
+				}
+				cwd, err = filepath.EvalSymlinks(target)
+				if err != nil {
+					return "", err
+				}
+				info, statErr := os.Stat(cwd)
+				if statErr != nil {
+					return "", statErr
+				}
+				if !info.IsDir() {
+					return "", fmt.Errorf("cwd %q is not a directory", rawCwd)
+				}
+				logicalCwd = filepath.Clean(target)
+			} else {
+				return "", relErr
 			}
-			if _, err = ws.Relative(root, cwd); err != nil {
-				return "", err
-			}
-			// Preserve the logical PWD (e.g., /tmp/... instead of /private/tmp/...)
-			// when it refers to the exact verified physical cwd (os.SameFile + EvalSymlinks)
-			// and the sandbox does not remap the workspace mount (bwrap). cmd.Dir always
-			// remains the verified physical cwd so path-isolation invariants stay intact.
-			logicalCwd := resolveLogicalShellCwd(workspace, root, rel, cwd, sb)
 			if sb != nil {
 				waitCtx, waitCancel := context.WithTimeout(ctx, 90*time.Second)
 				sb.WaitRuntimeEnv(waitCtx)
@@ -204,10 +229,13 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 				} else {
 					bgCtx, cancel = context.WithCancel(context.Background())
 				}
-				cmd, err := buildShellCommand(bgCtx, sb, command)
+				cmd, err := buildShellCommand(bgCtx, runSB, command)
 				if err != nil {
 					cancel()
 					return "", err
+				}
+				if runSB == nil && sb != nil {
+					cmd.Env = sb.HostEnv()
 				}
 				cmd.Dir = cwd
 				if logicalCwd != "" {
@@ -242,8 +270,13 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 				if mgr.closed {
 					mgr.mu.Unlock()
 					cancel()
-					_ = cmd.Wait()
+					if killErr := proc.KillGroup(cmd); killErr != nil {
+						slog.Debug("kill background command on closed manager", "error", killErr)
+					}
 					closeTerminal()
+					if waitErr := cmd.Wait(); waitErr != nil {
+						slog.Debug("wait background command on closed manager", "error", waitErr)
+					}
 					proc.ReleaseGroup(cmd)
 					return "", errors.New("shell manager closed")
 				}
@@ -263,8 +296,19 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 					job.finishedAt = time.Now().UTC()
 					job.mu.Unlock()
 					mgr.mu.Lock()
+					closedNow := mgr.closed
+					onExit := mgr.OnJobExit
 					mgr.pruneCompletedLocked()
 					mgr.mu.Unlock()
+					if !closedNow && onExit != nil && job.owner != "" {
+						status := "exited (0)"
+						if timedOut {
+							status = "timed_out"
+						} else if err != nil {
+							status = fmt.Sprintf("exited (%v)", err)
+						}
+						onExit(job.owner, job.id, job.command, status)
+					}
 				})
 				mgr.mu.Unlock()
 				reg.Activate(ctx, "bash_output", "kill_shell", "write_stdin")
@@ -278,9 +322,12 @@ func RegisterShell(reg *tools.Registry, workspace string, sb *sandbox.Sandbox, m
 			timeout := time.Duration(timeoutSec) * mgr.second
 			runCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			cmd, err := buildShellCommand(runCtx, sb, command)
+			cmd, err := buildShellCommand(runCtx, runSB, command)
 			if err != nil {
 				return "", err
+			}
+			if runSB == nil && sb != nil {
+				cmd.Env = sb.HostEnv()
 			}
 			cmd.Dir = cwd
 			if logicalCwd != "" {

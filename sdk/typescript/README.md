@@ -66,11 +66,13 @@ for await (const event of client.streamEvents(session.id, { lastEventId: 0 })) {
 }
 ```
 
-The client covers every `mote serve` endpoint: `capabilities`, `models`,
-`doctor`, `audit`, `reload`, `switchModel`/`setMode`/`setEffort`, session CRUD,
-messages/traces/state, queue inspect/edit/withdraw/clear (`updateQueueItem`),
+The client covers the core `mote serve` session, runtime, file, goal, and
+schedule endpoints: `capabilities`, `models`, `doctor`, `audit`, `reload`,
+`switchModel`/`setMode`/`setEffort`, session CRUD & `searchSessions`,
+messages/traces/state/usage, queue inspect/edit/withdraw/clear (`updateQueueItem`),
 `retry`, `followup`, `steer`/`cancel`, changes/diff/rewind preview/fork/compact/export,
-subagents, and uploads/artifacts/downloads (`run()` handles interactions for you).
+subagents, autonomous goals (`startGoal`/`goalStatus`/`stopGoal`), schedules,
+and uploads/artifacts/downloads (`run()` handles interactions for you).
 Events keep `queue_update.promoted_id` and `turn_start.user_message_id` for
 promoting queued items and deduplicating optimistic messages.
 

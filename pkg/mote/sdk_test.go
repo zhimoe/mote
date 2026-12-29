@@ -115,6 +115,9 @@ func TestExportedAPINoUnnameableInternalTypes(t *testing.T) {
 // TestExternalModuleUsage verifies that a separate Go module importing ONLY github.com/zhimoe/mote/pkg/mote
 // can implement Provider, register a custom Tool, and run a complete turn.
 func TestExternalModuleUsage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping external module build in -short mode")
+	}
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)

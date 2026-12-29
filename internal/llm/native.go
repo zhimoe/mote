@@ -64,6 +64,9 @@ func responsePayload(r Request) object {
 		}
 	}
 	b := object{"model": r.Model, "instructions": r.System, "input": input, "stream": true, "store": false, "include": []string{"reasoning.encrypted_content"}}
+	if r.PromptCacheKey != "" {
+		b["prompt_cache_key"] = r.PromptCacheKey
+	}
 	if r.MaxTokens > 0 {
 		b["max_output_tokens"] = r.MaxTokens
 	}
@@ -196,7 +199,7 @@ func (p *nativeProvider) Stream(ctx context.Context, r Request, emit func(Delta)
 		endpoint = cmp.Or(base, "https://api.openai.com/v1") + "/responses"
 		payload = responsePayload(r)
 	}
-	body, err := json.Marshal(payload)
+	body, err := json.Marshal(payload, json.Deterministic(true))
 	if err != nil {
 		return Response{}, err
 	}

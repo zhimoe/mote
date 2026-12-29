@@ -30,7 +30,10 @@ func (e *Engine) buildContextMessages(ctx context.Context, sessionID, headID str
 	}
 	branch = slices.DeleteFunc(branch, func(m protocol.Message) bool { return m.Kind == "local_init" })
 	if rs, ok := e.store.(store.ContextReplacementStore); ok {
-		if items, rErr := rs.ListContextReplacements(ctx, sessionID); rErr == nil && len(items) > 0 {
+		items, rErr := rs.ListContextReplacements(ctx, sessionID)
+		if rErr != nil {
+			e.logPersistenceFailure("list_context_replacements", sessionID, "", rErr)
+		} else if len(items) > 0 {
 			replacements := make(map[string]store.ContextReplacement, len(items))
 			for _, item := range items {
 				replacements[item.MessageID] = item

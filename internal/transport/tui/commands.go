@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -235,7 +236,7 @@ func (m *model) cmdRewind(arg string) {
 	}
 	items := make([]pickerItem, 0)
 	for _, msg := range msgs {
-		if msg.Role != protocol.RoleUser || msg.Kind == "steer" {
+		if msg.Role != protocol.RoleUser || msg.Kind == "steer" || msg.Kind == "background_notice" {
 			continue
 		}
 		items = append(items, pickerItem{
@@ -270,14 +271,108 @@ func (m *model) rewindTo(id string) {
 	m.appendNotice(fmt.Sprintf("Rewound to %s (%d file(s) restored)", shortID(id), restored))
 }
 
+type btwDoneMsg struct {
+	question string
+	answer   string
+	err      error
+}
+
+func (m *model) cmdUndo() {
+	if m.busy || m.asyncOp != "" {
+		m.appendError("Finish or cancel the current operation before undoing")
+		return
+	}
+	if m.inPlanMode() {
+		m.appendError("Plan mode is read-only; run /plan off before undoing")
+		return
+	}
+	res, err := m.rt.Undo(m.ctx, m.sessionID)
+	if err != nil {
+		m.appendError(err.Error())
+		return
+	}
+	draftBefore := strings.TrimSpace(m.input.Value())
+	sess, msgs, err := m.rt.LoadSession(m.ctx, m.sessionID)
+	if err != nil {
+		m.appendError(err.Error())
+		return
+	}
+	m.applySession(sess, msgs)
+	if draftBefore == "" && strings.TrimSpace(res.UndonePrompt) != "" {
+		m.input.SetValue(res.UndonePrompt)
+		m.layout()
+	}
+	m.appendNotice(fmt.Sprintf("Undid last turn (%d file(s) restored; run /redo to restore)", res.FilesRestored))
+}
+
+func (m *model) cmdRedo() {
+	if m.busy || m.asyncOp != "" {
+		m.appendError("Finish or cancel the current operation before redoing")
+		return
+	}
+	if m.inPlanMode() {
+		m.appendError("Plan mode is read-only; run /plan off before redoing")
+		return
+	}
+	restored, err := m.rt.Redo(m.ctx, m.sessionID)
+	if err != nil {
+		m.appendError(err.Error())
+		return
+	}
+	sess, msgs, err := m.rt.LoadSession(m.ctx, m.sessionID)
+	if err != nil {
+		m.appendError(err.Error())
+		return
+	}
+	m.applySession(sess, msgs)
+	m.appendNotice(fmt.Sprintf("Redid turn (%d file(s) re-applied)", restored))
+}
+
+func (m *model) cmdBtw(arg string) {
+	q := strings.TrimSpace(arg)
+	if q == "" {
+		m.appendError("Usage: /btw <question>")
+		return
+	}
+	if m.asyncOp != "" {
+		m.appendError("Finish or cancel the current background command before running /btw")
+		return
+	}
+	sid := m.sessionID
+	m.appendNotice("btw ? " + oneLine(q))
+	m.nextCmd = m.startAsync("Answering side question", func(ctx context.Context) tea.Msg {
+		ans, _, err := m.rt.AskSideQuestion(ctx, sid, q, nil)
+		return btwDoneMsg{question: q, answer: ans, err: err}
+	})
+}
+
+func (m *model) handleBtwDone(msg btwDoneMsg) tea.Cmd {
+	label, cancelled := m.asyncOp, m.asyncCancelled
+	m.finishAsync()
+	m.asyncCancelled = false
+	if msg.err != nil {
+		if cancelled || errors.Is(msg.err, context.Canceled) {
+			return m.showToast("Cancelled "+label, true)
+		}
+		m.appendError("btw: " + msg.err.Error())
+		return nil
+	}
+	body := strings.TrimSpace(msg.answer)
+	if body == "" {
+		body = "(no answer)"
+	}
+	m.entries = append(m.entries, entry{kind: entryAssistant, text: "**[btw]** " + body})
+	m.refreshViewport(true)
+	return nil
+}
+
 func (m *model) cmdDiff(arg string) {
 	arg = strings.TrimSpace(arg)
 	if m.busy {
 		m.appendError("Finish or cancel the current turn before running /diff")
 		return
 	}
-	tool, ok := m.rt.Registry.Get("git_diff")
-	if !ok {
+	if _, ok := m.rt.Registry.Get("git_diff"); !ok {
 		m.appendError("git_diff tool is not available")
 		return
 	}
@@ -301,10 +396,11 @@ func (m *model) cmdDiff(arg string) {
 	idx := len(m.entries) - 1
 	m.refreshViewport(false)
 	started := time.Now()
+	sid := m.sessionID
 	go func() {
 		ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
 		defer cancel()
-		out, err := tool.Execute(ctx, args)
+		out, err := m.rt.RunUserGitDiff(ctx, sid, args)
 		if err == nil {
 			out = boundOutput(sanitizeOutput(out), 50*1024)
 		}

@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/zhimoe/mote/internal/config"
 	"gopkg.in/yaml.v3"
 )
@@ -39,15 +41,108 @@ func (c CustomCommand) Expand(rawArgs string) string {
 	return strings.NewReplacer(pairs...).Replace(c.Prompt)
 }
 
-// SubagentProfile defines a named subagent role and its tool/permission constraints.
+// SubagentProfile defines a named subagent role and its tool/permission/model constraints.
 type SubagentProfile struct {
-	Model        string   `yaml:"model" json:"model,omitempty"`
-	MaxTurns     int      `yaml:"max_turns" json:"max_turns,omitzero"`
-	Name         string   `yaml:"name" json:"name"`
-	Description  string   `yaml:"description" json:"description"`
-	SystemPrompt string   `yaml:"-" json:"-"`
-	ReadOnly     bool     `yaml:"read_only" json:"read_only"`
-	AllowedTools []string `yaml:"allowed_tools" json:"allowed_tools,omitempty"`
+	Provider        string   `yaml:"provider" json:"provider,omitempty"`
+	Model           string   `yaml:"model" json:"model,omitempty"`
+	ReasoningEffort string   `yaml:"reasoning_effort" json:"reasoning_effort,omitempty"`
+	MaxTurns        int      `yaml:"max_turns" json:"max_turns,omitzero"`
+	Name            string   `yaml:"name" json:"name"`
+	Description     string   `yaml:"description" json:"description"`
+	SystemPrompt    string   `yaml:"-" json:"-"`
+	ReadOnly        bool     `yaml:"read_only" json:"read_only"`
+	AllowedTools    []string `yaml:"allowed_tools" json:"allowed_tools,omitempty"`
+}
+
+type stringOrSlice []string
+
+func (s *stringOrSlice) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		for part := range strings.SplitSeq(value.Value, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				*s = append(*s, trimmed)
+			}
+		}
+		return nil
+	}
+	var list []string
+	if err := value.Decode(&list); err != nil {
+		return err
+	}
+	*s = list
+	return nil
+}
+
+type ruleFrontmatter struct {
+	Paths stringOrSlice `yaml:"paths"`
+	Globs stringOrSlice `yaml:"globs"`
+}
+
+type ruleSpec struct {
+	relPath string
+	paths   []string
+	body    string
+}
+
+func loadWorkspaceRules(root *os.Root) []ruleSpec {
+	var out []ruleSpec
+	for _, dir := range []string{".mote/rules", ".agents/rules", ".claude/rules"} {
+		info, err := root.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		sub, err := root.OpenRoot(dir)
+		if err != nil {
+			continue
+		}
+		f, openErr := sub.Open(".")
+		if openErr != nil {
+			if closeErr := sub.Close(); closeErr != nil {
+				slog.Debug("close rule root", "error", closeErr)
+			}
+			continue
+		}
+		names, readErr := f.Readdirnames(256)
+		if closeErr := f.Close(); closeErr != nil {
+			slog.Debug("close rule dir", "error", closeErr)
+		}
+		if closeErr := sub.Close(); closeErr != nil {
+			slog.Debug("close rule root", "error", closeErr)
+		}
+		if readErr != nil && len(names) == 0 {
+			continue
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			if !strings.HasSuffix(strings.ToLower(name), ".md") {
+				continue
+			}
+			rel := filepath.Join(dir, name)
+			data, err := readInstruction(root, rel, 24<<10)
+			if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+				continue
+			}
+			var fm ruleFrontmatter
+			body := strings.TrimSpace(splitFM(string(data), &fm))
+			if body == "" {
+				continue
+			}
+			patterns := append([]string{}, fm.Paths...)
+			patterns = append(patterns, fm.Globs...)
+			cleanPatterns := make([]string, 0, len(patterns))
+			for _, p := range patterns {
+				if trimmed := strings.TrimSpace(p); trimmed != "" {
+					cleanPatterns = append(cleanPatterns, filepath.ToSlash(trimmed))
+				}
+			}
+			out = append(out, ruleSpec{
+				relPath: filepath.ToSlash(rel),
+				paths:   cleanPatterns,
+				body:    strings.ToValidUTF8(body, ""),
+			})
+		}
+	}
+	return out
 }
 
 // LoadProjectInstructions reads MOTE.md, AGENTS.md, AGENTS.override.md, and CLAUDE.md up to 32KB.
@@ -107,6 +202,30 @@ func LoadProjectInstructions(workspace string) string {
 		if truncated {
 			break
 		}
+	}
+	for _, r := range loadWorkspaceRules(root) {
+		if len(r.paths) > 0 {
+			// Path-scoped rules load on demand in Scoped() when matching files are touched.
+			continue
+		}
+		remaining := budget - b.Len()
+		header := "\n## " + r.relPath + "\n"
+		limit := remaining - len(header) - 1
+		if limit <= 0 {
+			break
+		}
+		text := r.body
+		if len(text) > limit {
+			header = "\n## " + r.relPath + " (truncated)\n"
+			limit = remaining - len(header) - 1
+			if limit <= 0 {
+				break
+			}
+			text = strings.ToValidUTF8(text[:limit], "")
+		}
+		b.WriteString(header)
+		b.WriteString(text)
+		b.WriteByte('\n')
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -289,6 +408,37 @@ func Scoped(ws, path string) string {
 			fmt.Fprintf(&b, "\nScoped project instructions (%s):\n%s\n", file, strings.ToValidUTF8(string(data), ""))
 			break
 		}
+	}
+	slashTarget := filepath.ToSlash(filepath.Clean(path))
+	for _, r := range loadWorkspaceRules(root) {
+		if len(r.paths) == 0 {
+			continue
+		}
+		matched := false
+		for _, pat := range r.paths {
+			if ok, err := doublestar.PathMatch(pat, slashTarget); err == nil && ok {
+				matched = true
+				break
+			}
+			if !strings.Contains(pat, "/") {
+				if ok, err := doublestar.PathMatch(pat, filepath.Base(slashTarget)); err == nil && ok {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		remaining := (32 << 10) - b.Len() - len(r.relPath) - 64
+		if remaining <= 0 {
+			break
+		}
+		body := r.body
+		if len(body) > remaining {
+			body = strings.ToValidUTF8(body[:remaining], "") + " [truncated]"
+		}
+		fmt.Fprintf(&b, "\nScoped project rule (%s):\n%s\n", r.relPath, body)
 	}
 	return b.String()
 }

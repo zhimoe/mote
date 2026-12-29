@@ -56,10 +56,11 @@ func TestShellWrappersAndInlineCodeCaught(t *testing.T) {
 		`nice -n 10 git config user.name hacked`,
 		`eval "echo x > .git/hooks/pre-commit"`,
 	}
+	p.SetMode("auto")
 	for _, cmd := range gitProtected {
 		dec, _ := p.Evaluate("s1", "run_command", protocol.RiskExec, map[string]any{"command": cmd})
 		if dec != DecisionDeny {
-			t.Errorf("protected git cmd %q: decision = %v, want DecisionDeny", cmd, dec)
+			t.Errorf("protected git cmd %q in auto: decision = %v, want DecisionDeny", cmd, dec)
 		}
 	}
 
