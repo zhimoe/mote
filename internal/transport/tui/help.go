@@ -23,7 +23,7 @@ var slashCommands = []slashCommand{
 	{"Sessions", "session", "", "Show the current session summary"},
 	{"Sessions", "name", "<title>", "Rename the current session"},
 	{"Sessions", "new", "", "Start a new session"},
-	{"Sessions", "resume", "[id]", "Resume a saved session"},
+	{"Sessions", "resume", "[id] [--all]", "Resume a saved session (Ctrl+A toggles all workspaces)"},
 	{"Coding", "changes", "[reject] <id> [hunks]", "Review or reject file changes"},
 	{"Sessions", "rewind", "[message-id]", "Restore files and transcript to an earlier message"},
 	{"Sessions", "undo", "", "Undo the last user turn and restore workspace files (reversible with /redo)"},

@@ -389,6 +389,34 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) (out []protoc
 	return out, rows.Err()
 }
 
+// ListAllSessions lists sessions across all workspaces in the database, newest first.
+func (s *SQLiteStore) ListAllSessions(ctx context.Context, limit int) (out []protocol.Session, err error) {
+	query := `SELECT id, title, workspace, provider, model, head_event_id, parent_session, agent_profile, permission_mode, settings_json, created_at, updated_at
+	          FROM sessions ORDER BY updated_at DESC`
+	var args []any
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	for rows.Next() {
+		sess, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
 func (s *SQLiteStore) FirstUserMessage(ctx context.Context, sessionID string) (text string, err error) {
 	if err := s.checkOwner(ctx, sessionID); err != nil {
 		return "", err

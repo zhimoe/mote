@@ -281,6 +281,36 @@ func (r *Runtime) ListSessionsFiltered(ctx context.Context, limit int, includeSu
 	return out, nil
 }
 
+// ListAllSessionsFiltered lists sessions across all workspaces, optionally excluding spawned subagents.
+func (r *Runtime) ListAllSessionsFiltered(ctx context.Context, limit int, includeSubagents bool) ([]protocol.Session, error) {
+	type allSessionsLister interface {
+		ListAllSessions(ctx context.Context, limit int) ([]protocol.Session, error)
+	}
+	var (
+		all []protocol.Session
+		err error
+	)
+	if lister, ok := r.Store.(allSessionsLister); ok {
+		all, err = lister.ListAllSessions(ctx, 0)
+	} else {
+		all, err = r.Store.ListSessions(ctx, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]protocol.Session, 0, len(all))
+	for _, s := range all {
+		if !includeSubagents && strings.TrimSpace(s.AgentProfile) != "" {
+			continue
+		}
+		out = append(out, s)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 // ExportSession renders a redacted session transcript in markdown or json format.
 func (r *Runtime) ExportSession(ctx context.Context, sessionID, format string) (string, error) {
 	sess, err := r.Store.GetSession(ctx, sessionID)

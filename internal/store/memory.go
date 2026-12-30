@@ -92,6 +92,10 @@ func (m *MemoryStore) ListSessions(_ context.Context, limit int) ([]protocol.Ses
 	return out, nil
 }
 
+func (m *MemoryStore) ListAllSessions(ctx context.Context, limit int) ([]protocol.Session, error) {
+	return m.ListSessions(ctx, limit)
+}
+
 func (m *MemoryStore) FirstUserMessage(_ context.Context, sessionID string) (string, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

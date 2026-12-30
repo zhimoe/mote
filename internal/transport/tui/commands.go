@@ -165,25 +165,30 @@ func (m *model) cmdNew() {
 	m.appendNotice("Started new session " + shortID(sess.ID))
 }
 
-func (m *model) cmdResume(arg string) {
-	if m.busy || m.asyncOp != "" {
-		m.appendError("Finish or cancel the current operation before resuming another session")
-		return
+func shellQuotePath(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
+func (m *model) buildResumePickerItems(allWorkspaces bool) ([]pickerItem, map[string]protocol.Session, error) {
+	var (
+		sessions []protocol.Session
+		err      error
+	)
+	if allWorkspaces {
+		sessions, err = m.rt.ListAllSessionsFiltered(m.ctx, 80, false)
+	} else {
+		sessions, err = m.rt.ListSessionsFiltered(m.ctx, 40, false)
 	}
-	if strings.TrimSpace(arg) != "" {
-		m.loadSessionByID(strings.TrimSpace(arg))
-		return
-	}
-	sessions, err := m.rt.Store.ListSessions(m.ctx, 40)
 	if err != nil {
-		m.appendError(err.Error())
-		return
+		return nil, nil, err
 	}
 	items := make([]pickerItem, 0, len(sessions))
+	byID := make(map[string]protocol.Session, len(sessions))
 	for _, sess := range sessions {
-		if sess.Workspace != m.rt.Config.Workspace {
+		if !allWorkspaces && sess.Workspace != m.rt.Config.Workspace {
 			continue
 		}
+		byID[sess.ID] = sess
 		meta := []string{}
 		if dir := shortenPath(sess.Workspace, 24); dir != "" {
 			meta = append(meta, dir)
@@ -195,15 +200,76 @@ func (m *model) cmdResume(arg string) {
 			value: sess.ID,
 		})
 	}
-	if len(items) == 0 {
+	return items, byID, nil
+}
+
+func (m *model) cmdResume(arg string) {
+	if m.busy || m.asyncOp != "" {
+		m.appendError("Finish or cancel the current operation before resuming another session")
+		return
+	}
+	trimmed := strings.TrimSpace(arg)
+	low := strings.ToLower(trimmed)
+	allWorkspaces := low == "--all" || low == "all"
+	if trimmed != "" && !allWorkspaces {
+		m.loadSessionByID(trimmed)
+		return
+	}
+	items, byID, err := m.buildResumePickerItems(allWorkspaces)
+	if err != nil {
+		m.appendError(err.Error())
+		return
+	}
+	if len(items) == 0 && !allWorkspaces {
+		other, _, otherErr := m.buildResumePickerItems(true)
+		if otherErr == nil && len(other) > 0 {
+			m.appendNotice(fmt.Sprintf("No saved sessions in this workspace (%d in other workspaces · run /resume --all)", len(other)))
+			return
+		}
 		m.appendNotice("No saved sessions in this workspace")
 		return
 	}
-	m.openPicker("Resume session", items, func(item pickerItem) tea.Cmd {
+	if len(items) == 0 {
+		m.appendNotice("No saved sessions found across workspaces")
+		return
+	}
+	applyScope := func(showAll bool) {
+		nextItems, nextByID, listErr := m.buildResumePickerItems(showAll)
+		if listErr != nil || m.picker == nil {
+			return
+		}
+		allWorkspaces = showAll
+		byID = nextByID
+		m.picker.items = nextItems
+		m.picker.index = 0
+		if showAll {
+			m.picker.title = "Resume session (all workspaces)"
+			m.picker.footerHint = "  ↑/↓ select · Ctrl+A current workspace · Enter confirm · Esc cancel"
+		} else {
+			m.picker.title = "Resume session"
+			m.picker.footerHint = "  ↑/↓ select · Ctrl+A all workspaces · Enter confirm · Esc cancel"
+		}
+	}
+	title := "Resume session"
+	footer := "  ↑/↓ select · Ctrl+A all workspaces · Enter confirm · Esc cancel"
+	if allWorkspaces {
+		title = "Resume session (all workspaces)"
+		footer = "  ↑/↓ select · Ctrl+A current workspace · Enter confirm · Esc cancel"
+	}
+	m.openPicker(title, items, func(item pickerItem) tea.Cmd {
 		id, _ := item.value.(string)
+		if sess, ok := byID[id]; ok && sess.Workspace != "" && sess.Workspace != m.rt.Config.Workspace {
+			cmd := fmt.Sprintf("cd %s && mote --session %s", shellQuotePath(sess.Workspace), sess.ID)
+			m.appendNotice("Session belongs to " + sess.Workspace + " · run (copied): " + cmd)
+			return copyNative(cmd)
+		}
 		m.loadSessionByID(id)
 		return nil
 	})
+	m.picker.footerHint = footer
+	m.picker.onToggleAll = func() {
+		applyScope(!allWorkspaces)
+	}
 }
 
 func (m *model) loadSessionByID(id string) {

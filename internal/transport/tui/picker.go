@@ -16,11 +16,13 @@ type pickerItem struct {
 }
 
 type pickerState struct {
-	title    string
-	items    []pickerItem
-	index    int
-	filter   string
-	onSelect func(pickerItem) tea.Cmd
+	title       string
+	items       []pickerItem
+	index       int
+	filter      string
+	footerHint  string
+	onSelect    func(pickerItem) tea.Cmd
+	onToggleAll func()
 }
 
 func (m *model) openPicker(title string, items []pickerItem, onSelect func(pickerItem) tea.Cmd) {
@@ -65,6 +67,11 @@ func (m *model) updatePicker(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "esc", "ctrl+c":
 			m.closePicker()
+			return m, nil
+		case "ctrl+a":
+			if p.onToggleAll != nil {
+				p.onToggleAll()
+			}
 			return m, nil
 		case "enter":
 			items := m.filteredPickerItems()
@@ -203,7 +210,11 @@ func (m *model) pickerView(width, height int) string {
 		lines = append(lines, dimStyle.Render("  no matches"))
 	}
 	lines = append(lines, "")
-	lines = append(lines, dimStyle.Render("  ↑/↓ select · Enter confirm · Esc cancel"))
+	footer := p.footerHint
+	if footer == "" {
+		footer = "  ↑/↓ select · Enter confirm · Esc cancel"
+	}
+	lines = append(lines, dimStyle.Render(footer))
 
 	box := panelStyle.Width(panelWidth).Render(strings.Join(lines, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)

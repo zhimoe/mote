@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	xansi "github.com/charmbracelet/x/ansi"
 
 	"github.com/zhimoe/mote/internal/protocol"
@@ -295,5 +296,73 @@ func TestResumePickerSelectionReplaysHistory(t *testing.T) {
 	plain := xansi.Strip(strings.Join(renderEntries(m.entries, m.contentWidth(), true), "\n"))
 	if !strings.Contains(plain, "replay this history") || !strings.Contains(plain, "history replayed") {
 		t.Fatalf("resumed history not replayed into TUI:\n%s", plain)
+	}
+}
+
+func TestResumeAllWorkspacesAndCtrlAToggle(t *testing.T) {
+	m, rt := newTestModel(t, "fixture-key")
+	ctx := t.Context()
+	now := time.Now().UTC()
+	otherWS := t.TempDir()
+	foreign := protocol.Session{
+		ID:        "sess-foreign-1",
+		Title:     "Foreign workspace session",
+		Workspace: otherWS,
+		Provider:  "deepseek",
+		Model:     "deepseek-flash",
+		CreatedAt: now,
+		UpdatedAt: now.Add(time.Minute),
+	}
+	if err := rt.Store.CreateSession(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default /resume only lists current workspace.
+	m.cmdResume("")
+	if m.picker == nil {
+		t.Fatal("expected resume picker")
+	}
+	for _, it := range m.picker.items {
+		if it.value == foreign.ID {
+			t.Fatal("default /resume must not include foreign workspace session")
+		}
+	}
+
+	// Ctrl+A toggles to all workspaces and reveals foreign session.
+	m.Update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl})
+	if !strings.Contains(m.picker.title, "all workspaces") {
+		t.Fatalf("picker title after Ctrl+A = %q", m.picker.title)
+	}
+	var foreignItem pickerItem
+	for _, it := range m.picker.items {
+		if it.value == foreign.ID {
+			foreignItem = it
+			break
+		}
+	}
+	if foreignItem.value != foreign.ID {
+		t.Fatalf("foreign session not shown after Ctrl+A: %+v", m.picker.items)
+	}
+
+	// Ctrl+A again toggles back to current workspace.
+	m.Update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl})
+	if strings.Contains(m.picker.title, "all workspaces") {
+		t.Fatalf("picker title after second Ctrl+A = %q", m.picker.title)
+	}
+
+	// /resume --all opens directly in all-workspaces mode.
+	m.closePicker()
+	m.cmdResume("--all")
+	if m.picker == nil || !strings.Contains(m.picker.title, "all workspaces") {
+		t.Fatalf("expected /resume --all picker, got %+v", m.picker)
+	}
+	// Selecting a cross-workspace session emits a notice with cd + mote --session command.
+	cmd := m.picker.onSelect(foreignItem)
+	if cmd == nil {
+		t.Fatal("expected clipboard copy command for cross-workspace resume")
+	}
+	last := m.entries[len(m.entries)-1].text
+	if !strings.Contains(last, "mote --session "+foreign.ID) || !strings.Contains(last, otherWS) {
+		t.Fatalf("unexpected cross-workspace resume notice: %q", last)
 	}
 }
