@@ -38,6 +38,14 @@ func (e *Engine) ExecuteToolGate(
 	approvalHook protocol.ApprovalHook,
 	send func(protocol.EventType, map[string]any),
 ) (result protocol.ToolResult, trace protocol.ToolTrace) {
+	requestedName := tc.Name
+	if reg := e.turnRegistry(ctx); tc.Name == "bash" {
+		if _, ok := reg.Get("bash"); !ok {
+			if _, hasRun := reg.Get("run_command"); hasRun {
+				tc.Name = "run_command"
+			}
+		}
+	}
 	if e.plugins != nil {
 		defer func() {
 			event := ""
@@ -65,6 +73,9 @@ func (e *Engine) ExecuteToolGate(
 		}()
 	}
 	defer func() {
+		if requestedName != "" && requestedName != tc.Name {
+			result.Name = requestedName
+		}
 		e.recordAudit(ctx, sessionID, turnID, "tool", tc.Name, string(trace.Status), string(trace.RiskLevel), trace.Error, tc.Arguments)
 	}()
 	start := time.Now()

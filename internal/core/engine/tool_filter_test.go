@@ -111,3 +111,55 @@ func TestCustomToolFilterSchema(t *testing.T) {
 		t.Fatalf("activated blocked schema = %v, want [read]", got)
 	}
 }
+
+func TestBashAliasRoutesThroughRunCommandGate(t *testing.T) {
+	ws := t.TempDir()
+	reg := tools.NewRegistry()
+	var ranCmd string
+	reg.MustRegister(&tools.FuncTool{
+		ToolName: "run_command",
+		Risk:     protocol.RiskExec,
+		ExecuteFn: func(_ context.Context, args map[string]any) (string, error) {
+			ranCmd, _ = args["command"].(string)
+			return "ok:" + ranCmd, nil
+		},
+	})
+	cfg := config.Default()
+	cfg.Workspace = ws
+	eng := New(Dependencies{
+		Config:   cfg,
+		Store:    store.NewMemory(),
+		Registry: reg,
+		Policy:   security.NewPolicyEngine(ws, config.PermissionsConfig{Mode: "yolo"}),
+		Provider: &recordingSchemaProvider{},
+		Model:    "fake-model",
+	})
+
+	res, trace := eng.ExecuteToolGate(t.Context(), "s1", "t1", protocol.ToolCall{
+		ID:        "c1",
+		Name:      "bash",
+		Arguments: map[string]any{"command": "echo hi"},
+	}, false, nil, nil)
+	if res.IsError {
+		t.Fatalf("expected bash alias to succeed, got error: %s", res.Content)
+	}
+	if ranCmd != "echo hi" || res.Content != "ok:echo hi" {
+		t.Fatalf("unexpected execution: ranCmd=%q content=%q", ranCmd, res.Content)
+	}
+	if trace.ToolName != "run_command" {
+		t.Fatalf("trace.ToolName = %q, want run_command", trace.ToolName)
+	}
+	if res.Name != "bash" {
+		t.Fatalf("res.Name = %q, want original requested name bash", res.Name)
+	}
+
+	// Read-only turns must still enforce run_command policy on the bash alias.
+	denied, _ := eng.ExecuteToolGate(t.Context(), "s1", "t2", protocol.ToolCall{
+		ID:        "c2",
+		Name:      "bash",
+		Arguments: map[string]any{"command": "rm -rf /"},
+	}, true, nil, nil)
+	if !denied.IsError {
+		t.Fatalf("expected bash alias to be denied in read-only mode")
+	}
+}

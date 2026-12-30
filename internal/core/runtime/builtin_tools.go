@@ -432,8 +432,8 @@ func (r *Runtime) registerBuiltinTools() {
 	// Defer specialized and low-frequency tools so default turns keep a lean
 	// tool schema. They remain callable via tool_search or context-aware activation.
 	r.Registry.Defer("lsp", "repo_map", "project_check",
-		"apply_patch", "read_image", "bash_output", "kill_shell", "write_stdin",
-		"git_log", "git_commit", "update_plan",
+		"delete_file", "move_file", "apply_patch", "read_image", "bash_output", "kill_shell", "write_stdin",
+		"git_status", "git_diff", "git_log", "git_commit", "update_plan",
 		"browser", "codemode",
 		"ask_question", "memory", "search_sessions", "spawn_agent",
 		"agent_changes", "merge_agent", "list_agents", "wait_agent", "ask_parent", "answer_agent", "send_agent", "cancel_agent",
