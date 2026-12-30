@@ -70,8 +70,8 @@ func TestModelViewFitsAndShowsBanner(t *testing.T) {
 	lines := assertFrameWidth(t, m)
 	plain := xansi.Strip(strings.Join(lines, "\n"))
 	for _, want := range []string{
-		"✦ mote", "v" + version.Version, "Model", "deepseek/deepseek-flash", "Resources", "Shortcuts",
-		"/help · /login", "Ask anything", "fixture-key",
+		"✦ Mote", "v" + version.Version, bannerSlogan, "Workspace", "Model", "deepseek/deepseek-flash", "Runtime", "Shortcuts",
+		"/resume · /model", "Ask anything", "fixture-key",
 	} {
 		if want == "fixture-key" {
 			if strings.Contains(plain, want) {
@@ -95,12 +95,12 @@ func TestBannerShortcutsStayOnOneLine(t *testing.T) {
 		shortcutRows := 0
 		for _, line := range lines {
 			plain := xansi.Strip(line)
-			if strings.Contains(plain, "Shortcuts") {
+			if strings.HasPrefix(strings.TrimSpace(plain), "Shortcuts") {
 				shortcutRows++
 				continue
 			}
 			trimmed := strings.TrimSpace(plain)
-			if strings.HasPrefix(trimmed, "expand") || strings.HasPrefix(trimmed, "Esc stop") {
+			if strings.HasPrefix(trimmed, "Shift+Tab") || strings.HasPrefix(trimmed, "Ctrl+V") {
 				t.Fatalf("width %d: shortcuts wrapped onto a second row: %q", width, trimmed)
 			}
 		}
@@ -109,7 +109,7 @@ func TestBannerShortcutsStayOnOneLine(t *testing.T) {
 		}
 	}
 	plain := xansi.Strip(strings.Join(buildBanner(rt, m.sessionID, 79), "\n"))
-	if !strings.Contains(plain, bannerShortcuts) {
+	if !strings.Contains(plain, bannerShortcutsReady) {
 		t.Fatalf("width 79 did not render the full shortcuts row:\n%s", plain)
 	}
 }
@@ -156,26 +156,29 @@ func TestBannerNoKeyWarning(t *testing.T) {
 	if !strings.Contains(plain, "no key — run /login") {
 		t.Fatalf("missing no-key warning:\n%s", plain)
 	}
+	if !strings.Contains(plain, "/login · /resume") {
+		t.Fatalf("missing /login-first shortcuts when key is absent:\n%s", plain)
+	}
 }
 
 func TestBannerHidesAfterUserMessageAndReturnsOnClear(t *testing.T) {
 	m, _ := newTestModel(t, "fixture-key")
 	before := xansi.Strip(m.View().Content)
-	if !strings.Contains(before, "✦ mote") || !strings.Contains(before, "Shortcuts") {
+	if !strings.Contains(before, "✦ Mote") || !strings.Contains(before, "Shortcuts") {
 		t.Fatalf("expected startup banner before first message:\n%s", before)
 	}
 
 	// Notices before sending a prompt keep the banner visible.
 	m.appendNotice("Switched theme")
 	withNotice := xansi.Strip(m.View().Content)
-	if !strings.Contains(withNotice, "✦ mote") {
+	if !strings.Contains(withNotice, "✦ Mote") {
 		t.Fatalf("expected banner to remain visible before user sends a message:\n%s", withNotice)
 	}
 
 	// Sending a user message automatically hides the startup banner.
 	m.addUserMessage("hello mote")
 	after := xansi.Strip(m.View().Content)
-	if strings.Contains(after, "✦ mote") || strings.Contains(after, "Shortcuts") {
+	if strings.Contains(after, "✦ Mote") || strings.Contains(after, "Shortcuts") {
 		t.Fatalf("expected banner to disappear after user message:\n%s", after)
 	}
 	if !strings.Contains(after, "❯ hello mote") {
@@ -185,7 +188,7 @@ func TestBannerHidesAfterUserMessageAndReturnsOnClear(t *testing.T) {
 	// /clear resets the empty session view so the banner appears again.
 	m.handleSlash("/clear")
 	cleared := xansi.Strip(m.View().Content)
-	if !strings.Contains(cleared, "✦ mote") {
+	if !strings.Contains(cleared, "✦ Mote") {
 		t.Fatalf("expected banner to reappear after /clear:\n%s", cleared)
 	}
 }

@@ -15,13 +15,13 @@ func TestProgramStatusSequences(t *testing.T) {
 		status programStatus
 		want   string
 	}{
-		{psIdle, "\x1b]7501;state=idle:app=mote\x1b\\"},
-		{psWorking, "\x1b]7501;state=working:app=mote\x1b\\"},
-		{psWaitPermission, "\x1b]7501;state=blocked:app=mote:kind=permission:msg=V2FpdGluZyBmb3IgdG9vbCBhcHByb3ZhbA==\x1b\\"},
-		{psWaitQuestion, "\x1b]7501;state=blocked:app=mote:kind=question:msg=V2FpdGluZyBmb3IgYW4gYW5zd2Vy\x1b\\"},
-		{psWaitAuth, "\x1b]7501;state=blocked:app=mote:kind=auth:msg=V2FpdGluZyBmb3IgYSBjcmVkZW50aWFs\x1b\\"},
-		{psDone, "\x1b]7501;state=done:app=mote\x1b\\"},
-		{psError, "\x1b]7501;state=error:app=mote:msg=V29yayBmYWlsZWQ=\x1b\\"},
+		{psIdle, "\x1b]7501;state=idle:app=Mote\x1b\\"},
+		{psWorking, "\x1b]7501;state=working:app=Mote\x1b\\"},
+		{psWaitPermission, "\x1b]7501;state=blocked:app=Mote:kind=permission:msg=V2FpdGluZyBmb3IgdG9vbCBhcHByb3ZhbA==\x1b\\"},
+		{psWaitQuestion, "\x1b]7501;state=blocked:app=Mote:kind=question:msg=V2FpdGluZyBmb3IgYW4gYW5zd2Vy\x1b\\"},
+		{psWaitAuth, "\x1b]7501;state=blocked:app=Mote:kind=auth:msg=V2FpdGluZyBmb3IgYSBjcmVkZW50aWFs\x1b\\"},
+		{psDone, "\x1b]7501;state=done:app=Mote\x1b\\"},
+		{psError, "\x1b]7501;state=error:app=Mote:msg=V29yayBmYWlsZWQ=\x1b\\"},
 	}
 	for _, tc := range cases {
 		if got := programStatusSequence(tc.status); got != tc.want {

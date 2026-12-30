@@ -221,8 +221,10 @@ func lastRunes(s string, n int) string {
 // Banner
 
 const (
-	bannerLabelWidth = 10
-	bannerShortcuts  = "/help · /login · /model · Tab complete · Ctrl+O expand · Esc stop"
+	bannerLabelWidth     = 11
+	bannerSlogan         = "Coding agent written in Go"
+	bannerShortcutsReady = "/resume · /model · /help · Shift+Tab mode · Ctrl+V image"
+	bannerShortcutsNoKey = "/login · /resume · /model · /help · Ctrl+V image"
 )
 
 func buildBanner(rt *runtime.Runtime, sessionID string, width int) []string {
@@ -233,24 +235,33 @@ func buildBanner(rt *runtime.Runtime, sessionID string, width int) []string {
 	// stay on a single line instead of wrapping under the label column.
 	bw := max(8, width)
 	rule := bannerRuleStyle.Render(strings.Repeat("─", bw))
-	title := brandStyle.Render("✦ mote") + dimStyle.Render(" · v"+versionString())
-	const slogan = "Go-native agent kernel"
-	subtitle := "Terminal coding agent · workspace-scoped tools · approval-gated actions"
+	title := brandStyle.Render("✦ Mote") + dimStyle.Render(" · v"+versionString())
 
 	var out []string
 	out = append(out, rule)
-	if 2+lipgloss.Width(title)+3+lipgloss.Width(slogan) <= bw {
-		out = append(out, "  "+title+mutedStyle.Render("  —  "+slogan))
+	if 2+lipgloss.Width(title)+5+lipgloss.Width(bannerSlogan) <= bw {
+		out = append(out, "  "+title+mutedStyle.Render("  —  "+bannerSlogan))
 	} else {
 		out = append(out, "  "+title)
-		for _, line := range wrapCells(slogan, bw-4) {
+		for _, line := range wrapCells(bannerSlogan, bw-4) {
 			out = append(out, "    "+mutedStyle.Render(line))
 		}
 	}
-	for _, line := range wrapCells(subtitle, bw-4) {
-		out = append(out, "    "+mutedStyle.Render(line))
-	}
 	out = append(out, "")
+
+	if ws := rt.Config.Workspace; ws != "" {
+		wsRoom := max(20, bw-bannerLabelWidth-4)
+		branch := detectGitBranch(ws)
+		wsPathRoom := wsRoom
+		if branch != "" {
+			wsPathRoom = max(12, wsRoom-lipgloss.Width(branch)-3)
+		}
+		wsDisplay := shortenPath(ws, wsPathRoom)
+		if branch != "" {
+			wsDisplay += " (" + branch + ")"
+		}
+		out = append(out, bannerRowNoWrap("Workspace", wsDisplay, bw, textStyle)...)
+	}
 
 	prov, model := rt.SessionModel(sessionID)
 	prof, _ := rt.Profile(prov)
@@ -294,12 +305,14 @@ func buildBanner(rt *runtime.Runtime, sessionID string, width int) []string {
 	}
 
 	modelStyle := textStyle
+	shortcuts := bannerShortcutsReady
 	if !keyOK {
 		modelStyle = warningStyle
+		shortcuts = bannerShortcutsNoKey
 	}
 	out = append(out, bannerRow("Model", modelText, bw, modelStyle)...)
-	out = append(out, bannerRow("Resources", strings.Join(resources, " · "), bw, mutedStyle)...)
-	out = append(out, bannerRowNoWrap("Shortcuts", bannerShortcuts, bw, mutedStyle)...)
+	out = append(out, bannerRow("Runtime", strings.Join(resources, " · "), bw, mutedStyle)...)
+	out = append(out, bannerRowNoWrap("Shortcuts", shortcuts, bw, mutedStyle)...)
 	out = append(out, rule)
 	out = append(out, "")
 

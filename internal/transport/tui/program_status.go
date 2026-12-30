@@ -16,7 +16,7 @@ import (
 
 // OSC 7501 Program Status Protocol (Rex) reports for the interactive TUI.
 // Messages stay local to Mote; the terminal decides how to surface them.
-const programStatusApp = "mote"
+const programStatusApp = "Mote"
 
 type programStatus int
 
