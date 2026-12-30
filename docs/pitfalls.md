@@ -8,7 +8,7 @@
 
 - **`.git` 元数据在 `auto` 与 `plan` 下是硬拒绝边界**：在默认的 `auto` 与只读 `plan` 模式下，直接写工具（含符号链接、worktree `.git` 指针文件）和 Shell 写入（重定向、`tee`、`sed -i`、`perl -pi`、`cp/mv/rm`、修改配置的 `git config`、解释器写入、`sh -c` 嵌套）指向 `.git` 都必须直接拒绝且不进入审批；OS 沙箱在 `workspace-write` 下同时把 `.git/config`、`.git/config.worktree`、`.git/hooks`（在 Linux `bwrap` 中即使初始不存在也以只读 tmpfs 占位防新建）设只读并保护 `~/.gitconfig` / `~/.config/git`。只读查询（`git status`、`git config --list` 等）放行。
 - **macOS Seatbelt 的四个隐坑**：
-  1. 系统 `/tmp` 在 macOS 沙箱下**不可写**，临时文件与 `GOCACHE` 必须落在按工作区哈希隔离的 `runtime/cache/ws/<hash>/{tmp,go-build}`（防止跨工作区构建缓存投毒）。
+  1. `workspace-write` 下允许系统 `/tmp`（`/private/tmp`）写入以对齐 Linux `bwrap` 的 `/tmp` tmpfs（`read-only` 仍禁止），但 `TMPDIR` 与 `GOCACHE` 默认仍重定向到按工作区哈希隔离的 `runtime/cache/ws/<hash>/{tmp,go-build}`（防止跨工作区构建缓存投毒）。
   2. `HOME` 为符号链接时若未先 `EvalSymlinks`，凭据目录保护可能被绕过。
   3. 不能在 Seatbelt 受限子进程内直接派生桌面 Chrome（Unix socket 路径长度超限 + Seatbelt 拦截）；`scripts/test-chrome.sh` 需用短路径 `HOME` 且 Chrome 独立启动，客户端在 Seatbelt 内通过 CDP 连接。
   4. `workspace-write` 允许 `/dev/ptmx` 与 `/dev/ttys[0-9]+` 写入以支持交互式 PTY 工具，意味着沙箱内进程理论上可向宿主机其他用户 TTY 写入 ANSI/OSC 序列；`read-only` 模式严禁放开 `/dev/ptmx`。代理环境变量含内嵌凭据（`http://user:pass@proxy`）时默认过滤不透传给子进程。

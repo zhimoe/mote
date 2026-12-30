@@ -572,6 +572,100 @@ func TestYoloFullAccessUnlocksOutsideWorkspace(t *testing.T) {
 	}
 }
 
+func TestAutoModeAllowsExternalReadsAndTempWritesWhileProtectingSecrets(t *testing.T) {
+	initHermeticTestEnv(t)
+	ws := t.TempDir()
+	externalDir := t.TempDir()
+	libFile := filepath.Join(externalDir, "openssl.nim")
+	if err := os.WriteFile(libFile, []byte("const DLLSSLName = \"libssl-3.dll\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envSecret := filepath.Join(externalDir, ".env")
+	if err := os.WriteFile(envSecret, []byte("SECRET_TOKEN=topsecret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newTempFile := filepath.Join(externalDir, "repro.log")
+
+	var dbFile string
+	var step int
+	results := map[string]protocol.ToolResult{}
+	prov := &funcProvider{fn: func(_ context.Context, req llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+		for _, m := range req.Messages {
+			if m.Role == protocol.RoleTool && m.ToolRes != nil {
+				results[m.ToolRes.ToolCallID] = *m.ToolRes
+			}
+		}
+		step++
+		switch step {
+		case 1:
+			return llm.Response{
+				ToolCalls: []protocol.ToolCall{
+					{ID: "r-lib", Name: "read_file", Arguments: map[string]any{"path": libFile}},
+					{ID: "g-lib", Name: "grep", Arguments: map[string]any{"path": externalDir, "pattern": "DLLSSLName|SECRET_TOKEN"}},
+					{ID: "l-ext", Name: "list_dir", Arguments: map[string]any{"path": externalDir}},
+					{ID: "w-tmp", Name: "write_file", Arguments: map[string]any{"path": newTempFile, "content": "temp ok\n"}},
+					{ID: "r-env", Name: "read_file", Arguments: map[string]any{"path": envSecret}},
+					{ID: "r-db", Name: "read_file", Arguments: map[string]any{"path": dbFile}},
+				},
+			}, nil
+		case 2:
+			return llm.Response{
+				ToolCalls: []protocol.ToolCall{
+					{ID: "r-tmp", Name: "read_file", Arguments: map[string]any{"path": newTempFile}},
+				},
+			}, nil
+		default:
+			return llm.Response{Text: "done", StopReason: "end_turn"}, nil
+		}
+	}}
+
+	rt, err := New(t.Context(), Options{
+		Workspace:      ws,
+		InMemoryStore:  true,
+		ApprovalMode:   "auto",
+		DisableMCP:     true,
+		CustomProvider: prov,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if err := os.MkdirAll(rt.Config.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbFile = filepath.Join(rt.Config.DataDir, "mote.db")
+	if err := os.WriteFile(dbFile, []byte("sqlite-header"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "s-auto-ext", Prompt: "inspect external lib and write temp"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if r := results["r-lib"]; r.IsError || !strings.Contains(r.Content, "DLLSSLName") {
+		t.Fatalf("expected auto read_file on external library to succeed, got %+v", r)
+	}
+	if r := results["g-lib"]; r.IsError || !strings.Contains(r.Content, "DLLSSLName") || strings.Contains(r.Content, "SECRET_TOKEN") {
+		t.Fatalf("expected auto grep on external dir to match lib and skip .env, got %+v", r)
+	}
+	if r := results["l-ext"]; r.IsError || !strings.Contains(r.Content, "openssl.nim") || strings.Contains(r.Content, ".env") {
+		t.Fatalf("expected auto list_dir on external dir to list openssl.nim and hide .env, got %+v", r)
+	}
+	if r := results["w-tmp"]; r.IsError {
+		t.Fatalf("expected auto write_file for new system temp file to succeed, got %+v", r)
+	}
+	if r := results["r-tmp"]; r.IsError || !strings.Contains(r.Content, "temp ok") {
+		t.Fatalf("expected auto read_file on created temp file to succeed, got %+v", r)
+	}
+	if r := results["r-env"]; !r.IsError {
+		t.Fatalf("expected auto read_file on external .env to be denied, got %+v", r)
+	}
+	if r := results["r-db"]; !r.IsError {
+		t.Fatalf("expected auto read_file on DataDir mote.db to be denied, got %+v", r)
+	}
+}
+
 func TestBackgroundSubagentAskParentEmitsProactiveNotification(t *testing.T) {
 	initHermeticTestEnv(t)
 	ws := t.TempDir()

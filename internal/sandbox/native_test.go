@@ -1,11 +1,13 @@
 package sandbox
 
 import (
-	"github.com/zhimoe/mote/internal/config"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/zhimoe/mote/internal/config"
 )
 
 func TestNativeBoundary(t *testing.T) {
@@ -82,9 +84,17 @@ func TestNativeBoundary(t *testing.T) {
 	if _, err := os.Stat(outside); !os.IsNotExist(err) {
 		t.Fatal("wrote outside workspace")
 	}
+	// System /tmp is writable in workspace-write mode (matching bwrap tmpfs and macOS Seatbelt).
+	tmpProbe := fmt.Sprintf("/tmp/mote-seatbelt-probe-%d", os.Getpid())
+	defer os.Remove(tmpProbe)
+	run("echo ok > "+tmpProbe+" && rm -f "+tmpProbe, true)
+
 	s.Cfg.Mode = "read-only"
 	run("cat inside", true)
 	run("echo no > inside", false)
+	if runtime.GOOS == "darwin" {
+		run("echo no > "+tmpProbe, false)
+	}
 }
 
 func TestNativeWorkspaceWriteTmpAndGoCache(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,13 +26,15 @@ import (
 )
 
 type Options struct {
-	Sandbox      *sandbox.Sandbox
-	Workspace    string
-	SpillDir     string
-	MaxReadBytes int
-	Journal      workspace.Journal
-	AllowRead    func(ctx context.Context, relPath string) bool
-	OnPlanUpdate func(ctx context.Context, items []protocol.PlanItem)
+	Sandbox            *sandbox.Sandbox
+	Workspace          string
+	SpillDir           string
+	MaxReadBytes       int
+	Journal            workspace.Journal
+	AllowRead          func(ctx context.Context, relPath string) bool
+	AllowExternalRead  func(ctx context.Context, absPath string) bool
+	AllowExternalWrite func(ctx context.Context, absPath string) bool
+	OnPlanUpdate       func(ctx context.Context, items []protocol.PlanItem)
 }
 
 const (
@@ -47,25 +50,49 @@ func fileModTime(root *os.Root, rel string) time.Time {
 	return time.Now().UTC()
 }
 
-// openReadTarget resolves rawPath inside ws first, falling back to a dedicated
-// read-only os.Root on spillDir (<DataDir>/tool-output) when rawPath points to
-// a spilled tool-output file, or to an arbitrary host path when fullAccess is true.
-func openReadTarget(ws, spillDir, rawPath string, fullAccess ...bool) (root *os.Root, rel string, isSpill bool, isExternal bool, err error) {
+func resolveExternalPath(p string) string {
+	cleaned := filepath.Clean(p)
+	if real, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return real
+	}
+	cur := cleaned
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			slices.Reverse(tail)
+			return filepath.Join(append([]string{real}, tail...)...)
+		}
+	}
+}
+
+// openReadTarget resolves rawPath inside opts.Workspace first, falling back to a
+// dedicated read-only os.Root on opts.SpillDir (<DataDir>/tool-output) when
+// rawPath points to a spilled tool-output file, to an external non-sensitive
+// host path when opts.AllowExternalRead permits it, or to an arbitrary host
+// path when fullAccess is true.
+func openReadTarget(ctx context.Context, opts Options, rawPath string, fullAccess bool) (root *os.Root, rel string, resolvedBase string, isSpill bool, isExternal bool, err error) {
+	ws := opts.Workspace
 	rel, err = workspace.Relative(ws, rawPath)
 	if err == nil {
 		root, err = os.OpenRoot(ws)
-		return root, rel, false, false, err
+		return root, rel, ws, false, false, err
 	}
-	if spillDir != "" && filepath.IsAbs(rawPath) {
-		if spillRel, sErr := workspace.Relative(spillDir, rawPath); sErr == nil {
-			sRoot, openErr := os.OpenRoot(spillDir)
+	if opts.SpillDir != "" && filepath.IsAbs(rawPath) {
+		if spillRel, sErr := workspace.Relative(opts.SpillDir, rawPath); sErr == nil {
+			sRoot, openErr := os.OpenRoot(opts.SpillDir)
 			if openErr != nil {
-				return nil, "", false, false, openErr
+				return nil, "", "", false, false, openErr
 			}
-			return sRoot, spillRel, true, false, nil
+			return sRoot, spillRel, opts.SpillDir, true, false, nil
 		}
 	}
-	if len(fullAccess) > 0 && fullAccess[0] && strings.TrimSpace(rawPath) != "" {
+	if fullAccess && strings.TrimSpace(rawPath) != "" {
 		target := rawPath
 		if !filepath.IsAbs(target) && ws != "" {
 			target = filepath.Join(ws, target)
@@ -74,17 +101,35 @@ func openReadTarget(ws, spillDir, rawPath string, fullAccess ...bool) (root *os.
 		info, statErr := os.Stat(target)
 		if statErr == nil && info.IsDir() {
 			extRoot, openErr := os.OpenRoot(target)
-			return extRoot, ".", false, true, openErr
+			return extRoot, ".", target, false, true, openErr
 		}
 		parent := filepath.Dir(target)
 		base := filepath.Base(target)
 		extRoot, openErr := os.OpenRoot(parent)
 		if openErr != nil {
-			return nil, "", false, false, openErr
+			return nil, "", "", false, false, openErr
 		}
-		return extRoot, base, false, true, nil
+		return extRoot, base, parent, false, true, nil
 	}
-	return nil, "", false, false, err
+	if opts.AllowExternalRead != nil && filepath.IsAbs(rawPath) {
+		target := resolveExternalPath(rawPath)
+		if !opts.AllowExternalRead(ctx, target) {
+			return nil, "", "", false, false, fmt.Errorf("reading %s denied by security policy", rawPath)
+		}
+		info, statErr := os.Stat(target)
+		if statErr == nil && info.IsDir() {
+			extRoot, openErr := os.OpenRoot(target)
+			return extRoot, ".", target, false, true, openErr
+		}
+		parent := filepath.Dir(target)
+		base := filepath.Base(target)
+		extRoot, openErr := os.OpenRoot(parent)
+		if openErr != nil {
+			return nil, "", "", false, false, openErr
+		}
+		return extRoot, base, parent, false, true, nil
+	}
+	return nil, "", "", false, false, err
 }
 
 func imageMIMEType(path string) string {
@@ -466,16 +511,23 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			}
 			return rel, after, root, nil
 		}
-		if !tools.FullAccess(ctx) {
-			return "", workspace.Image{}, nil, relErr
+		fullAccess := tools.FullAccess(ctx)
+		if !fullAccess {
+			if opts.AllowExternalWrite == nil || !filepath.IsAbs(p) || !opts.AllowExternalWrite(ctx, resolveExternalPath(p)) {
+				return "", workspace.Image{}, nil, relErr
+			}
 		}
 		target := p
 		if !filepath.IsAbs(target) && ws != "" {
 			target = filepath.Join(ws, target)
 		}
 		target = filepath.Clean(target)
-		parent := filepath.Dir(target)
-		base := filepath.Base(target)
+		openTarget := target
+		if !fullAccess {
+			openTarget = resolveExternalPath(target)
+		}
+		parent := filepath.Dir(openTarget)
+		base := filepath.Base(openTarget)
 		if err := os.MkdirAll(parent, 0o755); err != nil {
 			return "", workspace.Image{}, nil, err
 		}
@@ -507,7 +559,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 		ToolParams: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"path":       map[string]any{"type": "string", "description": "File path (relative to workspace, absolute workspace path, or spilled tool-output path)"},
+				"path":       map[string]any{"type": "string", "description": "File path (relative to workspace, absolute workspace path, /tmp, non-sensitive external library/toolchain path, or spilled tool-output path)"},
 				"select":     map[string]any{"type": "string", "description": "Extract a JSON field, index, slice, or projection, e.g. [4].title or data[0:5].title. Use instead of line ranges."},
 				"start_line": map[string]any{"type": "integer", "description": "1-based start line"},
 				"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line"},
@@ -518,7 +570,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 		Parallel: true,
 		OutputFn: func(ctx context.Context, args map[string]any) (tools.Output, error) {
 			p, _ := args["path"].(string)
-			root, rel, isSpill, isExternal, err := openReadTarget(ws, opts.SpillDir, p, tools.FullAccess(ctx))
+			root, rel, _, isSpill, isExternal, err := openReadTarget(ctx, opts, p, tools.FullAccess(ctx))
 			if err != nil {
 				return tools.Output{}, err
 			}
@@ -685,7 +737,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 		Parallel: true,
 		OutputFn: func(ctx context.Context, args map[string]any) (tools.Output, error) {
 			p, _ := args["path"].(string)
-			root, rel, isSpill, isExternal, err := openReadTarget(ws, opts.SpillDir, p, tools.FullAccess(ctx))
+			root, rel, _, isSpill, isExternal, err := openReadTarget(ctx, opts, p, tools.FullAccess(ctx))
 			if err != nil {
 				return tools.Output{}, err
 			}
@@ -1007,6 +1059,7 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 			rel, relErr := workspace.Relative(ws, p)
 			var root *os.Root
 			var err error
+			externalDir := ""
 			if relErr == nil {
 				if !fullAccess && opts.AllowRead != nil && rel != "." && !opts.AllowRead(ctx, rel) {
 					return "", os.ErrPermission
@@ -1027,6 +1080,18 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 				}
 				defer closeRoot(root)
 				rel = "."
+			} else if opts.AllowExternalRead != nil && filepath.IsAbs(p) {
+				target := resolveExternalPath(p)
+				if !opts.AllowExternalRead(ctx, target) {
+					return "", fmt.Errorf("reading %s denied by security policy", p)
+				}
+				root, err = os.OpenRoot(target)
+				if err != nil {
+					return "", err
+				}
+				defer closeRoot(root)
+				rel = "."
+				externalDir = target
 			} else {
 				return "", relErr
 			}
@@ -1043,6 +1108,10 @@ func RegisterFilesystem(reg *tools.Registry, opts Options) {
 						childRel = filepath.Join(rel, name)
 					}
 					if !opts.AllowRead(ctx, childRel) {
+						continue
+					}
+				} else if externalDir != "" && !fullAccess && opts.AllowExternalRead != nil {
+					if !opts.AllowExternalRead(ctx, filepath.Join(externalDir, name)) {
 						continue
 					}
 				}

@@ -89,6 +89,7 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 			fullAccess := tools.FullAccess(ctx)
 			base, relErr := workspace.Relative(ws, rawBase)
 			var sub *os.Root
+			externalDir := ""
 			if relErr == nil {
 				if !fullAccess && opts.AllowRead != nil && base != "." && !opts.AllowRead(ctx, base) {
 					return "", fmt.Errorf("reading %s denied by security policy", base)
@@ -114,6 +115,18 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 					return "", err
 				}
 				defer closeRoot(sub)
+			} else if opts.AllowExternalRead != nil && filepath.IsAbs(rawBase) {
+				target := resolveExternalPath(rawBase)
+				if !opts.AllowExternalRead(ctx, target) {
+					return "", fmt.Errorf("reading %s denied by security policy", rawBase)
+				}
+				var err error
+				sub, err = os.OpenRoot(target)
+				if err != nil {
+					return "", err
+				}
+				defer closeRoot(sub)
+				externalDir = target
 			} else {
 				return "", relErr
 			}
@@ -126,6 +139,10 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 						rel = filepath.Join(base, rel)
 					}
 					if !opts.AllowRead(ctx, rel) {
+						return nil
+					}
+				} else if externalDir != "" && !fullAccess && opts.AllowExternalRead != nil {
+					if !opts.AllowExternalRead(ctx, filepath.Join(externalDir, filepath.FromSlash(m))) {
 						return nil
 					}
 				}
@@ -155,7 +172,7 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 			"type": "object",
 			"properties": map[string]any{
 				"pattern":     map[string]any{"type": "string", "description": "Regex pattern to search for"},
-				"path":        map[string]any{"type": "string", "description": "File or directory path (default workspace; also accepts spilled tool-output paths)"},
+				"path":        map[string]any{"type": "string", "description": "File or directory path (default workspace; also accepts /tmp, non-sensitive external library/toolchain paths, and spilled tool-output paths)"},
 				"glob":        map[string]any{"type": "string", "description": "Optional file glob filter, e.g. *.go or src/**/*.ts"},
 				"ignore_case": map[string]any{"type": "boolean", "description": "Case-insensitive matching (default false)"},
 				"context":     map[string]any{"type": "integer", "description": "Context lines before and after each match (default 0)"},
@@ -172,26 +189,11 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 			}
 			rawPath := stringArg(args, "path")
 			fullAccess := tools.FullAccess(ctx)
-			root, target, isSpill, isExternal, err := openReadTarget(ws, opts.SpillDir, rawPath, fullAccess)
+			root, target, baseDir, isSpill, isExternal, err := openReadTarget(ctx, opts, rawPath, fullAccess)
 			if err != nil {
 				return "", err
 			}
 			defer closeRoot(root)
-			baseDir := ws
-			if isSpill {
-				baseDir = opts.SpillDir
-			} else if isExternal {
-				ext := rawPath
-				if !filepath.IsAbs(ext) && ws != "" {
-					ext = filepath.Join(ws, ext)
-				}
-				ext = filepath.Clean(ext)
-				if target == "." {
-					baseDir = ext
-				} else {
-					baseDir = filepath.Dir(ext)
-				}
-			}
 			globPat := strings.TrimSpace(strings.ReplaceAll(stringArg(args, "glob"), "\\", "/"))
 			globPat = strings.TrimPrefix(globPat, "./")
 			if globPat != "" {
@@ -233,6 +235,12 @@ func RegisterSearchWithOptions(reg *tools.Registry, opts Options) {
 				if !isSpill && !isExternal && !fullAccess && opts.AllowRead != nil && !opts.AllowRead(ctx, path) {
 					if explicitFile {
 						return fmt.Errorf("reading %s denied by security policy", path)
+					}
+					return nil
+				}
+				if isExternal && !fullAccess && opts.AllowExternalRead != nil && !opts.AllowExternalRead(ctx, filepath.Join(baseDir, path)) {
+					if explicitFile {
+						return fmt.Errorf("reading %s denied by security policy", formatPath(path))
 					}
 					return nil
 				}

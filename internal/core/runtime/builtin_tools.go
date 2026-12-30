@@ -57,6 +57,25 @@ func (r *Runtime) registerBuiltinTools() {
 		return dec == security.DecisionAllow && !security.IsSensitiveWorkspacePath(r.Config.Workspace, path)
 	}
 	codingOpts.AllowRead = canReadWorkspaceFile
+	codingOpts.AllowExternalRead = func(ctx context.Context, absPath string) bool {
+		if !tools.Allowed(ctx, "read_file") {
+			return false
+		}
+		if isProtectedExternalPath(r.Config.Workspace, r.Config.DataDir, absPath) {
+			return false
+		}
+		dec, _ := r.Policy.Evaluate(sessionIDFromCtx(ctx), "read_file", protocol.RiskRead, map[string]any{"path": absPath})
+		return dec == security.DecisionAllow
+	}
+	codingOpts.AllowExternalWrite = func(ctx context.Context, absPath string) bool {
+		if tools.IsReadOnly(ctx) {
+			return false
+		}
+		if isProtectedExternalPath(r.Config.Workspace, r.Config.DataDir, absPath) {
+			return false
+		}
+		return security.IsSystemTempPath(r.Config.Workspace, absPath)
+	}
 	coding.RegisterFilesystem(r.Registry, codingOpts)
 	if r.Trusted {
 		r.engine.ScopedInstructions = func(path string) string {
@@ -617,4 +636,75 @@ func BrowserControl(ctx context.Context, op, arg string) (browser.Status, error)
 		return browser.Status{}, err
 	}
 	return browser.Control(ctx, cfg, op, arg)
+}
+
+func canonicalExternalPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(config.ExpandHome(p))
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			slices.Reverse(tail)
+			return filepath.Join(append([]string{real}, tail...)...)
+		}
+	}
+}
+
+func pathWithinRoot(root, cand string) bool {
+	if root == "" || cand == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(cand))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
+}
+
+func isProtectedExternalPath(ws, dataDir, absPath string) bool {
+	if strings.TrimSpace(absPath) == "" {
+		return true
+	}
+	if security.IsSensitiveWorkspacePath(ws, absPath) {
+		return true
+	}
+	canon := canonicalExternalPath(absPath)
+	if security.IsSensitiveWorkspacePath(ws, canon) {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		realHome := canonicalExternalPath(home)
+		for _, rel := range []string{".ssh", ".aws", ".gnupg", ".kube", ".config/mote", ".config/git", ".netrc", ".gitconfig"} {
+			if pathWithinRoot(filepath.Join(realHome, rel), canon) {
+				return true
+			}
+		}
+	}
+	if cfgDir := config.ConfigDir(); cfgDir != "" {
+		if pathWithinRoot(canonicalExternalPath(cfgDir), canon) {
+			return true
+		}
+	}
+	if dataDir != "" {
+		if pathWithinRoot(canonicalExternalPath(dataDir), canon) {
+			return true
+		}
+	}
+	return false
 }

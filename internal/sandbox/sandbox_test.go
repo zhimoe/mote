@@ -227,9 +227,15 @@ func TestSeatbeltProfileAllowsPTYInWorkspaceWriteOnly(t *testing.T) {
 	if !strings.Contains(ww, `(allow file-write* (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`) {
 		t.Fatalf("workspace-write seatbelt profile missing PTY allow rule:\n%s", ww)
 	}
+	if !strings.Contains(ww, `(allow file-write* (subpath "/tmp") (subpath "/private/tmp"))`) {
+		t.Fatalf("workspace-write seatbelt profile missing /tmp allow rule:\n%s", ww)
+	}
 	ro := sb.buildSeatbeltProfile("read-only")
 	if strings.Contains(ro, "/dev/ptmx") {
 		t.Fatalf("read-only seatbelt profile should not allow /dev/ptmx:\n%s", ro)
+	}
+	if strings.Contains(ro, `(subpath "/tmp")`) {
+		t.Fatalf("read-only seatbelt profile should not allow /tmp writes:\n%s", ro)
 	}
 }
 

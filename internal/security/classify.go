@@ -998,17 +998,27 @@ func systemTempRoots() []string {
 	return roots
 }
 
-func isNewSystemTempFile(workspace, target string) bool {
-	canon := resolveCanonicalPath(workspace, target)
-	if _, err := os.Lstat(canon); err == nil {
+// IsSystemTempPath reports whether target resolves strictly inside a system
+// temporary directory (such as /tmp, /var/tmp, or os.TempDir()).
+func IsSystemTempPath(workspace, target string) bool {
+	if strings.TrimSpace(target) == "" {
 		return false
 	}
+	canon := resolveCanonicalPath(workspace, target)
 	for _, root := range systemTempRoots() {
 		if canon != root && isPathWithinDir(root, canon) {
 			return true
 		}
 	}
 	return false
+}
+
+func isNewSystemTempFile(workspace, target string) bool {
+	canon := resolveCanonicalPath(workspace, target)
+	if _, err := os.Lstat(canon); err == nil {
+		return false
+	}
+	return IsSystemTempPath(workspace, target)
 }
 
 // IsSensitiveWorkspacePath reports whether a workspace-relative or absolute path

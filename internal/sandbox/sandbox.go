@@ -545,6 +545,9 @@ func (s *Sandbox) buildSeatbeltProfile(mode string) string {
 	b.WriteString("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))\n")
 	if mode == "workspace-write" {
 		b.WriteString("(allow file-write* (literal \"/dev/ptmx\") (regex #\"^/dev/ttys[0-9]+$\"))\n")
+		// Allow /tmp writes in workspace-write mode to match Linux bwrap's /tmp tmpfs;
+		// TMPDIR/GOCACHE still redirect to per-workspace isolated runtime cache dirs.
+		b.WriteString("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\"))\n")
 		if s.Workspace != "" {
 			fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", s.Workspace)
 			if realWS, err := filepath.EvalSymlinks(s.Workspace); err == nil && realWS != s.Workspace {
