@@ -21,7 +21,7 @@
 
 ---
 
-[Mote 2.4.4](https://github.com/zhimoe/mote/releases/tag/v2.4.4) adds ACP v1 session loading and history replay, MCP resources and prompt templates, `/btw` zero-context side questions, lossless `/undo` & `/redo`, declarative `.mote/hooks.json` lifecycle hooks, warm incremental LSP diagnostics, and full-access `--yolo` (`--dangerously-skip-permissions`). Python and TypeScript SDKs share this version.
+[Mote 2.5.0](https://github.com/zhimoe/mote/releases/tag/v2.5.0) adds project-isolated & personal memory, `/btw` zero-context side questions, lossless `/undo` & `/redo`, `/plan edit` in `$EDITOR`, declarative `.mote/hooks.json` lifecycle hooks, warm incremental LSP diagnostics, full-access `--yolo` (`--dangerously-skip-permissions`), ACP v1 session loading and history replay, and MCP resources and prompt templates. Python and TypeScript SDKs share this version.
 
 Mote runs your terminal TUI, headless scripts, editor integrations (ACP), subprocess JSON-RPC, embedded Web Terminal, and hosted HTTP/SSE/WS workers on one shared Go engine, tool registry, approval policy, and SQLite session store.
 
