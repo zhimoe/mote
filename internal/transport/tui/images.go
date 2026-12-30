@@ -12,14 +12,16 @@ import (
 	"regexp"
 	goruntime "runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/zhimoe/mote/internal/clipboard"
 	"github.com/zhimoe/mote/internal/protocol"
 )
+
+const maxImagePasteInspectBytes = 4096
 
 var imageChipRe = regexp.MustCompile(`\[Image #([1-9]\d*)\]`)
 
@@ -59,156 +61,42 @@ func isSlashCommandInput(line string) bool {
 	return rest != "." && rest != ".."
 }
 
+// mightContainImagePath is an O(n) fast-reject filter so ordinary text,
+// multiline code, Chinese prose, or large log pastes skip all path parsing and
+// filesystem stat calls.
+func mightContainImagePath(s string) bool {
+	if s == "" || len(s) > maxImagePasteInspectBytes || strings.ContainsRune(s, '\n') {
+		return false
+	}
+	lower := strings.ToLower(s)
+	for _, ext := range []string{".png", ".jpg", ".jpeg", ".gif", ".webp"} {
+		if strings.Contains(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *model) resetDraftImages() {
 	m.draftImages = nil
-	m.draftImageIDs = nil
-	m.nextImageID = 0
 }
 
 func (m *model) setDraftImages(imgs []protocol.ImageAttachment) {
 	m.draftImages = slices.Clone(imgs)
-	m.draftImageIDs = make([]int, len(imgs))
-	for i := range imgs {
-		m.draftImageIDs[i] = i + 1
-	}
-	m.nextImageID = len(imgs)
 }
 
-func (m *model) attachDraftImage(img protocol.ImageAttachment, insertChip bool) (string, int) {
-	m.nextImageID++
-	id := m.nextImageID
+func (m *model) attachDraftImage(img protocol.ImageAttachment) (string, int) {
 	m.draftImages = append(m.draftImages, img)
-	m.draftImageIDs = append(m.draftImageIDs, id)
-	chip := formatImageChip(id)
-	if insertChip {
-		m.insertImageChip(chip)
-	}
+	chip := formatImageChip(len(m.draftImages))
 	return chip, max(1, len(img.Data)*3/4/1024)
 }
 
-func (m *model) insertImageChip(chip string) {
-	val := m.input.Value()
-	if val != "" && !strings.HasSuffix(val, " ") && !strings.HasSuffix(val, "\n") {
-		m.input.InsertString(" ")
-	}
-	m.input.InsertString(chip + " ")
-	m.historyIdx = len(m.history)
-	m.updateAutocomplete()
-}
-
-func (m *model) removeDraftImageByID(id int) bool {
-	idx := slices.Index(m.draftImageIDs, id)
-	if idx < 0 {
+func (m *model) popLastDraftImage() bool {
+	if len(m.draftImages) == 0 {
 		return false
 	}
-	m.draftImages = slices.Delete(m.draftImages, idx, idx+1)
-	m.draftImageIDs = slices.Delete(m.draftImageIDs, idx, idx+1)
-	if len(m.draftImages) == 0 {
-		m.nextImageID = 0
-	}
+	m.draftImages = m.draftImages[:len(m.draftImages)-1]
 	return true
-}
-
-// syncDraftImagesWithText prunes draft images whose [Image #N] chip was manually
-// deleted from the input buffer, while preserving attachments that were added
-// without inline chips (e.g. empty prompt or queue restore).
-func (m *model) syncDraftImagesWithText(text string) []protocol.ImageAttachment {
-	if len(m.draftImages) == 0 {
-		return nil
-	}
-	if len(m.draftImageIDs) != len(m.draftImages) {
-		return slices.Clone(m.draftImages)
-	}
-	if strings.TrimSpace(text) == "" {
-		return slices.Clone(m.draftImages)
-	}
-	present := map[int]bool{}
-	for _, match := range imageChipRe.FindAllStringSubmatch(text, -1) {
-		if id, err := strconv.Atoi(match[1]); err == nil {
-			present[id] = true
-		}
-	}
-	if len(present) == 0 {
-		// If the user explicitly deleted all inline chips (non-empty text without any
-		// chip), only keep images if none were chip-tracked; otherwise keep matching.
-		return slices.Clone(m.draftImages)
-	}
-	out := make([]protocol.ImageAttachment, 0, len(m.draftImages))
-	for i, img := range m.draftImages {
-		if present[m.draftImageIDs[i]] {
-			out = append(out, img)
-		}
-	}
-	return out
-}
-
-func (m *model) deleteImageChipAtCursor(key string) bool {
-	if len(m.draftImages) == 0 {
-		return false
-	}
-	lines := strings.Split(m.input.Value(), "\n")
-	row := m.input.Line()
-	if row < 0 || row >= len(lines) {
-		return false
-	}
-	runes := []rune(lines[row])
-	col := min(max(m.input.Column(), 0), len(runes))
-
-	switch key {
-	case "backspace":
-		prefix := string(runes[:col])
-		trailingSpace := 0
-		if strings.HasSuffix(prefix, " ") {
-			trimmed := strings.TrimSuffix(prefix, " ")
-			if loc := imageChipRe.FindStringSubmatchIndex(trimmed); loc != nil && loc[1] == len(trimmed) {
-				prefix = trimmed
-				trailingSpace = 1
-			}
-		}
-		matches := imageChipRe.FindAllStringSubmatchIndex(prefix, -1)
-		if len(matches) == 0 {
-			return false
-		}
-		last := matches[len(matches)-1]
-		if last[1] != len(prefix) {
-			return false
-		}
-		id, err := strconv.Atoi(prefix[last[2]:last[3]])
-		if err != nil {
-			return false
-		}
-		chipRunes := len([]rune(prefix[last[0]:last[1]])) + trailingSpace
-		for range chipRunes {
-			m.input, _ = m.input.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
-		}
-		m.removeDraftImageByID(id)
-		m.layout()
-		m.updateAutocomplete()
-		return true
-
-	case "delete":
-		suffix := string(runes[col:])
-		loc := imageChipRe.FindStringSubmatchIndex(suffix)
-		if loc == nil || loc[0] != 0 {
-			return false
-		}
-		id, err := strconv.Atoi(suffix[loc[2]:loc[3]])
-		if err != nil {
-			return false
-		}
-		chipRunes := len([]rune(suffix[loc[0]:loc[1]]))
-		if loc[1] < len(suffix) && suffix[loc[1]] == ' ' {
-			chipRunes++
-		}
-		for range chipRunes {
-			m.input, _ = m.input.Update(tea.KeyPressMsg{Code: tea.KeyDelete})
-		}
-		m.removeDraftImageByID(id)
-		m.layout()
-		m.updateAutocomplete()
-		return true
-	}
-	return false
 }
 
 func (m *model) pasteImage() tea.Cmd {
@@ -235,8 +123,6 @@ func (m *model) cmdPaste(arg string) {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
 	case "clear", "off":
 		m.resetDraftImages()
-		cleaned := strings.TrimSpace(imageChipRe.ReplaceAllString(m.input.Value(), ""))
-		m.input.SetValue(cleaned)
 		m.layout()
 		m.refreshViewport(false)
 		m.nextCmd = m.showToast("Cleared attached images", false)
@@ -253,12 +139,19 @@ func (m *model) handlePastedText(raw string) (bool, tea.Cmd) {
 		}
 		return false, nil
 	}
-	rewritten, attached, warnings := m.extractPastedImages(normalized)
+	if !mightContainImagePath(normalized) {
+		return false, nil
+	}
+	remaining, attached, warnings := m.extractPastedImages(normalized)
 	if len(attached) == 0 && len(warnings) == 0 {
 		return false, nil
 	}
-	if rewritten != "" {
-		m.input.InsertString(rewritten)
+	if trimmed := strings.TrimSpace(remaining); trimmed != "" {
+		val := m.input.Value()
+		if val != "" && !strings.HasSuffix(val, " ") && !strings.HasSuffix(val, "\n") {
+			m.input.InsertString(" ")
+		}
+		m.input.InsertString(trimmed)
 	}
 	m.historyIdx = len(m.history)
 	m.updateAutocomplete()
@@ -266,9 +159,9 @@ func (m *model) handlePastedText(raw string) (bool, tea.Cmd) {
 	m.refreshViewport(false)
 	if len(attached) > 0 {
 		if len(attached) == 1 {
-			return true, m.showToast(fmt.Sprintf("Attached %s (%s) · /paste clear removes it", attached[0].chip, attached[0].name), false)
+			return true, m.showToast(fmt.Sprintf("Attached %s (%s) · Backspace on empty input or /paste clear", attached[0].chip, attached[0].name), false)
 		}
-		return true, m.showToast(fmt.Sprintf("Attached %d images · /paste clear removes them", len(attached)), false)
+		return true, m.showToast(fmt.Sprintf("Attached %d images · Backspace on empty input or /paste clear", len(attached)), false)
 	}
 	return true, m.showToast("Image paste: "+warnings[0], true)
 }
@@ -283,32 +176,31 @@ func (m *model) extractPastedImages(text string) (string, []attachedPasteInfo, [
 	// Fast path: single pasted image path (may include unescaped spaces or file:// URI).
 	if candidate, ok := normalizeLocalImageCandidate(trimmed); ok {
 		if img, err := readLocalImageFile(candidate); err == nil {
-			chip, _ := m.attachDraftImage(img, false)
-			prefix := ""
-			if cur := m.input.Value(); cur != "" && !strings.HasSuffix(cur, " ") && !strings.HasSuffix(cur, "\n") {
-				prefix = " "
-			}
-			return prefix + chip + " ", []attachedPasteInfo{{chip: chip, name: img.Path}}, nil
+			chip, _ := m.attachDraftImage(img)
+			return "", []attachedPasteInfo{{chip: chip, name: img.Path}}, nil
 		} else if errors.Is(err, errImageFileRejected) {
 			return "", nil, []string{err.Error()}
 		}
 	}
 
-	// Token-aware path extraction: handles multiple paths (newline or space-separated,
-	// shell-escaped spaces, quoted paths) as well as mixed text + image path pastes.
+	// Token-aware extraction: handles multiple paths (space-separated, quoted,
+	// or shell-escaped) as well as mixed text + image path pastes without
+	// injecting synthetic tokens into the input buffer.
 	tokens := tokenizePasteSegments(text)
-	var out strings.Builder
+	var remaining strings.Builder
 	var attached []attachedPasteInfo
 	var warnings []string
 
 	for _, tok := range tokens {
 		if tok.isWhitespace {
-			out.WriteString(tok.raw)
+			if remaining.Len() > 0 {
+				remaining.WriteString(tok.raw)
+			}
 			continue
 		}
 		candidate, ok := normalizeLocalImageCandidate(tok.raw)
 		if !ok {
-			out.WriteString(tok.raw)
+			remaining.WriteString(tok.raw)
 			continue
 		}
 		img, err := readLocalImageFile(candidate)
@@ -317,21 +209,16 @@ func (m *model) extractPastedImages(text string) (string, []attachedPasteInfo, [
 				warnings = append(warnings, err.Error())
 				continue
 			}
-			out.WriteString(tok.raw)
+			remaining.WriteString(tok.raw)
 			continue
 		}
-		chip, _ := m.attachDraftImage(img, false)
+		chip, _ := m.attachDraftImage(img)
 		attached = append(attached, attachedPasteInfo{chip: chip, name: img.Path})
-		out.WriteString(chip)
 	}
 	if len(attached) == 0 && len(warnings) == 0 {
 		return "", nil, nil
 	}
-	result := out.String()
-	if len(attached) > 0 && !strings.HasSuffix(result, " ") && !strings.HasSuffix(result, "\n") {
-		result += " "
-	}
-	return result, attached, warnings
+	return strings.TrimSpace(remaining.String()), attached, warnings
 }
 
 type pasteToken struct {
@@ -358,14 +245,21 @@ func tokenizePasteSegments(s string) []pasteToken {
 			if quote != 0 {
 				if ch == quote {
 					quote = 0
+					i++
 				} else if ch == '\\' && quote == '"' && i+1 < len(s) {
 					i++
+					_, w := utf8.DecodeRuneInString(s[i:])
+					i += max(1, w)
+				} else {
+					_, w := utf8.DecodeRuneInString(s[i:])
+					i += max(1, w)
 				}
-				i++
 				continue
 			}
 			if ch == '\\' && i+1 < len(s) {
-				i += 2
+				i++
+				_, w := utf8.DecodeRuneInString(s[i:])
+				i += max(1, w)
 				continue
 			}
 			if ch == '\'' || ch == '"' {
@@ -376,7 +270,8 @@ func tokenizePasteSegments(s string) []pasteToken {
 			if ch == ' ' || ch == '\t' || ch == '\n' {
 				break
 			}
-			i++
+			_, w := utf8.DecodeRuneInString(s[i:])
+			i += max(1, w)
 		}
 		tokens = append(tokens, pasteToken{raw: s[start:i]})
 	}
@@ -394,11 +289,15 @@ func normalizeLocalImageCandidate(raw string) (string, bool) {
 		s = unescapeShellPath(s)
 	}
 	if strings.HasPrefix(strings.ToLower(s), "file://") {
-		if u, err := url.Parse(s); err == nil && u.Scheme == "file" {
-			if unescaped, err := url.PathUnescape(u.Path); err == nil {
-				s = unescaped
-			}
+		u, err := url.Parse(s)
+		if err != nil || !strings.EqualFold(u.Scheme, "file") {
+			return "", false
 		}
+		unescaped, err := url.PathUnescape(u.Path)
+		if err != nil {
+			return "", false
+		}
+		s = unescaped
 	}
 	if !isAbsoluteImagePath(s) {
 		return "", false
@@ -415,25 +314,24 @@ func unescapeShellPath(s string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
+	for i := 0; i < len(s); {
 		if s[i] == '\\' && i+1 < len(s) {
 			next := s[i+1]
 			if next == ' ' || next == '(' || next == ')' || next == '\'' || next == '"' || next == '\\' || next == '&' || next == ';' {
 				b.WriteByte(next)
-				i++
+				i += 2
 				continue
 			}
 		}
-		b.WriteByte(s[i])
+		r, w := utf8.DecodeRuneInString(s[i:])
+		b.WriteRune(r)
+		i += max(1, w)
 	}
 	return b.String()
 }
 
 func isAbsoluteImagePath(path string) bool {
-	if strings.HasPrefix(path, "/") {
-		return true
-	}
-	if strings.HasPrefix(path, `\\`) {
+	if strings.HasPrefix(path, "/") || strings.HasPrefix(path, `\\`) {
 		return true
 	}
 	if len(path) >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' && (path[2] == '/' || path[2] == '\\') {
@@ -523,30 +421,24 @@ func (m *model) imageLine(width int) string {
 	if n == 0 {
 		return ""
 	}
-	idOf := func(i int) int {
-		if i < len(m.draftImageIDs) {
-			return m.draftImageIDs[i]
-		}
-		return i + 1
-	}
-	var label string
 	if n == 1 {
-		chip := formatImageChip(idOf(0))
-		label = "1 image attached"
+		chip := formatImageChip(1)
+		sizeKiB := max(1, len(m.draftImages[0].Data)*3/4/1024)
+		label := "1 image attached"
 		if name := strings.TrimSpace(m.draftImages[0].Path); name != "" {
-			label += " · " + name
+			label += fmt.Sprintf(" · %s (%d KiB)", name, sizeKiB)
 		}
-		label += " · /paste clear"
+		label += " · Backspace or /paste clear"
 		return fitLine("  "+brandStyle.Render(chip+" ")+mutedStyle.Render(truncateCells(label, max(10, width-len(chip)-4))), width)
 	}
 	chips := make([]string, 0, min(n, 3))
 	for i := range min(n, 3) {
-		chips = append(chips, formatImageChip(idOf(i)))
+		chips = append(chips, formatImageChip(i+1))
 	}
 	tag := strings.Join(chips, " ")
 	if n > 3 {
 		tag += fmt.Sprintf(" +%d", n-3)
 	}
-	label = fmt.Sprintf("%d images attached · /paste clear", n)
+	label := fmt.Sprintf("%d images attached · Backspace or /paste clear", n)
 	return fitLine("  "+brandStyle.Render(tag+" ")+mutedStyle.Render(truncateCells(label, max(10, width-len(tag)-4))), width)
 }

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,8 +17,9 @@ var testPNGBytes = []byte{
 	0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
 }
 
-func TestClipboardImageDraftAndClear(t *testing.T) {
+func TestClipboardImageDraftAttachmentBarAndClear(t *testing.T) {
 	m, _ := newTestModel(t, "fixture-key")
+	m.input.SetValue("请分析这张截图")
 	before := len(m.entries)
 	if _, cmd := m.Update(clipboardImageMsg{img: protocol.ImageAttachment{
 		MIMEType: "image/png",
@@ -35,24 +37,25 @@ func TestClipboardImageDraftAndClear(t *testing.T) {
 	if len(m.draftImages) != 1 {
 		t.Fatalf("draft images = %d", len(m.draftImages))
 	}
-	if !strings.Contains(m.input.Value(), "[Image #1]") {
-		t.Fatalf("expected inline [Image #1] chip in input, got %q", m.input.Value())
+	// Input buffer stays pure user text (no synthetic inline chip tokens).
+	if got := m.input.Value(); got != "请分析这张截图" {
+		t.Fatalf("input value = %q, want pure text %q", got, "请分析这张截图")
 	}
 	lines := assertFrameWidth(t, m)
 	plain := strings.Join(lines, "\n")
-	if !strings.Contains(plain, "1 image attached") || !strings.Contains(plain, "[Image #1]") {
-		t.Fatalf("image row missing: %s", plain)
+	if !strings.Contains(plain, "1 image attached") || !strings.Contains(plain, "[Image #1]") || !strings.Contains(plain, "clipboard.png") {
+		t.Fatalf("attachment bar missing details:\n%s", plain)
 	}
 	m.cmdPaste("clear")
 	if len(m.draftImages) != 0 {
 		t.Fatal("draft images not cleared")
 	}
-	if strings.Contains(m.input.Value(), "[Image #1]") {
-		t.Fatalf("expected chip cleared from input, got %q", m.input.Value())
+	if got := m.input.Value(); got != "请分析这张截图" {
+		t.Fatalf("clear mutated user text: %q", got)
 	}
 }
 
-func TestPasteLocalImagePathInsertsChipAndAtomicBackspace(t *testing.T) {
+func TestPasteLocalImagePathAttachesToBarAndEmptyBackspacePops(t *testing.T) {
 	m, _ := newTestModel(t, "fixture-key")
 	imgPath := filepath.Join(t.TempDir(), "rex-clipboard-test.png")
 	if err := os.WriteFile(imgPath, testPNGBytes, 0o600); err != nil {
@@ -68,20 +71,62 @@ func TestPasteLocalImagePathInsertsChipAndAtomicBackspace(t *testing.T) {
 	if m.draftImages[0].MIMEType != "image/png" || m.draftImages[0].Path != "rex-clipboard-test.png" {
 		t.Fatalf("unexpected attachment metadata: %+v", m.draftImages[0])
 	}
-	if got := m.input.Value(); got != "你可以识别图片么 [Image #1] " {
-		t.Fatalf("input value = %q, want %q", got, "你可以识别图片么 [Image #1] ")
-	}
-	if strings.Contains(m.input.Value(), "rex-clipboard-test.png") {
-		t.Fatalf("raw temp path leaked into input: %q", m.input.Value())
+	if got := m.input.Value(); got != "你可以识别图片么" {
+		t.Fatalf("input value = %q, want pure user text %q", got, "你可以识别图片么")
 	}
 
-	// Single Backspace removes the entire [Image #1] chip and its draft attachment.
+	// Backspace when input is non-empty edits text normally and keeps attachment intact.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	if len(m.draftImages) != 1 {
+		t.Fatalf("backspace on non-empty input unexpectedly removed draft image")
+	}
+
+	// Backspace on empty input pops the last attached image cleanly.
+	m.input.SetValue("")
 	m.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
 	if len(m.draftImages) != 0 {
-		t.Fatalf("expected atomic chip backspace to remove draft image, got %d", len(m.draftImages))
+		t.Fatalf("expected backspace on empty input to pop draft image, got %d", len(m.draftImages))
 	}
-	if got := m.input.Value(); got != "你可以识别图片么 " {
-		t.Fatalf("input after atomic backspace = %q, want %q", got, "你可以识别图片么 ")
+}
+
+func TestPasteMultibyteUTF8AndMultilineFastReject(t *testing.T) {
+	samples := []string{
+		"你好世界",
+		"测试一下中文粘贴功能",
+		"😀🎉🚀✨",
+		`路径\中文\测试`,
+		`"带引号\中文测试"`,
+		"第一行\n/tmp/not-scanned.png",
+		strings.Repeat("a", maxImagePasteInspectBytes+10) + ".png",
+	}
+	for _, sample := range samples {
+		if mightContainImagePath(sample) {
+			t.Fatalf("expected fast-reject for %q", sample[:min(len(sample), 40)])
+		}
+		m, _ := newTestModel(t, "fixture-key")
+		m.Update(tea.PasteMsg{Content: sample})
+		if len(m.draftImages) != 0 {
+			t.Fatalf("sample %q unexpectedly attached image", sample[:min(len(sample), 40)])
+		}
+		if m.input.Value() != sample {
+			t.Fatalf("paste corrupted text: got %q, want %q", m.input.Value(), sample)
+		}
+	}
+}
+
+func TestPasteFileURLWithChineseFilenameAttaches(t *testing.T) {
+	m, _ := newTestModel(t, "fixture-key")
+	imgPath := filepath.Join(t.TempDir(), "截图 测试.png")
+	if err := os.WriteFile(imgPath, testPNGBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileURI := (&url.URL{Scheme: "file", Path: imgPath}).String()
+	m.Update(tea.PasteMsg{Content: fileURI})
+	if len(m.draftImages) != 1 {
+		t.Fatalf("expected file:// URI with CJK filename to attach, got %d", len(m.draftImages))
+	}
+	if m.draftImages[0].Path != "截图 测试.png" {
+		t.Fatalf("attached filename = %q", m.draftImages[0].Path)
 	}
 }
 
@@ -118,11 +163,11 @@ func TestClipboardImageErrorIsToast(t *testing.T) {
 	if len(m.entries) != before {
 		t.Fatalf("image error entered the transcript: %+v", m.entries[before:])
 	}
-	if !strings.Contains(m.toast, "Image paste") {
-		t.Fatalf("image error toast = %q", m.toast)
+	if !strings.Contains(m.toast, "Image paste:") {
+		t.Fatalf("toast = %q", m.toast)
 	}
 }
 
 type errClipboardTest struct{}
 
-func (errClipboardTest) Error() string { return "no image" }
+func (errClipboardTest) Error() string { return "no image on clipboard" }

@@ -23,7 +23,7 @@ func Read(ctx context.Context) (Image, error) {
 		}
 	}
 
-	path, err := appleScriptImage(ctx)
+	path, err := pasteboardImage(ctx)
 	if err != nil {
 		return Image{}, err
 	}
@@ -43,7 +43,23 @@ func Read(ctx context.Context) (Image, error) {
 	return validate(data)
 }
 
-func appleScriptImage(ctx context.Context) (string, error) {
+const macOSPasteboardJXA = `function run(argv) {
+  ObjC.import("AppKit");
+  var outPath = argv[0];
+  var pb = $.NSPasteboard.generalPasteboard;
+  var img = $.NSImage.alloc.initWithPasteboard(pb);
+  if (img.isNil()) { return "no_image"; }
+  var tiff = img.TIFFRepresentation;
+  if (tiff.isNil()) { return "no_image"; }
+  var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+  if (rep.isNil()) { return "no_image"; }
+  var pngType = typeof $.NSBitmapImageFileTypePNG !== "undefined" ? $.NSBitmapImageFileTypePNG : 4;
+  var png = rep.representationUsingTypeProperties(pngType, $({}));
+  if (png.isNil()) { return "no_image"; }
+  return png.writeToFileAtomically(outPath, true) ? "ok" : "write_failed";
+}`
+
+func pasteboardImage(ctx context.Context) (string, error) {
 	f, err := os.CreateTemp("", "mote-clipboard-*.png")
 	if err != nil {
 		return "", err
@@ -53,19 +69,13 @@ func appleScriptImage(ctx context.Context) (string, error) {
 		_ = os.Remove(path)
 		return "", err
 	}
-	script := fmt.Sprintf(`set pngData to the clipboard as «class PNGf»
-set outFile to open for access POSIX file "%s" with write permission
-set eof outFile to 0
-write pngData to outFile
-close access outFile`, appleScriptString(path))
-	if _, err := runCommand(ctx, "osascript", "-e", script); err != nil {
+	out, err := runCommand(ctx, "osascript", "-l", "JavaScript", "-e", macOSPasteboardJXA, path)
+	if err != nil || strings.TrimSpace(string(out)) != "ok" {
 		_ = os.Remove(path)
-		return "", fmt.Errorf("no PNG image found on macOS clipboard: %w", err)
+		if err != nil {
+			return "", fmt.Errorf("no image found on macOS clipboard: %w", err)
+		}
+		return "", fmt.Errorf("no image found on macOS clipboard")
 	}
 	return path, nil
-}
-
-func appleScriptString(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	return strings.ReplaceAll(s, `"`, `\"`)
 }

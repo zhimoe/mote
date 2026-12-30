@@ -2,12 +2,15 @@
 
 package clipboard
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-func TestAppleScriptString(t *testing.T) {
-	got := appleScriptString(`/tmp/a"b\c.png`)
-	want := `/tmp/a\"b\\c.png`
-	if got != want {
-		t.Fatalf("appleScriptString = %q, want %q", got, want)
+func TestMacOSPasteboardJXAUsesArgvAndAppKit(t *testing.T) {
+	for _, want := range []string{`ObjC.import("AppKit")`, `argv[0]`, `NSBitmapImageRep`, `TIFFRepresentation`} {
+		if !strings.Contains(macOSPasteboardJXA, want) {
+			t.Fatalf("macOSPasteboardJXA missing %q", want)
+		}
 	}
 }

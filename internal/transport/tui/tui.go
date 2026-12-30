@@ -146,8 +146,6 @@ type model struct {
 	plan             *planState
 	selection        *selectionState
 	draftImages      []protocol.ImageAttachment
-	draftImageIDs    []int
-	nextImageID      int
 	clipboardReading bool
 	nativePaste      nativePasteState
 	nativePasteOn    bool
@@ -926,10 +924,10 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.showToast("Image paste: "+msg.err.Error(), true)
 		}
-		chip, sizeKiB := m.attachDraftImage(msg.img, true)
+		chip, sizeKiB := m.attachDraftImage(msg.img)
 		m.layout()
 		m.refreshViewport(false)
-		return m, m.showToast(fmt.Sprintf("Attached image %s (%d KiB) · /paste clear removes it", chip, sizeKiB), false)
+		return m, m.showToast(fmt.Sprintf("Attached image %s (%d KiB) · Backspace on empty input or /paste clear", chip, sizeKiB), false)
 
 	case editorFinishedMsg:
 		return m.handleEditorFinished(msg)
@@ -1370,8 +1368,10 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.selection = nil
 			return m, nil
 		}
-	case "backspace", "delete":
-		if m.deleteImageChipAtCursor(key) {
+	case "backspace":
+		if m.input.Value() == "" && m.popLastDraftImage() {
+			m.layout()
+			m.refreshViewport(false)
 			return m, nil
 		}
 	case "ctrl+v":
@@ -1498,7 +1498,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, m.showToast("Wait for "+m.asyncOp+" to finish · Esc cancels", true)
 		}
 		text := strings.TrimSpace(m.input.Value())
-		images := m.syncDraftImagesWithText(text)
+		images := slices.Clone(m.draftImages)
 		m.input.SetValue("")
 		m.historyIdx = len(m.history)
 		m.updateAutocomplete()
