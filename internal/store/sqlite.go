@@ -362,8 +362,32 @@ func (s *SQLiteStore) GetSession(ctx context.Context, id string) (protocol.Sessi
 	return scanSession(row)
 }
 
+func scanSessionWithCount(sc interface{ Scan(...any) error }) (protocol.Session, error) {
+	var sess protocol.Session
+	var settingsJSON, created, updated string
+	if err := sc.Scan(
+		&sess.ID, &sess.Title, &sess.Workspace, &sess.Provider, &sess.Model,
+		&sess.HeadEventID, &sess.ParentSession, &sess.AgentProfile, &sess.PermissionMode, &settingsJSON,
+		&created, &updated, &sess.MessageCount,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return protocol.Session{}, ErrNotFound
+		}
+		return protocol.Session{}, err
+	}
+	settings, err := decodeSessionSettings(settingsJSON)
+	if err != nil {
+		return protocol.Session{}, err
+	}
+	sess.Settings = settings
+	sess.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	sess.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+	return sess, nil
+}
+
 func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) (out []protocol.Session, err error) {
-	query := `SELECT id, title, workspace, provider, model, head_event_id, parent_session, agent_profile, permission_mode, settings_json, created_at, updated_at
+	query := `SELECT id, title, workspace, provider, model, head_event_id, parent_session, agent_profile, permission_mode, settings_json, created_at, updated_at,
+	                 (SELECT COUNT(*) FROM messages m WHERE m.session_id = sessions.id)
 	          FROM sessions WHERE (?='' OR ` + wsMatch("workspace") + `) ORDER BY updated_at DESC`
 	args := []any{s.workspace, s.workspace}
 	if limit > 0 {
@@ -380,7 +404,7 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) (out []protoc
 		}
 	}()
 	for rows.Next() {
-		sess, err := scanSession(rows)
+		sess, err := scanSessionWithCount(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -391,7 +415,8 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) (out []protoc
 
 // ListAllSessions lists sessions across all workspaces in the database, newest first.
 func (s *SQLiteStore) ListAllSessions(ctx context.Context, limit int) (out []protocol.Session, err error) {
-	query := `SELECT id, title, workspace, provider, model, head_event_id, parent_session, agent_profile, permission_mode, settings_json, created_at, updated_at
+	query := `SELECT id, title, workspace, provider, model, head_event_id, parent_session, agent_profile, permission_mode, settings_json, created_at, updated_at,
+	                 (SELECT COUNT(*) FROM messages m WHERE m.session_id = sessions.id)
 	          FROM sessions ORDER BY updated_at DESC`
 	var args []any
 	if limit > 0 {
@@ -408,7 +433,7 @@ func (s *SQLiteStore) ListAllSessions(ctx context.Context, limit int) (out []pro
 		}
 	}()
 	for rows.Next() {
-		sess, err := scanSession(rows)
+		sess, err := scanSessionWithCount(rows)
 		if err != nil {
 			return nil, err
 		}

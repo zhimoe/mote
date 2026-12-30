@@ -9,10 +9,11 @@ import (
 )
 
 type pickerItem struct {
-	label string
-	desc  string
-	meta  string // optional second line, e.g. resume metadata
-	value any
+	label  string
+	desc   string
+	meta   string // optional second line, e.g. resume metadata
+	search string // optional extra searchable text (e.g. full session ID, workspace, model)
+	value  any
 }
 
 type pickerState struct {
@@ -45,7 +46,7 @@ func (m *model) filteredPickerItems() []pickerItem {
 	q := strings.ToLower(strings.TrimSpace(p.filter))
 	out := make([]pickerItem, 0, len(p.items))
 	for _, item := range p.items {
-		if strings.Contains(strings.ToLower(item.label+" "+item.desc+" "+item.meta), q) {
+		if strings.Contains(strings.ToLower(item.label+" "+item.desc+" "+item.meta+" "+item.search), q) {
 			out = append(out, item)
 		}
 	}

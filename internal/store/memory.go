@@ -81,7 +81,9 @@ func (m *MemoryStore) ListSessions(_ context.Context, limit int) ([]protocol.Ses
 	defer m.mu.RUnlock()
 	out := make([]protocol.Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
-		out = append(out, cloneSession(s))
+		cs := cloneSession(s)
+		cs.MessageCount = len(m.sessMsgs[s.ID])
+		out = append(out, cs)
 	}
 	slices.SortFunc(out, func(a, b protocol.Session) int {
 		return b.UpdatedAt.Compare(a.UpdatedAt)

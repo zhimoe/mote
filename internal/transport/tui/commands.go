@@ -169,6 +169,13 @@ func shellQuotePath(path string) string {
 	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
 }
 
+func formatMessageCount(n int) string {
+	if n == 1 {
+		return "1 msg"
+	}
+	return fmt.Sprintf("%d msgs", n)
+}
+
 func (m *model) buildResumePickerItems(allWorkspaces bool) ([]pickerItem, map[string]protocol.Session, error) {
 	var (
 		sessions []protocol.Session
@@ -189,15 +196,25 @@ func (m *model) buildResumePickerItems(allWorkspaces bool) ([]pickerItem, map[st
 			continue
 		}
 		byID[sess.ID] = sess
-		meta := []string{}
+		title := m.resumeSessionTitle(sess)
+		if sess.ID == m.sessionID {
+			title += "  ✓ current"
+		}
+		// Unified 4-field metadata order across Mote / Angus / Niya:
+		// <YYYY-MM-DD HH:MM> · <N msgs> · <workspace> · <short-id>
+		meta := []string{
+			sess.UpdatedAt.Local().Format("2006-01-02 15:04"),
+			formatMessageCount(sess.MessageCount),
+		}
 		if dir := shortenPath(sess.Workspace, 24); dir != "" {
 			meta = append(meta, dir)
 		}
-		meta = append(meta, sess.UpdatedAt.Local().Format("2006-01-02 15:04"), sess.ID)
+		meta = append(meta, shortID(sess.ID))
 		items = append(items, pickerItem{
-			label: m.resumeSessionTitle(sess),
-			meta:  strings.Join(meta, " · "),
-			value: sess.ID,
+			label:  title,
+			meta:   strings.Join(meta, " · "),
+			search: sess.ID + " " + sess.Workspace + " " + sess.Provider + " " + sess.Model,
+			value:  sess.ID,
 		})
 	}
 	return items, byID, nil
@@ -244,17 +261,17 @@ func (m *model) cmdResume(arg string) {
 		m.picker.index = 0
 		if showAll {
 			m.picker.title = "Resume session (all workspaces)"
-			m.picker.footerHint = "  ↑/↓ select · Ctrl+A current workspace · Enter confirm · Esc cancel"
+			m.picker.footerHint = "  ↑/↓ select · Ctrl+A current workspace · Enter resume · Esc cancel"
 		} else {
 			m.picker.title = "Resume session"
-			m.picker.footerHint = "  ↑/↓ select · Ctrl+A all workspaces · Enter confirm · Esc cancel"
+			m.picker.footerHint = "  ↑/↓ select · Ctrl+A all workspaces · Enter resume · Esc cancel"
 		}
 	}
 	title := "Resume session"
-	footer := "  ↑/↓ select · Ctrl+A all workspaces · Enter confirm · Esc cancel"
+	footer := "  ↑/↓ select · Ctrl+A all workspaces · Enter resume · Esc cancel"
 	if allWorkspaces {
 		title = "Resume session (all workspaces)"
-		footer = "  ↑/↓ select · Ctrl+A current workspace · Enter confirm · Esc cancel"
+		footer = "  ↑/↓ select · Ctrl+A current workspace · Enter resume · Esc cancel"
 	}
 	m.openPicker(title, items, func(item pickerItem) tea.Cmd {
 		id, _ := item.value.(string)

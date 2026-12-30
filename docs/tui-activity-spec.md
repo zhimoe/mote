@@ -307,6 +307,15 @@ Mote 支持非阻塞 `spawn_agent` + `wait_agent` + `send_agent` + `merge_agent`
    - 在输入框中对 `[Image #N]` 执行 `Backspace` / `Delete` 时优先整块删除该 chip，并同步剔除对应附件 `#N`；
    - 发送或清空草稿时同步清理未被引用的草稿图片（若用户手动删光了某个 `[Image #N]` 文本，发送前可按草稿引用状态同步裁剪）。
 
+### 9.3 历史会话恢复（`/resume`）统一展示契约
+
+三端（Mote / Angus / Niya）统一采用双行高可读布局与固定字段顺序：
+
+- **标题**：`Resume session`（当前工作区）/ `Resume session (all workspaces)`（全部工作区）；支持 `/resume --all` 与选择器内 `Ctrl+A` 实时切换。
+- **第 1 行（主标题）**：`▸ <标题或首条用户消息预览>`，当前活跃会话末尾追加 `  ✓ current`。
+- **第 2 行（4 字段固定顺序，` · ` 分隔）**：`  <YYYY-MM-DD HH:MM> · <N msgs> · <workspace> · <short-id>`（8 位短 ID；完整 ID、路径与模型名保留在过滤检索索引中）。
+- **底栏提示**：`↑/↓ select · Ctrl+A all workspaces · Enter resume · Esc cancel`（全工作区模式切换为 `Ctrl+A current workspace`）。
+
 ---
 
 ## 10. 落地对照表（Mote / Angus / Niya）

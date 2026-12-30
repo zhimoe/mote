@@ -186,6 +186,7 @@ type Session struct {
 	AgentProfile   string          `json:"agent_profile,omitempty"`
 	PermissionMode string          `json:"permission_mode,omitempty"`
 	Settings       SessionSettings `json:"settings,omitzero"`
+	MessageCount   int             `json:"message_count,omitzero"`
 	CreatedAt      time.Time       `json:"created_at"`
 	UpdatedAt      time.Time       `json:"updated_at"`
 }

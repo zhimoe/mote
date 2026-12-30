@@ -239,10 +239,14 @@ func TestResumePickerShowsPromptPreviewAndMetadata(t *testing.T) {
 	if !strings.Contains(item.label, "修复 resume 候选列表") || strings.Contains(item.label, "CLI Session") {
 		t.Fatalf("placeholder title was not replaced by prompt preview: %+v", item)
 	}
-	for _, want := range []string{shortenPath(rt.Config.Workspace, 24), generic.ID, now.Local().Format("2006-01-02")} {
-		if !strings.Contains(item.meta, want) {
-			t.Fatalf("resume item metadata missing %q: %+v", want, item)
-		}
+	wantMeta := strings.Join([]string{
+		now.Local().Format("2006-01-02 15:04"),
+		"2 msgs",
+		shortenPath(rt.Config.Workspace, 24),
+		shortID(generic.ID),
+	}, " · ")
+	if item.meta != wantMeta {
+		t.Fatalf("resume item metadata = %q, want %q", item.meta, wantMeta)
 	}
 	if namedIdx := itemIndex(named.ID); namedIdx < 0 || m.picker.items[namedIdx].label != "Custom titled session" {
 		t.Fatalf("custom title not preserved: %+v", m.picker.items)
@@ -255,7 +259,7 @@ func TestResumePickerShowsPromptPreviewAndMetadata(t *testing.T) {
 	}
 	m.picker.filter = ""
 	plain := xansi.Strip(m.pickerView(m.width, m.height))
-	if !strings.Contains(plain, "修复 resume 候选列表没有用户输入的问题") || !strings.Contains(plain, generic.ID) {
+	if !strings.Contains(plain, "修复 resume 候选列表没有用户输入的问题") || !strings.Contains(plain, shortID(generic.ID)) {
 		t.Fatalf("picker view missing prompt preview or session id:\n%s", plain)
 	}
 }
