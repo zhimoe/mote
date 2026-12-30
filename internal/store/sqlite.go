@@ -380,8 +380,14 @@ func scanSessionWithCount(sc interface{ Scan(...any) error }) (protocol.Session,
 		return protocol.Session{}, err
 	}
 	sess.Settings = settings
-	sess.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
-	sess.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+	sess.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
+	if err != nil {
+		return protocol.Session{}, fmt.Errorf("parse session %s created_at: %w", sess.ID, err)
+	}
+	sess.UpdatedAt, err = time.Parse(time.RFC3339Nano, updated)
+	if err != nil {
+		return protocol.Session{}, fmt.Errorf("parse session %s updated_at: %w", sess.ID, err)
+	}
 	return sess, nil
 }
 
