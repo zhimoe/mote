@@ -553,12 +553,12 @@ func TestInputHistoryCJKCursor(t *testing.T) {
 func TestLoginWizardCustomKeyless(t *testing.T) {
 	m, rt := newTestModel(t, "")
 	m.login = newLoginWizard(m.contentWidth(), "")
-	m.login.chooseProvider(3)
+	m.login.chooseProvider(len(m.login.options) - 1)
 	m.login.input.SetValue("local")
 	m.submitLogin()
 	m.login.input.SetValue("http://127.0.0.1:1234/v1")
 	m.submitLogin()
-	m.submitLogin() // blank API key
+	m.submitLogin() // blank API key allowed on loopback
 	m.login.input.SetValue("qwen3")
 	m.submitLogin()
 	if m.login != nil {

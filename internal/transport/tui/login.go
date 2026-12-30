@@ -59,7 +59,8 @@ func (w *loginWizard) setProviderOptions(current string) {
 		{label: "DeepSeek", value: "deepseek", desc: "deepseek-flash / deepseek-v4-pro · thinking levels"},
 		{label: "OpenAI", value: "openai", desc: "GPT / o-series models · reasoning effort"},
 		{label: "Anthropic", value: "anthropic", desc: "Claude models"},
-		{label: "Other", value: "other", desc: "OpenAI-compatible: name, base URL, key, model"},
+		{label: "Qwen", value: "qwen", desc: "Qwen3 Coder / Max / VL · DashScope"},
+		{label: "Other", value: "other", desc: "Custom provider: name, base URL, API key, model"},
 	}
 	w.index = 0
 	for i, opt := range w.options {
@@ -281,9 +282,14 @@ func (m *model) submitLogin() {
 		w.step = loginCustomKey
 		w.resetInput(w.width, "API key (blank for local endpoint)", true)
 	case loginCustomKey:
-		w.key = strings.TrimSpace(sanitizeOutput(w.input.Value()))
+		key := strings.TrimSpace(sanitizeOutput(w.input.Value()))
+		if key == "" && !config.IsLoopbackURL(w.baseURL) {
+			w.err = "API key is required for remote endpoints (localhost may stay blank)"
+			return
+		}
+		w.key = key
 		w.step = loginCustomModel
-		w.resetInput(w.width, "Model ID", false)
+		w.resetInput(w.width, "Model ID (required)", false)
 	}
 }
 

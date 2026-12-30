@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/zhimoe/mote/internal/protocol"
@@ -24,7 +23,7 @@ func (m *model) applySession(sess protocol.Session, msgs []protocol.Message) {
 	m.phase = ""
 	m.phaseDetail = ""
 	m.restorePlanMode(sess)
-	m.draftImages = nil
+	m.resetDraftImages()
 	m.clipboardReading = false
 	m.disabledTools = make(map[string]bool, len(sess.Settings.DisabledTools))
 	for _, name := range sess.Settings.DisabledTools {
@@ -51,10 +50,16 @@ func (m *model) applySession(sess protocol.Session, msgs []protocol.Message) {
 				m.entries = append(m.entries, entry{kind: entryUser, text: content, messageID: msg.ID})
 				continue
 			}
-			m.entries = append(m.entries, entry{kind: entryUser, text: msg.Content, messageID: msg.ID})
-			if len(msg.Images) > 0 {
-				m.entries = append(m.entries, entry{kind: entryNotice, text: fmt.Sprintf("[%d image(s) attached]", len(msg.Images)), messageID: msg.ID})
+			content := msg.Content
+			if len(msg.Images) > 0 && !imageChipRe.MatchString(content) {
+				badges := formatImageBadges(len(msg.Images))
+				if strings.TrimSpace(content) == "" {
+					content = badges
+				} else {
+					content += " " + badges
+				}
 			}
+			m.entries = append(m.entries, entry{kind: entryUser, text: content, messageID: msg.ID})
 		case protocol.RoleAssistant:
 			if msg.Kind == "compaction" {
 				m.entries = append(m.entries, entry{kind: entryNotice, text: "Compaction: " + oneLine(msg.Content), messageID: msg.ID})

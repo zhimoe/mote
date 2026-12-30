@@ -21,11 +21,17 @@ type LoginSpec struct {
 	Model           string
 	APIKey          string
 	ReasoningEffort string
+	ContextWindow   int
+	MaxTokens       int
+	Vision          *bool
+	Reasoning       *bool
+	Keyless         bool
 }
 
 // Normalize fills defaults and validates a login specification. Built-in
 // providers use the catalog base URL and model; custom providers must supply
-// both. APIKey may be empty for a keyless custom endpoint.
+// provider name, wire protocol (kind), base URL, model ID, and API key (unless
+// targeting a local loopback endpoint or explicitly marked Keyless).
 func (s *LoginSpec) Normalize() error {
 	s.Provider = strings.ToLower(cleanField(s.Provider))
 	s.BaseURL = cleanField(s.BaseURL)
@@ -42,6 +48,7 @@ func (s *LoginSpec) Normalize() error {
 	if s.Kind == "" {
 		s.Kind = ProviderType(s.Provider)
 	}
+	_, builtin := ProviderInfo(ProviderType(s.Provider))
 	if info, ok := ProviderInfo(ProviderType(s.Provider)); ok {
 		s.Kind = info.ID
 		s.BaseURL = cmpOr(s.BaseURL, info.DefaultURL)
@@ -62,6 +69,23 @@ func (s *LoginSpec) Normalize() error {
 	u, err := url.Parse(s.BaseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("base URL %q must be an http(s) URL", s.BaseURL)
+	}
+	if !builtin && s.APIKey == "" && !s.Keyless && !IsLoopbackURL(s.BaseURL) {
+		return fmt.Errorf("API key is required for remote custom provider %q (set keyless=true or use localhost for keyless endpoints)", s.Provider)
+	}
+	if s.ContextWindow < 0 {
+		return fmt.Errorf("context_window must be non-negative")
+	}
+	if s.MaxTokens < 0 {
+		return fmt.Errorf("max_tokens must be non-negative")
+	}
+	if spec, _, ok := LookupModelSpec(string(s.Kind), s.Model); ok {
+		if s.ContextWindow == 0 && spec.Limits.Context > 0 {
+			s.ContextWindow = spec.Limits.Context
+		}
+		if s.MaxTokens == 0 && spec.Limits.Output > 0 {
+			s.MaxTokens = spec.Limits.Output
+		}
 	}
 	if s.Kind == ProviderAnthropic && s.ReasoningEffort != "" {
 		return fmt.Errorf("Anthropic uses thinking_budget; reasoning_effort is not supported")
@@ -110,8 +134,35 @@ func (c *Config) ApplyLogin(spec LoginSpec, entry ProviderCredential) {
 		prof.APIKeyEnv = info.EnvVar
 		prof.RequiresAPIKey = nil
 	}
+	if spec.ContextWindow > 0 {
+		prof.ContextWindow = spec.ContextWindow
+	}
+	if spec.MaxTokens > 0 {
+		prof.MaxTokens = spec.MaxTokens
+	}
+	if spec.Vision != nil || spec.Reasoning != nil {
+		var caps ModelCapabilities
+		if prof.Capabilities != nil {
+			caps = *prof.Capabilities
+		}
+		if spec.Vision != nil {
+			caps.Vision = new(*spec.Vision)
+		}
+		if spec.Reasoning != nil {
+			caps.Reasoning = new(*spec.Reasoning)
+		}
+		prof.Capabilities = &caps
+	}
+	if catalogSpec, _, ok := LookupModelSpec(string(spec.Kind), spec.Model); ok {
+		if prof.ContextWindow <= 0 && catalogSpec.Limits.Context > 0 {
+			prof.ContextWindow = catalogSpec.Limits.Context
+		}
+		if prof.MaxTokens <= 0 && catalogSpec.Limits.Output > 0 {
+			prof.MaxTokens = catalogSpec.Limits.Output
+		}
+	}
 	if prof.MaxTokens <= 0 {
-		prof.MaxTokens = 8192
+		prof.MaxTokens = 16384
 	}
 	if prof.ContextWindow <= 0 {
 		prof.ContextWindow = 128000
@@ -126,6 +177,13 @@ func (c *Config) ApplyLogin(spec LoginSpec, entry ProviderCredential) {
 // ThinkingLevelsFor lists the reasoning levels meaningful for a provider/model.
 // An empty result means the model has no adjustable thinking level.
 func ThinkingLevelsFor(kind ProviderType, model string) []string {
+	if spec, _, ok := LookupModelSpec(string(kind), model); ok {
+		if len(spec.Capabilities.Efforts) > 0 {
+			return slices.Clone(spec.Capabilities.Efforts)
+		}
+		// Explicitly known catalog model with no request-level efforts (e.g. deepseek-chat, gpt-4.1, claude-*).
+		return nil
+	}
 	m := strings.ToLower(model)
 	switch kind {
 	case ProviderDeepSeek:
@@ -135,14 +193,12 @@ func ThinkingLevelsFor(kind ProviderType, model string) []string {
 		case strings.Contains(m, "flash"):
 			return []string{"off", "low", "high", "max"}
 		default:
-			// Legacy deepseek-chat/deepseek-reasoner have no request-level switch.
 			return nil
 		}
 	case ProviderOpenAI, ProviderResponses:
 		if strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") ||
 			strings.HasPrefix(m, "o4") || strings.HasPrefix(m, "gpt-5") ||
 			strings.HasPrefix(m, "gpt-6") {
-			// OpenAI reasoning models cannot turn thinking off; omit "off".
 			return []string{"low", "medium", "high"}
 		}
 		return nil

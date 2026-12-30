@@ -112,6 +112,16 @@ func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http
 			Client:            client,
 			StreamIdleTimeout: idleTimeout,
 		}
+	case config.ProviderQwen:
+		baseURL := cmp.Or(strings.TrimRight(profile.BaseURL, "/"), "https://dashscope.aliyuncs.com/compatible-mode/v1")
+		base = &OpenAIProvider{
+			ProviderName:      "qwen",
+			BaseURL:           baseURL,
+			APIKey:            apiKey,
+			Headers:           profile.Headers,
+			Client:            client,
+			StreamIdleTimeout: idleTimeout,
+		}
 	case config.ProviderOpenAI, "":
 		baseURL := cmp.Or(strings.TrimRight(profile.BaseURL, "/"), "https://api.openai.com/v1")
 		base = &OpenAIProvider{
@@ -172,8 +182,16 @@ func NewProvider(profile config.ProviderProfile, apiKey string, httpClient *http
 	}, nil
 }
 
-// EstimateCost returns an approximate USD cost for common DeepSeek, OpenAI, and Anthropic models.
+// EstimateCost returns an approximate USD cost for models via the unified catalog
+// (embedded offline curated models + refreshed models.dev cache), with fallback heuristics.
 func EstimateCost(model string, u protocol.Usage) float64 {
+	if spec, _, ok := config.LookupModelSpec("", model); ok && (spec.Cost.Input > 0 || spec.Cost.Output > 0) {
+		p := spec.Cost
+		if p.CacheWrite == 0 {
+			p.CacheWrite = p.Input * 1.25
+		}
+		return price(u, p)
+	}
 	m := strings.ToLower(model)
 	var inPerM, outPerM, cachePerM float64
 	switch {

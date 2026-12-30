@@ -586,16 +586,37 @@ func (e *entry) renderLines(width int, showThoughts bool) []string {
 	}
 }
 
+func renderUserLine(line string) string {
+	matches := imageChipRe.FindAllStringIndex(line, -1)
+	if len(matches) == 0 {
+		return userTextStyle.Render(line)
+	}
+	var b strings.Builder
+	pos := 0
+	for _, loc := range matches {
+		if loc[0] > pos {
+			b.WriteString(userTextStyle.Render(line[pos:loc[0]]))
+		}
+		b.WriteString(brandStyle.Render(line[loc[0]:loc[1]]))
+		pos = loc[1]
+	}
+	if pos < len(line) {
+		b.WriteString(userTextStyle.Render(line[pos:]))
+	}
+	return b.String()
+}
+
 func renderUserMessage(text string, width int) []string {
 	text = sanitizeOutput(text)
 	inner := max(4, width-4)
 	wrapped := wrapCells(text, inner)
 	out := make([]string, 0, len(wrapped)+1)
 	for i, line := range wrapped {
+		styled := renderUserLine(line)
 		if i == 0 {
-			out = append(out, userPrefixStyle.Render("❯ ")+userTextStyle.Render(line))
+			out = append(out, userPrefixStyle.Render("❯ ")+styled)
 		} else {
-			out = append(out, "  "+userTextStyle.Render(line))
+			out = append(out, "  "+styled)
 		}
 	}
 	return append(out, "")

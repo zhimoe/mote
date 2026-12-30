@@ -113,7 +113,7 @@ func (m *model) startQueueEdit(item protocol.QueuedPrompt) {
 	m.editingQueueID = item.ID
 	m.editingQueueKind = item.Kind
 	m.input.SetValue(item.Text)
-	m.draftImages = append([]protocol.ImageAttachment(nil), item.Images...)
+	m.setDraftImages(item.Images)
 	m.historyIdx = len(m.history)
 	m.input.Placeholder = "Editing queued " + cmp.Or(item.Kind, "item") + " · Enter save · Esc cancel"
 	m.updateAutocomplete()
@@ -124,7 +124,7 @@ func (m *model) cancelQueueEdit() {
 	m.editingQueueID = ""
 	m.editingQueueKind = ""
 	m.input.SetValue("")
-	m.draftImages = nil
+	m.resetDraftImages()
 	m.input.Placeholder = defaultInputPlaceholder
 	m.historyIdx = len(m.history)
 	m.updateAutocomplete()
@@ -145,7 +145,7 @@ func (m *model) saveQueueEdit() tea.Cmd {
 	m.editingQueueID = ""
 	m.editingQueueKind = ""
 	m.input.SetValue("")
-	m.draftImages = nil
+	m.resetDraftImages()
 	m.input.Placeholder = defaultInputPlaceholder
 	m.historyIdx = len(m.history)
 	m.updateAutocomplete()

@@ -23,6 +23,7 @@ const (
 	ProviderDeepSeek  ProviderType = "deepseek"
 	ProviderOpenAI    ProviderType = "openai"
 	ProviderAnthropic ProviderType = "anthropic"
+	ProviderQwen      ProviderType = "qwen"
 )
 
 // BuiltinProviderInfo describes a first-class supported provider for `mote login`.
@@ -58,8 +59,16 @@ var BuiltinProviders = []BuiltinProviderInfo{
 		DisplayName:  "Anthropic",
 		DefaultURL:   "https://api.anthropic.com",
 		DefaultModel: "claude-sonnet-4-20250514",
-		Models:       []string{"claude-sonnet-4-20250514", "claude-opus-4-20250514", "claude-3-5-haiku-20241022"},
+		Models:       []string{"claude-opus-5-5", "claude-sonnet-4-5", "claude-sonnet-4-20250514", "claude-opus-4-20250514", "claude-3-5-haiku-20241022"},
 		EnvVar:       "ANTHROPIC_API_KEY",
+	},
+	{
+		ID:           ProviderQwen,
+		DisplayName:  "Qwen",
+		DefaultURL:   "https://dashscope.aliyuncs.com/compatible-mode/v1",
+		DefaultModel: "qwen3-coder-plus",
+		Models:       []string{"qwen3-coder-plus", "qwen3.5-plus", "qwen3-max", "qwen-vl-max", "qwen-plus", "qwen-turbo"},
+		EnvVar:       "DASHSCOPE_API_KEY",
 	},
 }
 
@@ -430,7 +439,7 @@ func Default() Config {
 		switch p.ID {
 		case ProviderAnthropic:
 			cw = 200000
-		case ProviderDeepSeek:
+		case ProviderDeepSeek, ProviderQwen:
 			cw = 1000000
 		}
 		maxTokens := 32768

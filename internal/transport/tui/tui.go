@@ -146,6 +146,8 @@ type model struct {
 	plan             *planState
 	selection        *selectionState
 	draftImages      []protocol.ImageAttachment
+	draftImageIDs    []int
+	nextImageID      int
 	clipboardReading bool
 	nativePaste      nativePasteState
 	nativePasteOn    bool
@@ -436,7 +438,7 @@ func (m *model) computeMenu() (menuKind, []menuItem) {
 	value := m.input.Value()
 	if m.input.LineCount() == 1 {
 		trimmed := strings.TrimSpace(value)
-		if strings.HasPrefix(value, "/") && !strings.ContainsAny(value, " \t") {
+		if (value == "/" || isSlashCommandInput(value)) && !strings.ContainsAny(value, " \t") {
 			query := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
 			var exact, prefix []menuItem
 			for _, cmd := range m.availableCommands() {
@@ -840,7 +842,7 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.syncQueued()
 				displayText := next.Text
 				if displayText == "" && len(next.Images) > 0 {
-					displayText = "[image attached]"
+					displayText = formatImageBadges(len(next.Images))
 				}
 				m.addUserMessage(displayText)
 				return m, tea.Batch(waitEvent(m.ctx, m.evCh), m.startTurnWithOptions(next.Text, turnOptions{
@@ -881,7 +883,7 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if next, ok := m.popNextQueuedTurn(); ok {
 				displayText := next.Text
 				if displayText == "" && len(next.Images) > 0 {
-					displayText = "[image attached]"
+					displayText = formatImageBadges(len(next.Images))
 				}
 				m.addUserMessage(displayText)
 				return m, tea.Batch(waitEvent(m.ctx, m.evCh), m.startTurnWithOptions(next.Text, turnOptions{
@@ -924,10 +926,10 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.showToast("Image paste: "+msg.err.Error(), true)
 		}
-		m.draftImages = append(m.draftImages, msg.img)
+		chip, sizeKiB := m.attachDraftImage(msg.img, true)
 		m.layout()
 		m.refreshViewport(false)
-		return m, m.showToast(fmt.Sprintf("Attached image (%d KiB) · /paste clear removes it", len(msg.img.Data)*3/4/1024), false)
+		return m, m.showToast(fmt.Sprintf("Attached image %s (%d KiB) · /paste clear removes it", chip, sizeKiB), false)
 
 	case editorFinishedMsg:
 		return m.handleEditorFinished(msg)
@@ -959,6 +961,9 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.PasteMsg:
 		if m.shellCancel != nil || (m.pendingApproval != nil && !m.approvalFeedbacking) || (m.askUI != nil && !m.askUI.otherMode) {
 			return m, nil
+		}
+		if handled, cmd := m.handlePastedText(msg.Content); handled {
+			return m, cmd
 		}
 		msg.Content = normalizePastedText(msg.Content)
 		var cmd tea.Cmd
@@ -1336,7 +1341,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		cleared := false
 		if strings.TrimSpace(m.input.Value()) != "" || len(m.draftImages) > 0 {
 			m.input.SetValue("")
-			m.draftImages = nil
+			m.resetDraftImages()
 			m.historyIdx = len(m.history)
 			m.updateAutocomplete()
 			cleared = true
@@ -1363,6 +1368,10 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		if m.selection != nil {
 			m.selection = nil
+			return m, nil
+		}
+	case "backspace", "delete":
+		if m.deleteImageChipAtCursor(key) {
 			return m, nil
 		}
 	case "ctrl+v":
@@ -1489,7 +1498,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, m.showToast("Wait for "+m.asyncOp+" to finish · Esc cancels", true)
 		}
 		text := strings.TrimSpace(m.input.Value())
-		images := m.draftImages
+		images := m.syncDraftImagesWithText(text)
 		m.input.SetValue("")
 		m.historyIdx = len(m.history)
 		m.updateAutocomplete()
@@ -1497,7 +1506,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.busy {
-			if !strings.Contains(text, "\n") && strings.HasPrefix(text, "/") {
+			if isSlashCommandInput(text) {
 				switch strings.ToLower(strings.Fields(text)[0]) {
 				case "/context", "/help", "/init", "/mode", "/status", "/goal":
 					m.handleSlash(text)
@@ -1550,9 +1559,9 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if text == "" && len(images) > 0 {
-			m.draftImages = nil
+			m.resetDraftImages()
 			m.layout()
-			m.addUserMessage("[image attached]")
+			m.addUserMessage(formatImageBadges(len(images)))
 			return m, m.startTurnWithOptions("", turnOptions{Images: images, ExpandMentions: true})
 		}
 		singleLine := !strings.Contains(text, "\n")
@@ -1563,7 +1572,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.runShellEscape(strings.TrimSpace(text[1:]))
 		}
-		if singleLine && strings.HasPrefix(text, "/") {
+		if isSlashCommandInput(text) {
 			m.rememberInput(text)
 			quit := m.handleSlash(text)
 			if quit {
@@ -1580,9 +1589,13 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.rememberInput(text)
-		m.draftImages = nil
+		m.resetDraftImages()
 		m.layout()
-		m.addUserMessage(text)
+		displayText := text
+		if len(images) > 0 && !imageChipRe.MatchString(displayText) {
+			displayText += " " + formatImageBadges(len(images))
+		}
+		m.addUserMessage(displayText)
 		turn := m.startTurnWithOptions(text, turnOptions{Images: images, ExpandMentions: true})
 		if len(images) > 0 {
 			return m, tea.Batch(m.showToast(fmt.Sprintf("%d image(s) attached", len(images)), false), turn)
@@ -2038,7 +2051,7 @@ func (m *model) queueFollowUp(text string, images []protocol.ImageAttachment) {
 		return
 	}
 	m.rememberInput(text)
-	m.draftImages = nil
+	m.resetDraftImages()
 	m.syncQueued()
 	m.layout()
 }
@@ -2537,6 +2550,19 @@ func (m *model) handleSlash(line string) (quit bool) {
 			p, mod := m.rt.SessionModel(m.sessionID)
 			m.appendNotice(fmt.Sprintf("Active model: %s / %s", p, mod))
 			m.openModelPicker()
+		} else if len(fields) == 2 && strings.EqualFold(fields[1], "refresh") {
+			if m.busy || m.asyncOp != "" {
+				m.appendError("Finish or cancel the current operation before refreshing the model catalog")
+				return false
+			}
+			m.nextCmd = m.startAsync("Refreshing model catalog (models.dev)", func(ctx context.Context) tea.Msg {
+				count, err := config.RefreshModelCatalog(ctx, "", nil)
+				return asyncCmdDoneMsg{
+					op:     "model-refresh",
+					notice: fmt.Sprintf("Refreshed model catalog from models.dev (%d models synced)", count),
+					err:    err,
+				}
+			})
 		} else if len(fields) == 2 {
 			if err := m.rt.SwitchSessionModel(m.sessionID, "", fields[1]); err != nil {
 				m.appendError(err.Error())
