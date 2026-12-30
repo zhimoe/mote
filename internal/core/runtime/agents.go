@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/zhimoe/mote/internal/config"
@@ -113,20 +114,24 @@ type backgroundRun struct {
 	done    chan struct{}
 }
 
-func (r *Runtime) notifyBackgroundEvent(parentID, key, msg string) {
+func (r *Runtime) notifyBackgroundEventWithMeta(parentID, key, kind, msg string, extra map[string]any) {
 	if r == nil || strings.TrimSpace(parentID) == "" || strings.TrimSpace(msg) == "" {
 		return
 	}
 	if r.engine != nil {
 		r.engine.NotifySession(parentID, key, msg)
 	}
-	if r.eventSink != nil {
-		r.eventSink(protocol.Event{
-			SessionID: parentID,
-			Type:      protocol.EventNotice,
-			Payload:   map[string]any{"message": msg},
-		})
+	payload := make(map[string]any, len(extra)+2)
+	maps.Copy(payload, extra)
+	if kind != "" {
+		payload["kind"] = kind
 	}
+	payload["message"] = msg
+	r.emitRuntimeEvent(protocol.Event{
+		SessionID: parentID,
+		Type:      protocol.EventNotice,
+		Payload:   payload,
+	})
 }
 
 func (r *Runtime) resolveSubagentModelChoice(parent engine.ModelChoice, prof instructions.SubagentProfile, rawModel string) (engine.ModelChoice, string) {
@@ -265,12 +270,13 @@ func (r *Runtime) startAgentLocked(parentID, profile string, budget *engine.Turn
 		}()
 		trace, runErr := r.engine.RunTurn(withTurnContext(detached, child), in, nil)
 		if r.baseCtx.Err() == nil && detached.Err() == nil {
+			meta := map[string]any{"agent_id": id, "profile": profile}
 			if runErr != nil {
-				r.notifyBackgroundEvent(parentID, id, fmt.Sprintf("Background subagent %s (%s) failed: %v", id, profile, runErr))
+				r.notifyBackgroundEventWithMeta(parentID, id, "subagent_failed", fmt.Sprintf("Background subagent %s (%s) failed: %v", id, profile, runErr), meta)
 			} else if tree != nil {
-				r.notifyBackgroundEvent(parentID, id, fmt.Sprintf("Background subagent %s (%s) finished (%s); call wait_agent(agent_id=%q) and agent_changes(agent_id=%q) to review.", id, profile, trace.StopReason, id, id))
+				r.notifyBackgroundEventWithMeta(parentID, id, "subagent_finished", fmt.Sprintf("Background subagent %s (%s) finished (%s); call wait_agent(agent_id=%q) and agent_changes(agent_id=%q) to review.", id, profile, trace.StopReason, id, id), meta)
 			} else {
-				r.notifyBackgroundEvent(parentID, id, fmt.Sprintf("Background subagent %s (%s) finished (%s); call wait_agent(agent_id=%q) for its report.", id, profile, trace.StopReason, id))
+				r.notifyBackgroundEventWithMeta(parentID, id, "subagent_finished", fmt.Sprintf("Background subagent %s (%s) finished (%s); call wait_agent(agent_id=%q) for its report.", id, profile, trace.StopReason, id), meta)
 			}
 		}
 	})

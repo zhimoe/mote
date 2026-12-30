@@ -154,7 +154,7 @@ func (r *Runtime) registerBuiltinTools() {
 		}
 	}
 	r.Browsers = browser.RegisterWithHooks(r.Registry, r.Config.Web, r.Config.Workspace, r.Config.Permissions.AllowPrivateNet, sessionIDFromCtx, r.Sandbox, browserHooks)
-	memory.Register(r.Registry)
+	memory.RegisterForWorkspace(r.Registry, r.Config.Workspace)
 	r.registerSearchSessionsTool()
 	r.skillTools = r.Skills.Tools()
 	if err := r.Registry.ReplaceExtensions(nil, r.skillTools, len(r.Skills.List()) == 0); err != nil {

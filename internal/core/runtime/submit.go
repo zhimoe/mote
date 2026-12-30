@@ -72,12 +72,28 @@ type submitRecord struct {
 	storedAt time.Time
 }
 
-// SetEventSink registers an optional observer for queue_update events emitted
-// by Runtime queue and submission methods.
+// SetEventSink registers an optional observer for out-of-band runtime events
+// (queue_update and background subagent/shell EventNotice notifications).
 func (r *Runtime) SetEventSink(fn func(protocol.Event)) {
 	r.submitMu.Lock()
 	defer r.submitMu.Unlock()
 	r.eventSink = fn
+}
+
+func (r *Runtime) emitRuntimeEvent(ev protocol.Event) {
+	if r == nil {
+		return
+	}
+	r.submitMu.Lock()
+	sink := r.eventSink
+	r.submitMu.Unlock()
+	if sink == nil {
+		return
+	}
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	}
+	sink(ev)
 }
 
 func (r *Runtime) publishQueueUpdate(ctx context.Context, sessionID string) {

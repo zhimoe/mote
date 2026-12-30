@@ -111,6 +111,7 @@ var dependencies = map[string][]string{
 	},
 	"internal/plugins": {
 		"internal/config",
+		"internal/proc",
 		"internal/protocol",
 		"internal/tools",
 	},

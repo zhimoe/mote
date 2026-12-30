@@ -571,3 +571,106 @@ func TestYoloFullAccessUnlocksOutsideWorkspace(t *testing.T) {
 		t.Fatalf("expected external file written in yolo mode, got %q err=%v", got, err)
 	}
 }
+
+func TestBackgroundSubagentAskParentEmitsProactiveNotification(t *testing.T) {
+	initHermeticTestEnv(t)
+	ws := t.TempDir()
+
+	var mu sync.Mutex
+	parentStep := 0
+	childStep := 0
+	questionEvtCh := make(chan protocol.Event, 2)
+	doneEvtCh := make(chan protocol.Event, 2)
+
+	prov := &funcProvider{fn: func(_ context.Context, req llm.Request, _ func(llm.Delta)) (llm.Response, error) {
+		isSub := len(req.Messages) > 0 && !strings.Contains(req.Messages[0].Content, "parent:")
+		mu.Lock()
+		if !isSub {
+			parentStep++
+			ps := parentStep
+			mu.Unlock()
+			if ps == 1 {
+				return llm.Response{
+					ToolCalls: []protocol.ToolCall{{
+						ID:   "sp-bg",
+						Name: "spawn_agent",
+						Arguments: map[string]any{
+							"task":       "check migration policy",
+							"background": true,
+						},
+					}},
+				}, nil
+			}
+			return llm.Response{Text: "spawned", StopReason: "end_turn"}, nil
+		}
+		childStep++
+		cs := childStep
+		mu.Unlock()
+		if cs == 1 {
+			return llm.Response{
+				ToolCalls: []protocol.ToolCall{{
+					ID:        "ask-p",
+					Name:      "ask_parent",
+					Arguments: map[string]any{"question": "Should we target PostgreSQL 17?"},
+				}},
+			}, nil
+		}
+		return llm.Response{Text: "confirmed pg17", StopReason: "end_turn"}, nil
+	}}
+
+	rt, err := New(t.Context(), Options{
+		Workspace:      ws,
+		InMemoryStore:  true,
+		ApprovalMode:   "auto",
+		DisableMCP:     true,
+		CustomProvider: prov,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	rt.SetEventSink(func(ev protocol.Event) {
+		if ev.Type != protocol.EventNotice {
+			return
+		}
+		switch ev.Payload["kind"] {
+		case "subagent_question":
+			select {
+			case questionEvtCh <- ev:
+			default:
+			}
+		case "subagent_finished":
+			select {
+			case doneEvtCh <- ev:
+			default:
+			}
+		}
+	})
+
+	if _, err := rt.RunTurn(t.Context(), engine.TurnInput{SessionID: "parent-s", Prompt: "parent: start worker"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var qEv protocol.Event
+	select {
+	case qEv = <-questionEvtCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for proactive subagent_question EventNotice")
+	}
+	agentID, _ := qEv.Payload["agent_id"].(string)
+	questionID, _ := qEv.Payload["question_id"].(string)
+	if agentID == "" || questionID == "" {
+		t.Fatalf("missing agent_id/question_id in subagent_question event: %+v", qEv.Payload)
+	}
+
+	if err := rt.AnswerAgent(t.Context(), "parent-s", agentID, questionID, "Yes, target PG 17"); err != nil {
+		t.Fatalf("AnswerAgent: %v", err)
+	}
+
+	select {
+	case <-doneEvtCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for subagent_finished EventNotice after AnswerAgent")
+	}
+}

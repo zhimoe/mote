@@ -1122,3 +1122,45 @@ func TestApprovalInterruptedVsUserDenialAuditAndMessage(t *testing.T) {
 		t.Fatalf("expected both prompt_deny (%v) and prompt_interrupted (%v) audit events, got %+v", sawDeny, sawInterrupted, events)
 	}
 }
+
+type errEchoProvider struct{ err error }
+
+func (errEchoProvider) Name() string { return "err-echo" }
+func (p errEchoProvider) Stream(context.Context, llm.Request, func(llm.Delta)) (llm.Response, error) {
+	return llm.Response{}, p.err
+}
+
+func TestFinishTurnRedactsSecretBeforeEmittingErrorEvent(t *testing.T) {
+	secret := "sk-live-supersecret-9876543210abcdef"
+	eng, _ := newTestEngineWithSQLite(t, t.TempDir())
+	eng.provider = errEchoProvider{err: errors.New("upstream rejected key " + secret)}
+	eng.providerName = "openai"
+	eng.model = "gpt-test"
+	eng.redactor = security.NewRedactor(secret)
+
+	var errorEvents []string
+	_, err := eng.RunTurn(t.Context(), TurnInput{
+		SessionID: "s-redact-err",
+		Prompt:    "hi",
+	}, func(ev protocol.Event) {
+		if ev.Type == protocol.EventError {
+			if msg, _ := ev.Payload["error"].(string); msg != "" {
+				errorEvents = append(errorEvents, msg)
+			}
+		}
+	})
+	if err == nil {
+		t.Fatal("expected turn error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("returned error leaked secret: %q", err.Error())
+	}
+	if len(errorEvents) == 0 {
+		t.Fatal("expected EventError to be emitted")
+	}
+	for _, msg := range errorEvents {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("EventError leaked raw secret before redaction: %q", msg)
+		}
+	}
+}

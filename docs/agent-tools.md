@@ -45,7 +45,7 @@
 
 除 MoeJS 插件外，Mote 支持 `~/.config/mote/hooks.json` 与受信任工作区 `.mote/hooks.json` 声明式命令钩子（`before_tool`、`after_tool`、`stop`、`user_prompt` 等，可选 `matcher` 正则与 `timeout_sec`）：退出码 `2` 或 JSON `{"block":true,"reason":"..."}` 拦截执行；`before_tool` 返回 `{"updated_args":{...}}` 可在策略校验前改写参数；`after_tool` 支持自动格式化并自动刷新 `FileStateCache`，返回 `{"additional_context":"..."}` 附加反馈；`stop` 返回 `{"continue":true,"reason":"..."}`（或退出码 `2`）触发自动续跑验收（每轮上限 3 次）。MoeJS 插件同样可订阅 turn_start、turn_end、subagent_start、subagent_stop、pre_compact、post_compact、permission_request、file_changed、tool_failure。
 
-交互式 TUI 支持 `/btw <问题>`（复用当前会话热 KV 缓存前缀的零上下文污染只读旁路提问）以及 `/undo` 与 `/redo`（无损步进撤销/重做上一轮消息分支与工作区文件快照，自动恢复被撤销的输入草稿）。
+交互式 TUI 支持 `/btw <问题>`（复用当前会话热 KV 缓存前缀的零上下文污染只读旁路提问）以及 `/undo` 与 `/redo`（无损步进撤销/重做上一轮消息分支与工作区文件快照，自动恢复被撤销的输入草稿）。内置 `memory` 工具支持 `scope="project"`（存于 `~/.config/mote/projects/<key>/memories.json`，按 Git 主仓根隔离且同仓多 worktree 共享，注入 `<project_memory>`）与 `scope="user"`（存于 `~/.config/mote/memories.json`，跨项目共享，注入 `<personal_memory>`）。
 
 设置宿主环境变量 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT 为完整 OTLP/HTTP traces URL 可启用每轮一个 JSON span。只发送耗时、用量、估算成本与状态。禁网时关闭。导出超时一秒，失败不影响任务结果。
 

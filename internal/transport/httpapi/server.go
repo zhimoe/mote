@@ -125,6 +125,13 @@ func NewServerWithLogger(rt *runtime.Runtime, bearerToken string, enableWebUI bo
 		tickets:     make(map[string]socketTicket),
 	}
 	rt.SetBackgroundInteractionFactory(s.backgroundInteractionHooks)
+	// HTTP queue mutations publish combined runtime+job queue_update frames
+	// directly under broker.Lock(); forward only out-of-band background notices.
+	rt.SetEventSink(func(ev protocol.Event) {
+		if ev.Type == protocol.EventNotice && ev.SessionID != "" && s.lifetime.Err() == nil {
+			s.brokerFor(ev.SessionID).publish(ev)
+		}
+	})
 	if q, ok := rt.Store.(store.JobStore); ok && rt.HasEngine() {
 		s.jobs = q
 		s.recoverQueue(q)
@@ -152,6 +159,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.turnsMu.Lock()
 	if s.lifetime.Err() == nil {
 		s.rt.SetBackgroundInteractionFactory(nil)
+		s.rt.SetEventSink(nil)
 		s.stop()
 		go func() {
 			s.turns.Wait()

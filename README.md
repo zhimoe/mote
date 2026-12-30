@@ -30,7 +30,7 @@ Mote runs your terminal TUI, headless scripts, editor integrations (ACP), subpro
 - **One kernel, every surface**: interactive TUI (`mote`), headless scripts (`mote -p`), HTTP/SSE/WS server (`mote serve`), bidirectional JSON-RPC (`mote rpc`), ACP (`mote acp`), and official Go / Python / TypeScript SDKs.
 - **Built for long-horizon coding**: `/goal` autonomous outer loop with verification gates and compaction-proof Goal Ledger, 3-level progressive 413 context recovery, truncated tool-arg self-healing, semantic loop guard, and `FileStateCache` read-before-edit checks.
 - **Defense-in-depth security**: OS sandboxing on macOS (Seatbelt) and Linux (`bwrap` + `prlimit`), `.git` & credential protection with taint-aware approvals in `auto` mode, unrestricted host access via `--yolo` / `--dangerously-skip-permissions`, origin-scoped `web_fetch` grants, and file snapshots with hunk-level `/changes`, `/undo`, `/redo`, & `/rewind`.
-- **Rich built-in runtime**: persistent Chrome automation (`agent-browser` + interactive `handoff`), managed Python/Node document environment (`pdf`/`docx`/`xlsx`/`pptx`), cross-session personal memory, MoeJS JS/TS plugins & `codemode`, and remote MCP with OAuth 2.1.
+- **Rich built-in runtime**: persistent Chrome automation (`agent-browser` + interactive `handoff`), managed Python/Node document environment (`pdf`/`docx`/`xlsx`/`pptx`), project-isolated & cross-session personal memory, MoeJS JS/TS plugins & `codemode`, and remote MCP with OAuth 2.1.
 
 ## Quick Start
 

@@ -34,7 +34,7 @@ var slashCommands = []slashCommand{
 	{"Extensions", "tools", "[+name|-name|reset]", "List or toggle tools for this session"},
 	{"System", "trust", "[status|allow|deny]", "Show or update workspace trust"},
 	{"Models", "logout", "[provider]", "Remove a provider credential"},
-	{"Coding", "plan", "[task|approve|off]", "Enter read-only plan mode or approve a plan"},
+	{"Coding", "plan", "[task|edit|approve|off]", "Enter read-only plan mode, edit in $EDITOR, or approve a plan"},
 	{"Coding", "goal", "[status|stop|--verify <cmd> [--cycles N] [--budget $] <goal>]", "Run a multi-cycle autonomous goal with verification gate"},
 	{"Coding", "review", "[staged|path]", "Review the current diff in a read-only turn"},
 	{"Coding", "tasks", "[list|log <id> [page]|stop|run|tty|send|eof]", "Manage background shell jobs"},

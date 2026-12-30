@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/zhimoe/mote/internal/config"
+	"github.com/zhimoe/mote/internal/proc"
 )
 
 const maxHookOutputBytes = 32 << 10
@@ -162,6 +163,18 @@ func runSingleCommandHook(ctx context.Context, workspace string, h commandHookEn
 	if workspace != "" {
 		cmd.Dir = workspace
 	}
+	env := append(os.Environ(), "MOTE_HOOK_EVENT="+h.event)
+	if workspace != "" {
+		env = append(env, "MOTE_WORKSPACE="+workspace)
+	}
+	if sid, _ := payload["session_id"].(string); strings.TrimSpace(sid) != "" {
+		env = append(env, "MOTE_SESSION_ID="+strings.TrimSpace(sid))
+	}
+	if toolName, _ := payload["tool"].(string); strings.TrimSpace(toolName) != "" {
+		env = append(env, "MOTE_TOOL_NAME="+strings.TrimSpace(toolName))
+	}
+	cmd.Env = env
+	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Stdin = bytes.NewReader(inputBytes)
 	stdout := &boundedBuf{max: maxHookOutputBytes}
@@ -169,7 +182,19 @@ func runSingleCommandHook(ctx context.Context, workspace string, h commandHookEn
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	runErr := cmd.Run()
+	var runErr error
+	if startErr := cmd.Start(); startErr != nil {
+		runErr = startErr
+	} else {
+		if attachErr := proc.AttachGroup(cmd); attachErr != nil {
+			slog.Debug("attach command hook process group", "event", h.event, "error", attachErr)
+		}
+		defer proc.ReleaseGroup(cmd)
+		runErr = cmd.Wait()
+		if runCtx.Err() != nil {
+			_ = proc.KillGroup(cmd)
+		}
+	}
 	outText := strings.TrimSpace(stdout.buf.String())
 	errText := strings.TrimSpace(stderr.buf.String())
 

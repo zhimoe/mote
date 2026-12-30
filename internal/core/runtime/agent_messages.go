@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"uuid"
@@ -46,7 +47,21 @@ func (r *Runtime) askParent(ctx context.Context, id, question string) (string, e
 	run.pending = q
 	close(run.changed)
 	run.changed = make(chan struct{})
+	scope := r.agentScopes[id]
 	r.agentMu.Unlock()
+	if scope.parentID != "" {
+		shortQ := strings.Join(strings.Fields(question), " ")
+		if len(shortQ) > 160 {
+			shortQ = strings.ToValidUTF8(shortQ[:160], "") + "…"
+		}
+		r.notifyBackgroundEventWithMeta(
+			scope.parentID,
+			"ask:"+id,
+			"subagent_question",
+			fmt.Sprintf("Background subagent %s (%s) asked a question (question_id=%s): %s — call answer_agent(agent_id=%q, question_id=%q, answer=...) to reply.", id, scope.profile, q.id, shortQ, id, q.id),
+			map[string]any{"agent_id": id, "profile": scope.profile, "question_id": q.id, "question": question},
+		)
+	}
 	select {
 	case answer := <-q.reply:
 		return answer, nil
@@ -56,6 +71,9 @@ func (r *Runtime) askParent(ctx context.Context, id, question string) (string, e
 			run.pending = nil
 		}
 		r.agentMu.Unlock()
+		if scope.parentID != "" && r.engine != nil {
+			r.engine.ClearNotification(scope.parentID, "ask:"+id)
+		}
 		return "", ctx.Err()
 	}
 }
@@ -70,13 +88,17 @@ func (r *Runtime) AnswerAgent(ctx context.Context, parent, id, questionID, answe
 		return err
 	}
 	r.agentMu.Lock()
-	defer r.agentMu.Unlock()
 	run := r.background[id]
 	if run == nil || run.pending == nil || run.pending.id != questionID || run.pending.ctx.Err() != nil {
+		r.agentMu.Unlock()
 		return errors.New("question expired or already answered")
 	}
 	run.pending.reply <- answer
 	run.pending = nil
+	r.agentMu.Unlock()
+	if r.engine != nil {
+		r.engine.ClearNotification(parent, "ask:"+id)
+	}
 	return nil
 }
 

@@ -406,7 +406,13 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		if len(shortCmd) > 80 {
 			shortCmd = strings.ToValidUTF8(shortCmd[:80], "") + "…"
 		}
-		rt.notifyBackgroundEvent(sessionID, jobID, fmt.Sprintf("Background shell job %s (%s) %s; call bash_output(job_id=%q) for output.", jobID, shortCmd, status, jobID))
+		rt.notifyBackgroundEventWithMeta(
+			sessionID,
+			jobID,
+			"shell_finished",
+			fmt.Sprintf("Background shell job %s (%s) %s; call bash_output(job_id=%q) for output.", jobID, shortCmd, status, jobID),
+			map[string]any{"job_id": jobID, "status": status},
+		)
 	}
 
 	if !opts.DisableTools {

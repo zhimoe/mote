@@ -90,7 +90,7 @@ func (m *model) enterPlanMode() {
 	}
 	m.plan = &planState{active: true, prevMode: prev, entry: -1}
 	m.savePlanState()
-	m.appendNotice("Plan mode: read-only. Use /plan approve to execute, /plan off to exit.")
+	m.appendNotice("Plan mode: read-only. Use /plan edit to modify in $EDITOR, /plan approve to execute, /plan off to exit.")
 }
 
 func (m *model) exitPlanMode() {
@@ -126,6 +126,8 @@ func (m *model) cmdPlan(arg string) {
 		m.showPlan()
 	case "off", "exit", "cancel":
 		m.exitPlanMode()
+	case "edit":
+		m.nextCmd = m.openPlanEditor()
 	case "approve", "apply", "run":
 		m.approvePlan()
 	default:

@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -77,5 +79,119 @@ func TestPersonalMemoryAppliesAcrossSessionsWithoutRestart(t *testing.T) {
 	detail, err := tool.Execute(turnCtx, map[string]any{"session_id": "sess-1"})
 	if err != nil || !strings.Contains(detail, "hi") {
 		t.Fatalf("search_sessions detail: out=%q err=%v", detail, err)
+	}
+}
+
+func TestProjectMemoryIsolatedAcrossRepositoriesAndSharedAcrossWorktrees(t *testing.T) {
+	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
+	root := t.TempDir()
+	wsA := filepath.Join(root, "service-alpha")
+	wsAWorktree := filepath.Join(root, "service-alpha-wt")
+	wsB := filepath.Join(root, "service-beta")
+
+	if err := os.MkdirAll(filepath.Join(wsA, ".git", "worktrees", "wt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsA, ".git", "worktrees", "wt", "commondir"), []byte("../..\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wsAWorktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsAWorktree, ".git"), []byte("gitdir: "+filepath.Join(wsA, ".git", "worktrees", "wt")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsB, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	provA := &capturingProvider{}
+	rtA, err := New(t.Context(), Options{
+		Workspace: wsA, InMemoryStore: true, DisableMCP: true,
+		ApprovalMode: "auto", CustomProvider: provA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtA.Close()
+
+	// Initial turn on repo A captures baseline SystemStable.
+	if _, err := rtA.RunTurn(t.Context(), engine.TurnInput{SessionID: "a-1", Prompt: "hello"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	stableBefore := provA.requests[len(provA.requests)-1].SystemStable
+
+	// Save one project memory (default scope in workspace) and one user memory via rtA's memory tool.
+	memTool, ok := rtA.Registry.Get("memory")
+	if !ok {
+		t.Fatal("memory tool not registered")
+	}
+	turnCtx := withTurnContext(t.Context(), turnContext{sessionID: "a-1"})
+	if _, err := memTool.Execute(turnCtx, map[string]any{
+		"action": "save",
+		"text":   "Alpha 数据库迁移脚本位于 db/migrations/alpha.sql",
+	}); err != nil {
+		t.Fatalf("save project memory: %v", err)
+	}
+	if _, err := memTool.Execute(turnCtx, map[string]any{
+		"action": "save",
+		"scope":  "user",
+		"text":   "全局内部面板：https://portal.corp.example",
+	}); err != nil {
+		t.Fatalf("save user memory: %v", err)
+	}
+
+	// Next turn on repo A sees both <project_memory> and <personal_memory> while keeping SystemStable byte-identical.
+	if _, err := rtA.RunTurn(t.Context(), engine.TurnInput{SessionID: "a-2", Prompt: "next"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	reqA2 := provA.requests[len(provA.requests)-1]
+	if !strings.Contains(reqA2.System, "\n<project_memory>\n") || !strings.Contains(reqA2.System, "db/migrations/alpha.sql") {
+		t.Fatalf("repo A missing <project_memory>:\n%s", reqA2.System)
+	}
+	if !strings.Contains(reqA2.System, "\n<personal_memory>\n") || !strings.Contains(reqA2.System, "https://portal.corp.example") {
+		t.Fatalf("repo A missing <personal_memory>:\n%s", reqA2.System)
+	}
+	if reqA2.SystemStable != stableBefore {
+		t.Fatalf("SystemStable changed after saving project memory")
+	}
+
+	// Linked Git worktree of repo A automatically shares repo A's <project_memory>.
+	provWT := &capturingProvider{}
+	rtWT, err := New(t.Context(), Options{
+		Workspace: wsAWorktree, InMemoryStore: true, DisableMCP: true,
+		ApprovalMode: "auto", CustomProvider: provWT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtWT.Close()
+	if _, err := rtWT.RunTurn(t.Context(), engine.TurnInput{SessionID: "wt-1", Prompt: "worktree"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	reqWT := provWT.requests[len(provWT.requests)-1]
+	if !strings.Contains(reqWT.System, "db/migrations/alpha.sql") {
+		t.Fatalf("linked worktree should share repo A <project_memory>:\n%s", reqWT.System)
+	}
+
+	// Unrelated repo B sees <personal_memory> but NEVER sees repo A's <project_memory>.
+	provB := &capturingProvider{}
+	rtB, err := New(t.Context(), Options{
+		Workspace: wsB, InMemoryStore: true, DisableMCP: true,
+		ApprovalMode: "auto", CustomProvider: provB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtB.Close()
+	if _, err := rtB.RunTurn(t.Context(), engine.TurnInput{SessionID: "b-1", Prompt: "beta"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	reqB := provB.requests[len(provB.requests)-1]
+	if strings.Contains(reqB.System, "db/migrations/alpha.sql") || strings.Contains(reqB.System, "\n<project_memory>\n") {
+		t.Fatalf("repo B leaked repo A's project memory:\n%s", reqB.System)
+	}
+	if !strings.Contains(reqB.System, "https://portal.corp.example") {
+		t.Fatalf("repo B missing global <personal_memory>:\n%s", reqB.System)
 	}
 }

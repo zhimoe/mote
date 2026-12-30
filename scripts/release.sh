@@ -83,8 +83,8 @@ COMMITTED_BUMP=0
 cleanup() {
   status=$?
   if [ "$status" -ne 0 ] && [ "$APPLIED_BUMP" -eq 1 ] && [ "$COMMITTED_BUMP" -eq 0 ]; then
-    git reset -q -- internal/version/version.go sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/src/index.ts sdk/typescript/package.json sdk/typescript/package-lock.json 2>/dev/null || true
-    git checkout -- internal/version/version.go sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/src/index.ts sdk/typescript/package.json sdk/typescript/package-lock.json 2>/dev/null || true
+    git reset -q -- internal/version/version.go README.md sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/src/index.ts sdk/typescript/package.json sdk/typescript/package-lock.json 2>/dev/null || true
+    git checkout -- internal/version/version.go README.md sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/src/index.ts sdk/typescript/package.json sdk/typescript/package-lock.json 2>/dev/null || true
   fi
   if [ -n "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
@@ -128,6 +128,7 @@ if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
 fi
 
 version_go=$(sed -n 's/^const Version = "\([^"]*\)"$/\1/p' internal/version/version.go)
+version_readme=$(sed -n 's/^\[Mote \([0-9][0-9.]*\)\](https:\/\/github\.com\/zhimoe\/mote\/releases\/tag\/v\1).*$/\1/p' README.md | head -n 1)
 version_pyproject=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' sdk/python/pyproject.toml)
 version_sdk=$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' sdk/python/mote_sdk/__init__.py)
 version_ts=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("sdk/typescript/package.json","utf8")).version)')
@@ -136,7 +137,7 @@ version_ts_src=$(sed -n 's/^export const VERSION = "\([^"]*\)";$/\1/p' sdk/types
 version_ts_lock=$(node -e 'const l=require("./sdk/typescript/package-lock.json"); if(l.version===l.packages[""].version) console.log(l.version)')
 
 NEED_BUMP=0
-if [ "$version_go" != "$VERSION" ] || [ "$version_pyproject" != "$VERSION" ] || [ "$version_sdk" != "$VERSION" ] || [ "$version_ts" != "$VERSION" ] || [ "$version_ts_src" != "$VERSION" ] || [ "$version_ts_lock" != "$VERSION" ]; then
+if [ "$version_go" != "$VERSION" ] || [ "$version_readme" != "$VERSION" ] || [ "$version_pyproject" != "$VERSION" ] || [ "$version_sdk" != "$VERSION" ] || [ "$version_ts" != "$VERSION" ] || [ "$version_ts_src" != "$VERSION" ] || [ "$version_ts_lock" != "$VERSION" ]; then
   [ -z "${tag_commit:-}" ] || die "version files disagree with existing tag $TAG"
   NEED_BUMP=1
 fi
@@ -146,6 +147,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   if [ "$NEED_BUMP" -eq 1 ]; then
     echo "  would update version files:"
     echo "    internal/version/version.go ($version_go)"
+    echo "    README.md ($version_readme)"
     echo "    sdk/python/pyproject.toml ($version_pyproject)"
     echo "    sdk/python/mote_sdk/__init__.py ($version_sdk)"
     echo "    sdk/typescript/src/index.ts ($version_ts_src)"
@@ -172,6 +174,7 @@ if [ "$NEED_BUMP" -eq 1 ]; then
   APPLIED_BUMP=1
   echo "==> Updating version to $VERSION"
   VERSION="$VERSION" perl -pi -e 's/^const Version = "[^"]*"/const Version = "$ENV{VERSION}"/' internal/version/version.go
+  VERSION="$VERSION" perl -pi -e 's|^\[Mote [0-9]+\.[0-9]+\.[0-9]+\]\(https://github\.com/zhimoe/mote/releases/tag/v[0-9]+\.[0-9]+\.[0-9]+\)|[Mote $ENV{VERSION}](https://github.com/zhimoe/mote/releases/tag/v$ENV{VERSION})|' README.md
   VERSION="$VERSION" perl -pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/' sdk/python/pyproject.toml
   VERSION="$VERSION" perl -pi -e 's/^__version__ = "[^"]*"/__version__ = "$ENV{VERSION}"/' sdk/python/mote_sdk/__init__.py
   VERSION="$VERSION" perl -pi -e 's/^export const VERSION = "[^"]*";/export const VERSION = "$ENV{VERSION}";/' sdk/typescript/src/index.ts
@@ -191,6 +194,7 @@ if [ "$NEED_BUMP" -eq 1 ]; then
 
   for pair in \
     "internal/version/version.go:$(sed -n 's/^const Version = "\([^"]*\)"$/\1/p' internal/version/version.go)" \
+    "README.md:$(sed -n 's/^\[Mote \([0-9][0-9.]*\)\](https:\/\/github\.com\/zhimoe\/mote\/releases\/tag\/v\1).*$/\1/p' README.md | head -n 1)" \
     "sdk/python/pyproject.toml:$(sed -n 's/^version = "\([^"]*\)"$/\1/p' sdk/python/pyproject.toml)" \
     "sdk/python/mote_sdk/__init__.py:$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' sdk/python/mote_sdk/__init__.py)" \
     "sdk/typescript/src/index.ts:$(sed -n 's/^export const VERSION = "\([^"]*\)";$/\1/p' sdk/typescript/src/index.ts)" \
@@ -242,7 +246,7 @@ build windows amd64 mote-windows-amd64.exe
 
 if [ "$NEED_BUMP" -eq 1 ]; then
   echo "==> Committing version bump"
-  git add internal/version/version.go sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/src/index.ts sdk/typescript/package.json sdk/typescript/package-lock.json
+  git add internal/version/version.go README.md sdk/python/pyproject.toml sdk/python/mote_sdk/__init__.py sdk/typescript/src/index.ts sdk/typescript/package.json sdk/typescript/package-lock.json
   git commit -m "chore(release): bump version to $VERSION"
   COMMITTED_BUMP=1
 fi

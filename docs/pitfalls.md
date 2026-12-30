@@ -76,7 +76,7 @@
   - Python 依赖校验（安装后及缓存命中）必须使用 `python -I` 隔离解释器加 `importlib.util.find_spec`（注意包名映射：`python-docx`→`docx`、`python-pptx`→`pptx`、`Pillow`→`PIL`）；发现共享环境损坏时**返回错误但绝不自动清空目录**。
   - Node 仅在宿主同时具备 `node` 与 `npm` 时准备并校验包清单，缺少时保持可选且不标记就绪。
   - `rpc` 与 `acp` 不主动后台触发环境准备，仅复用已有环境；`MOTE_DISABLE_RUNTIME_ENV=1` 关闭自动准备。
-- **个人记忆防泄露**：`~/.config/mote/memories.json`（0600，单条上限 500 字符，注入上限 30 条 / 4 KiB）自动拦截疑似 API Key / Token / 密码 / 验证码文本。
+- **双层记忆隔离与防泄露**：全局个人记忆 `~/.config/mote/memories.json`（`scope="user"`，与 MoteBench 共享 schema）与项目级隔离记忆 `~/.config/mote/projects/<slug>-<hash>/memories.json`（`scope="project"`，按符号链接展开后的 Git 主仓根归一化以便同一仓库不同 worktree 共享且不污染工作区 Git）均使用 `0600` 权限、单条上限 500 字符、每层动态提示注入上限 30 条 / 4 KiB，并自动拦截疑似 API Key / Token / 密码 / 验证码文本。
 
 ---
 

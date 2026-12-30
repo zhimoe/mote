@@ -134,6 +134,44 @@ func TestExternalEditorHelpersAndResults(t *testing.T) {
 	if !strings.Contains(m.toast, "$VISUAL") {
 		t.Fatalf("missing editor hint toast: %q", m.toast)
 	}
+
+	// /plan edit updates the persisted plan draft via external editor completion.
+	planPath := filepath.Join(dir, "plan-test.md")
+	if err := os.WriteFile(planPath, []byte("1. Inspect schema\n2. Run tests\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.enterPlanMode()
+	m.plan.draft = "1. Old plan"
+	m.Update(editorFinishedMsg{path: planPath, original: "1. Old plan", target: "plan"})
+	if m.plan.draft != "1. Inspect schema\n2. Run tests" {
+		t.Fatalf("plan draft not updated from editor: %q", m.plan.draft)
+	}
+	if _, err := os.Stat(planPath); !os.IsNotExist(err) {
+		t.Fatal("plan editor temp file was not removed")
+	}
+
+	// Detached background subagent approvals survive foreground turnDoneMsg and deny cleanly on Ctrl+C while idle.
+	replyCh := make(chan protocol.ApprovalDecision, 1)
+	m.busy = true
+	m.Update(approvalPromptMsg{
+		req:             protocol.ApprovalRequest{ID: "bg-1", ToolName: "run_command", Reason: "[background general #sub1] outside workspace"},
+		reply:           replyCh,
+		detached:        true,
+		parentSessionID: m.sessionID,
+	})
+	m.Update(turnDoneMsg{trace: protocol.TurnTrace{StopReason: "end_turn"}})
+	if m.pendingApproval == nil || !m.pendingApproval.detached {
+		t.Fatal("detached background approval should survive foreground turnDoneMsg")
+	}
+	m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	select {
+	case dec := <-replyCh:
+		if dec.Approved {
+			t.Fatal("expected Ctrl+C on idle detached approval modal to deny")
+		}
+	default:
+		t.Fatal("expected Ctrl+C to send denial reply to detached approval channel")
+	}
 }
 
 func assertOverlayWidth(t *testing.T, m *model) {

@@ -1,11 +1,16 @@
 package plugins
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/zhimoe/mote/internal/config"
 	"github.com/zhimoe/mote/internal/tools"
@@ -36,7 +41,7 @@ func TestCommandHooksTrustMatcherBlockingAndRewrite(t *testing.T) {
     "after_tool": [
       {
         "matcher": "write_file",
-        "command": "printf '%s' '{\"additional_context\":\"gofmt applied\"}'"
+        "command": "printf '{\"additional_context\":\"%s:%s\"}' \"$MOTE_HOOK_EVENT\" \"$MOTE_TOOL_NAME\""
       }
     ],
     "stop": [
@@ -82,10 +87,10 @@ func TestCommandHooksTrustMatcherBlockingAndRewrite(t *testing.T) {
 		t.Fatalf("expected updated_args rewrite, got blocked=%v updated=%v", blocked, updated)
 	}
 
-	// after_tool returns additional_context.
+	// after_tool returns additional_context populated from MOTE_HOOK_EVENT and MOTE_TOOL_NAME.
 	_, _, _, _, extra := trusted.RunHooksDetailed(t.Context(), "after_tool", map[string]any{"tool": "write_file"})
-	if extra != "gofmt applied" {
-		t.Fatalf("expected additional_context, got %q", extra)
+	if extra != "after_tool:write_file" {
+		t.Fatalf("expected additional_context with hook env vars, got %q", extra)
 	}
 
 	// stop hook requests continuation.
@@ -93,4 +98,76 @@ func TestCommandHooksTrustMatcherBlockingAndRewrite(t *testing.T) {
 	if !cont || stopReason != "run verification tests" {
 		t.Fatalf("expected stop continuation, got cont=%v reason=%q", cont, stopReason)
 	}
+}
+
+func TestCommandHookCancelKillsProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process signal probe")
+	}
+	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	moteDir := filepath.Join(ws, ".mote")
+	if err := os.MkdirAll(moteDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(ws, "child.pid")
+	pidTmp := filepath.Join(ws, "child.pid.tmp")
+	hooksJSON := `{
+  "hooks": {
+    "after_tool": [
+      {
+        "command": "sleep 30 & cpid=$!; printf '%s' \"$cpid\" > '` + pidTmp + `' && mv '` + pidTmp + `' '` + pidFile + `'; wait"
+      }
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(moteDir, "hooks.json"), []byte(hooksJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(config.PluginsConfig{Enabled: true, TimeoutSec: 30}, tools.NewRegistry(), ws, true, nil)
+	mgr.LoadAll()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.RunHooks(ctx, "after_tool", map[string]any{"tool": "write_file"})
+	}()
+
+	// Deterministically wait for grandchild PID file before cancelling context.
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+				childPID = pid
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatal("timed out waiting for hook grandchild PID")
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hook did not terminate promptly after cancellation")
+	}
+
+	// Verify grandchild process in the hook's process group was terminated.
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		err := syscall.Kill(childPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_ = syscall.Kill(childPID, syscall.SIGKILL)
+	t.Fatalf("hook grandchild process %d survived process-group termination", childPID)
 }

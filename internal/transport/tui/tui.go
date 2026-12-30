@@ -36,8 +36,10 @@ type turnDoneMsg struct {
 	err   error
 }
 type approvalPromptMsg struct {
-	req   protocol.ApprovalRequest
-	reply chan protocol.ApprovalDecision
+	req             protocol.ApprovalRequest
+	reply           chan protocol.ApprovalDecision
+	detached        bool
+	parentSessionID string
 }
 type askPromptMsg struct {
 	req   protocol.AskRequest
@@ -205,6 +207,10 @@ func RunWithOptions(ctx context.Context, rt *runtime.Runtime, opts Options) erro
 		}
 	}
 	m := newModel(ctx, rt, sess.ID)
+	defer func() {
+		rt.SetEventSink(nil)
+		rt.SetBackgroundInteractionFactory(nil)
+	}()
 	m.applySession(sess, msgs)
 	m.initialPrompt = strings.TrimSpace(opts.InitialPrompt)
 	defer m.finishProgramStatus()
@@ -305,6 +311,41 @@ func newModel(ctx context.Context, rt *runtime.Runtime, sessionID string) *model
 			m.history = loadHistoryFile(m.historyPath)
 			m.historyIdx = len(m.history)
 		}
+		rt.SetEventSink(func(ev protocol.Event) {
+			select {
+			case m.evCh <- eventMsg(ev):
+			case <-ctx.Done():
+			}
+		})
+		rt.SetBackgroundInteractionFactory(func(parentID, childID, profile string) (protocol.ApprovalHook, protocol.AskHook) {
+			approval := protocol.ApprovalHookFunc(func(reqCtx context.Context, req protocol.ApprovalRequest) (protocol.ApprovalDecision, error) {
+				tag := fmt.Sprintf("[background %s #%s]", cmp.Or(profile, "subagent"), shortID(childID))
+				if !strings.HasPrefix(req.Reason, "[background ") {
+					if strings.TrimSpace(req.Reason) != "" {
+						req.Reason = tag + " " + req.Reason
+					} else {
+						req.Reason = tag
+					}
+				}
+				ch := make(chan protocol.ApprovalDecision, 1)
+				select {
+				case m.evCh <- approvalPromptMsg{req: req, reply: ch, detached: true, parentSessionID: parentID}:
+				case <-reqCtx.Done():
+					return protocol.ApprovalDecision{Approved: false}, reqCtx.Err()
+				case <-ctx.Done():
+					return protocol.ApprovalDecision{Approved: false}, ctx.Err()
+				}
+				select {
+				case <-reqCtx.Done():
+					return protocol.ApprovalDecision{Approved: false}, reqCtx.Err()
+				case <-ctx.Done():
+					return protocol.ApprovalDecision{Approved: false}, ctx.Err()
+				case dec := <-ch:
+					return dec, nil
+				}
+			})
+			return approval, nil
+		})
 	}
 	m.layout()
 	m.refreshViewport(true)
@@ -778,17 +819,10 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case turnDoneMsg:
 		m.progRest = programStatusForTurn(msg.trace.StopReason, msg.err)
 		m.thoughtEntry = -1
-		m.queue = nil
-		m.pendingAsk = nil
-		m.askUI = nil
-		m.pendingApproval = nil
-		m.approvalScroll = 0
-		m.approvalFeedbacking = false
-		m.approvalFullscreen = false
-		m.input.Placeholder = defaultInputPlaceholder
 		m.busy = false
 		m.phase = ""
 		m.phaseDetail = ""
+		m.clearForegroundPrompts()
 		m.flushThinking()
 		m.flushStream()
 		m.finishPlanTurn()
@@ -827,17 +861,10 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.progRest = programStatusForTurn(stopReason, msg.err)
 		m.thoughtEntry = -1
-		m.queue = nil
-		m.pendingAsk = nil
-		m.askUI = nil
-		m.pendingApproval = nil
-		m.approvalScroll = 0
-		m.approvalFeedbacking = false
-		m.approvalFullscreen = false
-		m.input.Placeholder = defaultInputPlaceholder
 		m.busy = false
 		m.phase = ""
 		m.phaseDetail = ""
+		m.clearForegroundPrompts()
 		m.flushThinking()
 		m.flushStream()
 		m.finishPlanTurn()
@@ -957,6 +984,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
+	if ev.SessionID != "" && m.sessionID != "" && ev.SessionID != m.sessionID {
+		return waitEvent(m.ctx, m.evCh)
+	}
 	switch ev.Type {
 	case protocol.EventTurnStart:
 		m.busy = true
@@ -1122,11 +1152,12 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 			m.appendError(msg)
 		}
 	case protocol.EventNotice:
+		m.agentBadgesAt = time.Time{}
 		if text, ok := ev.Payload["message"].(string); ok && text != "" {
 			m.appendNotice(text)
 		}
 	case protocol.EventCompaction:
-		count, _ := ev.Payload["messages"].(int)
+		count, _ := protocol.PayloadInt(ev.Payload, "messages")
 		return tea.Batch(m.showToast(fmt.Sprintf("Conversation compacted (%d messages summarized)", count), false), waitEvent(m.ctx, m.evCh))
 	case protocol.EventPlanUpdated:
 		if protocol.PayloadSubagentID(ev.Payload) == "" {
@@ -1289,6 +1320,18 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.rt.StopGoal(m.sessionID)
 			m.rt.CancelTurn(m.ctx, m.sessionID, "")
 			return m, m.showToast("Cancelled active turn", true)
+		}
+		if m.pendingApproval != nil {
+			m.approvalScroll = 0
+			m.approvalFeedbacking = false
+			m.approvalFullscreen = false
+			m.input.Placeholder = defaultInputPlaceholder
+			m.pendingApproval.reply <- protocol.ApprovalDecision{Approved: false, Reason: "denied in TUI"}
+			m.pendingApproval = nil
+			m.nextPrompt()
+			m.layout()
+			m.appendNotice("Denied tool execution")
+			return m, nil
 		}
 		cleared := false
 		if strings.TrimSpace(m.input.Value()) != "" || len(m.draftImages) > 0 {
@@ -1846,6 +1889,30 @@ func (m *model) startTurnWithOptions(prompt string, opts turnOptions) tea.Cmd {
 	return m.tick()
 }
 
+func (m *model) clearForegroundPrompts() {
+	m.pendingAsk = nil
+	m.askUI = nil
+	if m.pendingApproval != nil && !m.pendingApproval.detached {
+		m.pendingApproval = nil
+		m.approvalScroll = 0
+		m.approvalFeedbacking = false
+		m.approvalFullscreen = false
+	}
+	if len(m.queue) > 0 {
+		kept := m.queue[:0]
+		for _, item := range m.queue {
+			if ap, ok := item.(approvalPromptMsg); ok && ap.detached {
+				kept = append(kept, item)
+			}
+		}
+		m.queue = kept
+	}
+	if m.pendingApproval == nil {
+		m.input.Placeholder = defaultInputPlaceholder
+		m.nextPrompt()
+	}
+}
+
 func (m *model) nextPrompt() {
 	if m.pendingApproval != nil || m.pendingAsk != nil || len(m.queue) == 0 {
 		return
@@ -2286,12 +2353,17 @@ func summarizeToolArgs(name string, args map[string]any) string {
 		}
 	case "memory":
 		action := str("action")
+		scope := str("scope")
 		text := str("text", "id")
-		if action != "" && text != "" {
-			return truncateCells(action+": "+text, 90)
+		prefix := action
+		if prefix != "" && scope != "" {
+			prefix = action + "(" + scope + ")"
 		}
-		if action != "" {
-			return action
+		if prefix != "" && text != "" {
+			return truncateCells(prefix+": "+text, 90)
+		}
+		if prefix != "" {
+			return prefix
 		}
 	case "git_commit":
 		if v := str("message"); v != "" {

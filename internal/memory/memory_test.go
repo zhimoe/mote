@@ -1,6 +1,9 @@
 package memory
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -83,11 +86,156 @@ func TestMemoryTool(t *testing.T) {
 		"text":       "个人常用邮箱：https://mail.163.com",
 		"importance": float64(3),
 	})
-	if err != nil || !strings.Contains(out, "[high][url]") {
+	if err != nil || !strings.Contains(out, "[user][high][url]") {
 		t.Fatalf("save tool: out=%q err=%v", out, err)
 	}
 	listed, err := tool.Execute(t.Context(), map[string]any{"action": "list"})
 	if err != nil || !strings.Contains(listed, "https://mail.163.com") {
 		t.Fatalf("list tool: out=%q err=%v", listed, err)
+	}
+}
+
+func TestProjectScopedIsolationAndWorktreeSharing(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv("MOTE_CONFIG_DIR", cfgDir)
+
+	base := t.TempDir()
+	repoA := filepath.Join(base, "repo-a")
+	repoASub := filepath.Join(repoA, "internal", "pkg")
+	repoAWorktree := filepath.Join(base, "repo-a-wt")
+	repoASubmodule := filepath.Join(repoA, "vendor-sub")
+	repoB := filepath.Join(base, "repo-b")
+
+	if err := os.MkdirAll(filepath.Join(repoA, ".git", "worktrees", "wt1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoA, ".git", "modules", "vendor-sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoA, ".git", "worktrees", "wt1", "commondir"), []byte("../..\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoASub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoAWorktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoAWorktree, ".git"), []byte("gitdir: "+filepath.Join(repoA, ".git", "worktrees", "wt1")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoASubmodule, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoASubmodule, ".git"), []byte("gitdir: ../.git/modules/vendor-sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoB, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subdirectory and linked Git worktree must resolve to the exact same project store as repoA.
+	pathA := ProjectPath(repoA)
+	if pathA == "" {
+		t.Fatal("expected non-empty ProjectPath for repoA")
+	}
+	if got := ProjectPath(repoASub); got != pathA {
+		t.Fatalf("expected subdirectory to share ProjectPath %q, got %q", pathA, got)
+	}
+	if got := ProjectPath(repoAWorktree); got != pathA {
+		t.Fatalf("expected linked worktree to share ProjectPath %q, got %q", pathA, got)
+	}
+	// Submodule and unrelated repoB must remain isolated.
+	if got := ProjectPath(repoASubmodule); got == pathA {
+		t.Fatalf("expected submodule to stay isolated from parent ProjectPath %q", got)
+	}
+	if got := ProjectPath(repoB); got == pathA {
+		t.Fatalf("expected repoB to have distinct ProjectPath from repoA (%q)", got)
+	}
+
+	if runtime.GOOS != "windows" {
+		linkA := filepath.Join(base, "repo-a-symlink")
+		if err := os.Symlink(repoA, linkA); err != nil {
+			t.Fatal(err)
+		}
+		if got := ProjectPath(linkA); got != pathA {
+			t.Fatalf("expected symlinked workspace to share ProjectPath %q, got %q", pathA, got)
+		}
+	}
+
+	// Exercise workspace-bound memory tool: default save goes to project scope; explicit user goes to global scope.
+	regA := tools.NewRegistry()
+	RegisterForWorkspace(regA, repoA)
+	toolA, _ := regA.Get("memory")
+
+	saveProjOut, err := toolA.Execute(t.Context(), map[string]any{
+		"action":     "save",
+		"text":       "沙箱验收必须带 MOTE_REQUIRE_NATIVE=1",
+		"category":   "workflow",
+		"importance": 3,
+	})
+	if err != nil || !strings.Contains(saveProjOut, "[project][high][workflow]") {
+		t.Fatalf("project save failed: out=%q err=%v", saveProjOut, err)
+	}
+
+	saveUserOut, err := toolA.Execute(t.Context(), map[string]any{
+		"action":   "save",
+		"scope":    "user",
+		"text":     "偏好使用中文简明列表总结",
+		"category": "preference",
+	})
+	if err != nil || !strings.Contains(saveUserOut, "[user][medium][preference]") {
+		t.Fatalf("user save failed: out=%q err=%v", saveUserOut, err)
+	}
+
+	// Reject credentials in project scope as well.
+	if _, err := toolA.Execute(t.Context(), map[string]any{
+		"action": "save",
+		"scope":  "project",
+		"text":   "测试环境 token=ghp_1234567890abcdefghij12345",
+	}); err == nil {
+		t.Fatal("expected credential-like project memory to be rejected")
+	}
+
+	// Verify 0600 permissions and no files leaked inside repoA.
+	info, err := os.Stat(pathA)
+	if err != nil {
+		t.Fatalf("stat project memory file: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on %s, got %o", pathA, info.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(repoA, ".mote")); !os.IsNotExist(err) {
+		t.Fatalf("project memory must not write into workspace directory, stat err=%v", err)
+	}
+
+	// Linked worktree sees repoA's project memory; repoB does NOT see repoA's project memory.
+	if wtPrompt := FormatProjectPrompt(repoAWorktree, 10, 4096); !strings.Contains(wtPrompt, "MOTE_REQUIRE_NATIVE=1") {
+		t.Fatalf("worktree missing shared project memory: %q", wtPrompt)
+	}
+	if bPrompt := FormatProjectPrompt(repoB, 10, 4096); bPrompt != "" {
+		t.Fatalf("repoB unexpectedly received repoA project memory: %q", bPrompt)
+	}
+
+	// Combined list returns both project and user entries.
+	listAll, err := toolA.Execute(t.Context(), map[string]any{"action": "list"})
+	if err != nil || !strings.Contains(listAll, "# Project memories") || !strings.Contains(listAll, "# Personal memories") {
+		t.Fatalf("unexpected combined list output:\n%s (err=%v)", listAll, err)
+	}
+
+	// Delete without explicit scope finds and removes project memory automatically.
+	projEntries, err := ListProject(repoA)
+	if err != nil || len(projEntries) != 1 {
+		t.Fatalf("ListProject: %+v err=%v", projEntries, err)
+	}
+	delOut, err := toolA.Execute(t.Context(), map[string]any{"action": "delete", "id": projEntries[0].ID})
+	if err != nil || !strings.Contains(delOut, "Deleted project memory") {
+		t.Fatalf("auto-scoped delete failed: out=%q err=%v", delOut, err)
+	}
+	if rem, _ := ListProject(repoA); len(rem) != 0 {
+		t.Fatalf("expected 0 project memories after delete, got %+v", rem)
+	}
+	if userRem, _ := List(); len(userRem) != 1 {
+		t.Fatalf("expected user memory untouched after project delete, got %+v", userRem)
 	}
 }

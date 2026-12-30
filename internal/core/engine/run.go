@@ -987,9 +987,6 @@ func (e *Engine) finishTurn(ctx context.Context, trace protocol.TurnTrace, send 
 		if trace.StopReason == "" {
 			trace.StopReason = "error"
 		}
-		if send != nil {
-			send(protocol.EventError, map[string]any{"error": err.Error()})
-		}
 	}
 	trace.UserInput = strings.ToValidUTF8(trace.UserInput, "\uFFFD")
 	trace.Error = strings.ToValidUTF8(trace.Error, "\uFFFD")
@@ -999,14 +996,17 @@ func (e *Engine) finishTurn(ctx context.Context, trace protocol.TurnTrace, send 
 	if e.redactor != nil {
 		trace.UserInput, _ = e.redactor.RedactString(trace.UserInput)
 		trace.Error, _ = e.redactor.RedactString(trace.Error)
-		if err != nil && trace.Error != err.Error() {
-			err = errors.New(trace.Error)
-		}
 		for i := range trace.Tools {
 			t := &trace.Tools[i]
 			t.Args = e.redactor.RedactMap(t.Args)
 			t.Error, _ = e.redactor.RedactString(t.Error)
 		}
+	}
+	if err != nil && trace.Error != err.Error() {
+		err = errors.New(trace.Error)
+	}
+	if err != nil && send != nil {
+		send(protocol.EventError, map[string]any{"error": err.Error()})
 	}
 	trace.Error = security.TruncateAuditDetail(trace.Error)
 	persisted := true

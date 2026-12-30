@@ -14,6 +14,7 @@ import (
 type editorFinishedMsg struct {
 	path     string
 	original string
+	target   string
 	err      error
 }
 
@@ -66,8 +67,23 @@ func configuredEditor() string {
 }
 
 func (m *model) openExternalEditor() tea.Cmd {
+	return m.openExternalEditorFor("", "draft-*.md", m.input.Value())
+}
+
+func (m *model) openPlanEditor() tea.Cmd {
+	text := m.planText()
+	if strings.TrimSpace(text) == "" {
+		return m.showToast("No plan draft yet; run /plan <task> first", true)
+	}
+	return m.openExternalEditorFor("plan", "plan-*.md", text)
+}
+
+func (m *model) openExternalEditorFor(target, pattern, original string) tea.Cmd {
 	editor := configuredEditor()
 	if editor == "" {
+		if target == "plan" {
+			return m.showToast("Set $VISUAL or $EDITOR to edit the plan externally", true)
+		}
 		return m.showToast("Set $VISUAL or $EDITOR to edit the draft externally", true)
 	}
 	argv, err := splitEditorCommand(editor)
@@ -78,13 +94,12 @@ func (m *model) openExternalEditor() tea.Cmd {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return m.showToast("Editor: "+err.Error(), true)
 	}
-	f, err := os.CreateTemp(dir, "draft-*.md")
+	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return m.showToast("Editor: "+err.Error(), true)
 	}
 	path := f.Name()
 	_ = f.Chmod(0o600)
-	original := m.input.Value()
 	if _, err := f.WriteString(original); err != nil {
 		_ = f.Close()
 		_ = os.Remove(path)
@@ -97,23 +112,41 @@ func (m *model) openExternalEditor() tea.Cmd {
 	cmd := exec.Command(argv[0], append(argv[1:], path)...)
 	cmd.Env = os.Environ()
 	return tea.ExecProcess(cmd, func(err error) tea.Msg {
-		return editorFinishedMsg{path: path, original: original, err: err}
+		return editorFinishedMsg{path: path, original: original, target: target, err: err}
 	})
 }
 
 func (m *model) handleEditorFinished(msg editorFinishedMsg) (tea.Model, tea.Cmd) {
 	defer os.Remove(msg.path)
+	label := "draft"
+	if msg.target == "plan" {
+		label = "plan"
+	}
 	if msg.err != nil {
-		m.appendError("External editor failed; draft kept: " + msg.err.Error())
+		m.appendError("External editor failed; " + label + " kept: " + msg.err.Error())
 		return m, nil
 	}
 	data, err := os.ReadFile(msg.path)
 	if err != nil {
-		m.appendError("External editor result unreadable; draft kept: " + err.Error())
+		m.appendError("External editor result unreadable; " + label + " kept: " + err.Error())
 		return m, nil
 	}
 	content := strings.ReplaceAll(string(data), "\r\n", "\n")
 	content = strings.TrimRight(content, "\n")
+	if msg.target == "plan" {
+		if strings.TrimSpace(content) == "" {
+			return m, m.showToast("Plan unchanged (empty file ignored)", true)
+		}
+		if m.plan == nil {
+			m.plan = &planState{active: m.rt.Policy.SessionMode(m.sessionID) == "plan", entry: -1}
+		}
+		if content != msg.original {
+			m.plan.draft = content
+			m.savePlanState()
+			m.showPlan()
+		}
+		return m, m.showToast("Plan updated from external editor (/plan approve to execute)", false)
+	}
 	if content != msg.original {
 		m.input.SetValue(content)
 		m.historyIdx = len(m.history)
