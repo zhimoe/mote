@@ -92,4 +92,13 @@ func TestFooterLineUsesUnifiedStatusLine(t *testing.T) {
 	if strings.Contains(plain, "$") {
 		t.Fatalf("footer should not show cost: %q", plain)
 	}
+	m.inputLines(100)
+	if m.input.Placeholder != defaultInputPlaceholder {
+		t.Fatalf("idle placeholder = %q, want %q", m.input.Placeholder, defaultInputPlaceholder)
+	}
+	m.busy = true
+	m.inputLines(100)
+	if m.input.Placeholder != busyInputPlaceholder {
+		t.Fatalf("busy placeholder = %q, want %q", m.input.Placeholder, busyInputPlaceholder)
+	}
 }

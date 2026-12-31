@@ -28,7 +28,10 @@ import (
 	"github.com/zhimoe/mote/internal/tools"
 )
 
-const defaultInputPlaceholder = "Ask anything · /login · /help · !shell · Ctrl+J newline"
+const (
+	defaultInputPlaceholder = "Ask anything · / commands · @file · !shell · Ctrl+J newline"
+	busyInputPlaceholder    = "Type to steer · Tab queues follow-up"
+)
 
 type eventMsg protocol.Event
 type turnDoneMsg struct {
@@ -2969,6 +2972,13 @@ func commandLabel(item slashCommand) string {
 }
 
 func (m *model) inputLines(width int) ([]string, int, int) {
+	if m.input.Placeholder == defaultInputPlaceholder || m.input.Placeholder == busyInputPlaceholder {
+		if m.busy {
+			m.input.Placeholder = busyInputPlaceholder
+		} else {
+			m.input.Placeholder = defaultInputPlaceholder
+		}
+	}
 	height := max(1, m.input.Height())
 	lines := strings.Split(m.input.View(), "\n")
 	if len(lines) < height {

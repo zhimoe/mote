@@ -32,7 +32,7 @@ func (m *model) applySession(sess protocol.Session, msgs []protocol.Message) {
 	m.autoClosed = false
 	m.menuCacheKey = ""
 	m.input.SetValue("")
-	m.input.Placeholder = "Ask anything · /login · /help · !shell · Ctrl+J newline"
+	m.input.Placeholder = defaultInputPlaceholder
 
 	lastThinking := -1
 	for _, msg := range msgs {
