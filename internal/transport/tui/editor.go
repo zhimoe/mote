@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/zhimoe/mote/internal/config"
 )
 
 type editorFinishedMsg struct {
@@ -78,6 +79,24 @@ func (m *model) openPlanEditor() tea.Cmd {
 	return m.openExternalEditorFor("plan", "plan-*.md", text)
 }
 
+func (m *model) openGlobalConfigEditor() tea.Cmd {
+	editor := configuredEditor()
+	if editor == "" {
+		return m.showToast("Set $VISUAL or $EDITOR to edit "+config.GlobalConfigPath(), true)
+	}
+	argv, err := splitEditorCommand(editor)
+	if err != nil {
+		return m.showToast("Editor: "+err.Error(), true)
+	}
+	path := config.GlobalConfigPath()
+	backup, _ := os.ReadFile(path)
+	cmd := exec.Command(argv[0], append(argv[1:], path)...)
+	cmd.Env = os.Environ()
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		return editorFinishedMsg{path: path, original: string(backup), target: "config", err: err}
+	})
+}
+
 func (m *model) openExternalEditorFor(target, pattern, original string) tea.Cmd {
 	editor := configuredEditor()
 	if editor == "" {
@@ -117,6 +136,24 @@ func (m *model) openExternalEditorFor(target, pattern, original string) tea.Cmd 
 }
 
 func (m *model) handleEditorFinished(msg editorFinishedMsg) (tea.Model, tea.Cmd) {
+	if msg.target == "config" {
+		if msg.err != nil {
+			m.appendError("External editor failed: " + msg.err.Error())
+			return m, nil
+		}
+		if err := config.ValidateGlobalConfigFile(msg.path); err != nil {
+			_ = os.WriteFile(msg.path, []byte(msg.original), 0o600)
+			m.appendError("Invalid config.json (restored previous snapshot): " + err.Error())
+			return m, m.showToast("Invalid config.json — restored previous snapshot", true)
+		}
+		if err := m.rt.ReloadProviderProfiles(m.sessionID); err != nil {
+			m.appendError("Reload config failed: " + err.Error())
+			return m, nil
+		}
+		m.bannerDirty = true
+		m.refreshViewport(true)
+		return m, m.showToast("Updated provider config from "+msg.path, false)
+	}
 	defer os.Remove(msg.path)
 	label := "draft"
 	if msg.target == "plan" {

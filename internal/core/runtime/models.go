@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"maps"
 	"strings"
 
 	"github.com/zhimoe/mote/internal/config"
@@ -137,7 +136,7 @@ func (r *Runtime) LoginProvider(ctx context.Context, sessionID string, spec conf
 	if err := spec.Normalize(); err != nil {
 		return err
 	}
-	entry, err := config.SaveProviderLogin(spec)
+	prof, err := config.SaveProviderLogin(spec)
 	if err != nil {
 		return err
 	}
@@ -148,7 +147,7 @@ func (r *Runtime) LoginProvider(ctx context.Context, sessionID string, spec conf
 	r.mu.Lock()
 	r.Credentials = creds
 	r.Redactor.AddSecrets(creds.AllSecretValues()...)
-	r.Config.ApplyLogin(spec, *entry)
+	r.Config.ApplyLogin(spec, *prof)
 	r.mu.Unlock()
 
 	if err := r.switchModel(sessionID, spec.Provider, spec.Model); err != nil {
@@ -157,6 +156,37 @@ func (r *Runtime) LoginProvider(ctx context.Context, sessionID string, spec conf
 	if sessionID != "" {
 		// Keep the default for sessions created later (forks, new TUI sessions).
 		return r.SwitchModel(spec.Provider, spec.Model)
+	}
+	return nil
+}
+
+// ReloadProviderProfiles reloads provider definitions from global config.json and credentials.json
+// and updates the active session provider when it exists.
+func (r *Runtime) ReloadProviderProfiles(sessionID string) error {
+	r.mu.RLock()
+	ws := r.Config.Workspace
+	trusted := r.Trusted
+	r.mu.RUnlock()
+
+	loaded, creds, err := config.Load(ws, "", trusted)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.Config.Profiles = loaded.Profiles
+	r.Config.DefaultProvider = loaded.DefaultProvider
+	r.Credentials = creds
+	if r.Redactor != nil {
+		r.Redactor.AddSecrets(creds.AllSecretValues()...)
+	}
+	r.mu.Unlock()
+
+	activeProv, activeModel := r.engine.SessionModel(sessionID)
+	if activeProv != "" {
+		if prof, ok := loaded.Profiles[activeProv]; ok {
+			model := cmp.Or(prof.Model, activeModel)
+			_ = r.switchModel(sessionID, activeProv, model)
+		}
 	}
 	return nil
 }
@@ -234,25 +264,9 @@ func (r *Runtime) setDefaultThinkingLevel(level string) (string, error) {
 	prof.ReasoningEffort = level
 	r.mu.Lock()
 	r.Config.Profiles[provName] = prof
-	var next *config.Credentials
-	if r.Credentials != nil {
-		next = &config.Credentials{
-			DefaultProvider: r.Credentials.DefaultProvider,
-			Providers:       maps.Clone(r.Credentials.Providers),
-		}
-		if entry, ok := next.Providers[provName]; ok {
-			entry.ReasoningEffort = level
-			next.Providers[provName] = entry
-			r.Credentials = next
-		} else {
-			next = nil
-		}
-	}
 	r.mu.Unlock()
-	if next != nil {
-		if err := config.SaveCredentials(next); err != nil {
-			return "", err
-		}
+	if err := config.SaveGlobalProviderProfile(provName, prof, false); err != nil {
+		return "", err
 	}
 	r.engine.SetProfile(provName, prof)
 	return level, nil

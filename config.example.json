@@ -19,6 +19,14 @@
       "max_tokens": 32768,
       "context_window": 128000
     },
+    "gemini": {
+      "provider": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-4-neon",
+      "api_key_env": "GEMINI_API_KEY",
+      "max_tokens": 32768,
+      "context_window": 1048576
+    },
     "anthropic": {
       "provider": "anthropic",
       "base_url": "https://api.anthropic.com",

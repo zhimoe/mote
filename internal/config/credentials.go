@@ -6,25 +6,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
-// ProviderCredential holds API key and optional overrides saved by `mote login`.
+// ProviderCredential holds the secret API key stored in credentials.json.
+// Provider definitions (wire protocol, base_url, model, limits, capabilities)
+// live in config.json so secrets stay strictly separated from configuration.
 type ProviderCredential struct {
-	APIKey          string `json:"api_key"`
-	BaseURL         string `json:"base_url,omitempty"`
-	Model           string `json:"model,omitempty"`
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
-	// RequiresAPIKey is false for local OpenAI-compatible endpoints that do not
-	// authenticate. Nil keeps the built-in default (a key is required).
-	RequiresAPIKey *bool `json:"requires_api_key,omitempty"`
+	APIKey string `json:"api_key"`
 }
 
 // Credentials is persisted at ~/.config/mote/credentials.json with 0600 permissions.
 type Credentials struct {
-	DefaultProvider ProviderType                  `json:"default_provider,omitempty"`
-	Providers       map[string]ProviderCredential `json:"providers"`
+	Providers map[string]ProviderCredential `json:"providers"`
 }
 
 // CredentialsPath returns the path to the credentials file.
@@ -94,8 +88,7 @@ func SaveCredentials(creds *Credentials) error {
 	return nil
 }
 
-// RemoveProviderLogin deletes a stored provider credential. If it was the
-// default provider, another usable provider is selected when possible.
+// RemoveProviderLogin deletes a stored provider API key from credentials.json.
 func RemoveProviderLogin(provider string) (bool, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {
@@ -109,21 +102,6 @@ func RemoveProviderLogin(provider string) (bool, error) {
 		return false, nil
 	}
 	delete(creds.Providers, provider)
-	if string(creds.DefaultProvider) == provider {
-		creds.DefaultProvider = ""
-		names := make([]string, 0, len(creds.Providers))
-		for name := range creds.Providers {
-			names = append(names, name)
-		}
-		slices.Sort(names)
-		for _, name := range names {
-			entry := creds.Providers[name]
-			if entry.APIKey != "" || (entry.RequiresAPIKey != nil && !*entry.RequiresAPIKey) {
-				creds.DefaultProvider = ProviderType(name)
-				break
-			}
-		}
-	}
 	if err := SaveCredentials(creds); err != nil {
 		return false, err
 	}

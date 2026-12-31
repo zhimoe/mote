@@ -124,7 +124,6 @@ func TestLogoutProviderSwitchesSession(t *testing.T) {
 	t.Setenv("DEEPSEEK_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	if err := config.SaveCredentials(&config.Credentials{
-		DefaultProvider: config.ProviderDeepSeek,
 		Providers: map[string]config.ProviderCredential{
 			"deepseek": {APIKey: "sk-deepseek"},
 			"openai":   {APIKey: "sk-openai"},

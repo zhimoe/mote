@@ -3,6 +3,7 @@ package tui
 import (
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/textinput"
@@ -20,8 +21,10 @@ const (
 	loginCustomModel
 	loginPickThinking
 	loginCustomName
+	loginCustomProtocol
 	loginCustomBase
 	loginCustomKey
+	loginEditConfirm
 )
 
 type loginOption struct {
@@ -31,17 +34,18 @@ type loginOption struct {
 }
 
 type loginWizard struct {
-	width   int
-	step    loginStep
-	kind    config.ProviderType
-	name    string
-	label   string
-	baseURL string
-	model   string
-	thought string
-	key     string
-	index   int
-	err     string
+	width    int
+	step     loginStep
+	kind     config.ProviderType
+	name     string
+	label    string
+	baseURL  string
+	model    string
+	thought  string
+	key      string
+	isCustom bool
+	index    int
+	err      string
 
 	input   textinput.Model
 	options []loginOption
@@ -58,9 +62,9 @@ func (w *loginWizard) setProviderOptions(current string) {
 	w.options = []loginOption{
 		{label: "DeepSeek", value: "deepseek", desc: "deepseek-flash / deepseek-v4-pro · thinking levels"},
 		{label: "OpenAI", value: "openai", desc: "GPT / o-series models · reasoning effort"},
+		{label: "Gemini", value: "gemini", desc: "gemini-4-neon / gemini-2.5 · Google AI"},
 		{label: "Anthropic", value: "anthropic", desc: "Claude models"},
-		{label: "Qwen", value: "qwen", desc: "Qwen3 Coder / Max / VL · DashScope"},
-		{label: "Other", value: "other", desc: "Custom provider: name, base URL, API key, model"},
+		{label: "Other", value: "other", desc: "Custom provider: ID, wire API, base URL, key, model"},
 	}
 	w.index = 0
 	for i, opt := range w.options {
@@ -101,7 +105,7 @@ func (w *loginWizard) textStep() bool {
 
 func (w *loginWizard) listStep() bool {
 	switch w.step {
-	case loginPickProvider, loginPickModel, loginPickThinking:
+	case loginPickProvider, loginPickModel, loginPickThinking, loginCustomProtocol, loginEditConfirm:
 		return true
 	}
 	return false
@@ -109,21 +113,40 @@ func (w *loginWizard) listStep() bool {
 
 func (w *loginWizard) chooseProvider(index int) {
 	opt := w.options[index]
-	switch opt.value {
-	case "deepseek", "openai", "anthropic":
-		w.name = opt.value
-		w.kind = config.ProviderType(opt.value)
-		w.label = opt.label
-		w.step = loginAPIKey
-		env := "DEEPSEEK_API_KEY"
-		if info, ok := config.ProviderInfo(w.kind); ok {
-			env = info.EnvVar
-		}
-		w.resetInput(w.width, "API key (blank uses $"+env+")", true)
-	case "other":
+	if opt.value == "other" {
+		w.isCustom = true
 		w.step = loginCustomName
-		w.resetInput(w.width, "Provider name, e.g. moonshot or ollama", false)
+		w.resetInput(w.width, "Provider ID, e.g. my-proxy or ollama", false)
+		w.err = ""
+		return
 	}
+	if info, ok := config.ProviderInfo(config.ProviderType(opt.value)); ok {
+		w.isCustom = false
+		w.name = string(info.ID)
+		w.kind = info.ID
+		w.label = info.DisplayName
+		w.step = loginAPIKey
+		w.resetInput(w.width, "API key (blank uses $"+info.EnvVar+")", true)
+		w.err = ""
+		return
+	}
+	w.isCustom = true
+	w.name = opt.value
+	w.label = opt.value
+	w.enterCustomProtocol()
+}
+
+func (w *loginWizard) enterCustomProtocol() {
+	w.options = w.options[:0]
+	for _, proto := range config.WireProtocols {
+		w.options = append(w.options, loginOption{
+			label: proto.ID,
+			value: string(proto.Kind),
+			desc:  proto.Label,
+		})
+	}
+	w.index = 0
+	w.step = loginCustomProtocol
 	w.err = ""
 }
 
@@ -154,7 +177,7 @@ func (w *loginWizard) pickThinking() bool {
 		w.options = append(w.options, loginOption{label: level, value: level})
 	}
 	preferred := "high"
-	if contains(levels, "medium") {
+	if slices.Contains(levels, "medium") {
 		preferred = "medium"
 	}
 	w.index = 0
@@ -192,13 +215,17 @@ func (m *model) updateLogin(msg tea.Msg) (tea.Model, tea.Cmd) {
 		key := msg.String()
 		switch key {
 		case "esc", "ctrl+c":
+			wasEditConfirm := w.step == loginEditConfirm
 			m.login = nil
-			m.progRest = psIdle
-			m.appendNotice("Login cancelled")
+			if wasEditConfirm {
+				m.progRest = psDone
+			} else {
+				m.progRest = psIdle
+				m.appendNotice("Login cancelled")
+			}
 			return m, nil
 		case "enter":
-			m.submitLogin()
-			return m, nil
+			return m, m.submitLogin()
 		case "up", "k":
 			if w.listStep() && len(w.options) > 0 {
 				w.index = (w.index - 1 + len(w.options)) % len(w.options)
@@ -225,10 +252,10 @@ func (m *model) updateLogin(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *model) submitLogin() {
+func (m *model) submitLogin() tea.Cmd {
 	w := m.login
 	if w == nil {
-		return
+		return nil
 	}
 	switch w.step {
 	case loginPickProvider:
@@ -239,58 +266,73 @@ func (m *model) submitLogin() {
 		w.submitAPIKey()
 	case loginPickModel:
 		if len(w.options) > 0 && w.chooseModel(w.index) {
-			m.finishLogin()
+			return m.finishLogin()
 		}
 	case loginCustomModel:
 		model := strings.TrimSpace(sanitizeOutput(w.input.Value()))
 		if model == "" {
 			w.err = "Model ID is required"
-			return
+			return nil
 		}
 		w.model = model
 		if !w.pickThinking() {
-			m.finishLogin()
+			return m.finishLogin()
 		}
 	case loginPickThinking:
 		if len(w.options) > 0 {
 			w.thought = w.options[w.index].value
-			m.finishLogin()
+			return m.finishLogin()
 		}
 	case loginCustomName:
 		name := strings.ToLower(strings.TrimSpace(sanitizeOutput(w.input.Value())))
 		if name == "" {
-			w.err = "Provider name is required"
-			return
+			w.err = "Provider ID is required"
+			return nil
 		}
-		if !validProviderName(name) {
+		if !validProviderName(name) || name == "other" || name == "custom" {
 			w.err = "Use lowercase letters, digits, dot, dash, or underscore"
-			return
+			return nil
 		}
 		w.name = name
-		w.kind = config.ProviderType(name)
 		w.label = name
-		w.step = loginCustomBase
-		w.resetInput(w.width, "Base URL, e.g. https://api.example.com/v1", false)
+		w.enterCustomProtocol()
+	case loginCustomProtocol:
+		if len(w.options) > 0 {
+			w.kind = config.ProviderType(w.options[w.index].value)
+			w.step = loginCustomBase
+			w.resetInput(w.width, "Base URL, e.g. https://api.example.com/v1", false)
+			w.err = ""
+		}
 	case loginCustomBase:
 		base := strings.TrimSpace(sanitizeOutput(w.input.Value()))
 		u, err := url.Parse(base)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			w.err = "Base URL must be an http(s) URL"
-			return
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+			(u.Scheme != "https" && !config.IsLoopbackURL(base)) {
+			w.err = "Use HTTPS or loopback HTTP without credentials, query, or fragment"
+			return nil
 		}
 		w.baseURL = base
 		w.step = loginCustomKey
-		w.resetInput(w.width, "API key (blank for local endpoint)", true)
+		w.resetInput(w.width, "API key (blank for keyless localhost)", true)
 	case loginCustomKey:
 		key := strings.TrimSpace(sanitizeOutput(w.input.Value()))
 		if key == "" && !config.IsLoopbackURL(w.baseURL) {
 			w.err = "API key is required for remote endpoints (localhost may stay blank)"
-			return
+			return nil
 		}
 		w.key = key
 		w.step = loginCustomModel
-		w.resetInput(w.width, "Model ID (required)", false)
+		w.resetInput(w.width, "Default model ID (required)", false)
+	case loginEditConfirm:
+		open := len(w.options) > 0 && w.options[w.index].value == "edit"
+		m.login = nil
+		m.progRest = psDone
+		if open {
+			return m.openGlobalConfigEditor()
+		}
 	}
+	return nil
 }
 
 func (w *loginWizard) submitAPIKey() {
@@ -325,10 +367,10 @@ func (w *loginWizard) submitAPIKey() {
 	w.err = ""
 }
 
-func (m *model) finishLogin() {
+func (m *model) finishLogin() tea.Cmd {
 	w := m.login
 	if w == nil {
-		return
+		return nil
 	}
 	spec := config.LoginSpec{
 		Provider:        w.name,
@@ -340,9 +382,8 @@ func (m *model) finishLogin() {
 	}
 	if err := m.rt.LoginProvider(m.ctx, m.sessionID, spec); err != nil {
 		w.err = err.Error()
-		return
+		return nil
 	}
-	m.login = nil
 	m.progRest = psDone
 	m.bannerDirty = true
 	detail := spec.Provider + "/" + spec.Model
@@ -351,6 +392,19 @@ func (m *model) finishLogin() {
 	}
 	m.appendNotice("Logged in " + detail)
 	m.refreshViewport(true)
+
+	if w.isCustom {
+		w.step = loginEditConfirm
+		w.options = []loginOption{
+			{label: "Done", value: "done", desc: "Use defaults in " + config.GlobalConfigPath()},
+			{label: "Edit config.json in $EDITOR", value: "edit", desc: "Customize context_window, max_tokens, capabilities, pricing, headers"},
+		}
+		w.index = 0
+		w.err = ""
+		return nil
+	}
+	m.login = nil
+	return nil
 }
 
 func (m *model) loginView(width, height int) string {
@@ -384,9 +438,12 @@ func (m *model) loginView(width, height int) string {
 		lines = append(lines, textStyle.Render("Select reasoning effort for "+w.model), "")
 		lines = append(lines, w.optionLines(inner)...)
 	case loginCustomName:
-		lines = append(lines, textStyle.Render("Name this provider"), "")
-		lines = append(lines, mutedStyle.Render("Wire protocol: OpenAI-compatible"), "")
+		lines = append(lines, textStyle.Render("Provider ID"), "")
+		lines = append(lines, mutedStyle.Render("Saved to config.json; API key is stored separately in credentials.json."), "")
 		lines = append(lines, inputBar(w.input.View(), inner))
+	case loginCustomProtocol:
+		lines = append(lines, textStyle.Render("Select wire API protocol for "+w.name), "")
+		lines = append(lines, w.optionLines(inner)...)
 	case loginCustomBase:
 		lines = append(lines, textStyle.Render("Base URL for "+w.name), "")
 		lines = append(lines, inputBar(w.input.View(), inner))
@@ -394,6 +451,9 @@ func (m *model) loginView(width, height int) string {
 		lines = append(lines, textStyle.Render("API key for "+w.name), "")
 		lines = append(lines, mutedStyle.Render("Leave blank for a keyless local endpoint."), "")
 		lines = append(lines, inputBar(w.input.View(), inner))
+	case loginEditConfirm:
+		lines = append(lines, textStyle.Render("Saved "+w.name+"/"+w.model+" — customize model fields?"), "")
+		lines = append(lines, w.optionLines(inner)...)
 	}
 	if w.err != "" {
 		lines = append(lines, "")
@@ -457,13 +517,4 @@ func validProviderName(name string) bool {
 		}
 	}
 	return true
-}
-
-func contains(items []string, want string) bool {
-	for _, item := range items {
-		if item == want {
-			return true
-		}
-	}
-	return false
 }

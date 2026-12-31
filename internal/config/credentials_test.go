@@ -5,7 +5,6 @@ import "testing"
 func TestRemoveProviderLogin(t *testing.T) {
 	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
 	if err := SaveCredentials(&Credentials{
-		DefaultProvider: ProviderDeepSeek,
 		Providers: map[string]ProviderCredential{
 			"deepseek": {APIKey: "sk-deep"},
 			"openai":   {APIKey: "sk-openai"},
@@ -24,8 +23,8 @@ func TestRemoveProviderLogin(t *testing.T) {
 	if _, ok := creds.Providers["deepseek"]; ok {
 		t.Fatal("deepseek credential still present")
 	}
-	if creds.DefaultProvider != ProviderOpenAI {
-		t.Fatalf("default provider = %q, want openai", creds.DefaultProvider)
+	if _, ok := creds.Providers["openai"]; !ok {
+		t.Fatal("openai credential missing")
 	}
 	if removed, err := RemoveProviderLogin("missing"); err != nil || removed {
 		t.Fatalf("missing remove = %v, %v", removed, err)

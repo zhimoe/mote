@@ -1,9 +1,14 @@
 package config
 
 import (
+	"cmp"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -11,7 +16,38 @@ import (
 
 var providerNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
-// LoginSpec describes one provider credential saved by `mote login` or the TUI
+// WireProtocolOption describes one supported wire protocol for custom providers.
+type WireProtocolOption struct {
+	Kind  ProviderType
+	ID    string
+	Label string
+}
+
+// WireProtocols lists the four supported wire protocols for custom providers.
+var WireProtocols = []WireProtocolOption{
+	{Kind: ProviderOpenAI, ID: "openai-completions", Label: "OpenAI Chat Completions"},
+	{Kind: ProviderResponses, ID: "openai-responses", Label: "OpenAI Responses"},
+	{Kind: ProviderAnthropic, ID: "anthropic-messages", Label: "Anthropic Messages"},
+	{Kind: ProviderGemini, ID: "google-generative-ai", Label: "Google Gemini"},
+}
+
+// ParseWireProtocol normalizes a user-provided wire protocol identifier.
+func ParseWireProtocol(raw string) (ProviderType, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "openai", "openai-completions", "openai_chat", "chat":
+		return ProviderOpenAI, true
+	case "2", "responses", "openai-responses", "openai_responses":
+		return ProviderResponses, true
+	case "3", "anthropic", "anthropic-messages":
+		return ProviderAnthropic, true
+	case "4", "gemini", "google", "google-generative-ai":
+		return ProviderGemini, true
+	default:
+		return "", false
+	}
+}
+
+// LoginSpec describes one provider login saved by `mote login` or the TUI
 // `/login` wizard. Provider is the profile/credential key, Kind selects the
 // wire adapter, and ReasoningEffort is normalized to a thinking level.
 type LoginSpec struct {
@@ -45,19 +81,24 @@ func (s *LoginSpec) Normalize() error {
 	if !providerNamePattern.MatchString(s.Provider) {
 		return fmt.Errorf("provider %q must use lowercase letters, digits, dot, dash, or underscore", s.Provider)
 	}
-	if s.Kind == "" {
-		s.Kind = ProviderType(s.Provider)
-	}
-	_, builtin := ProviderInfo(ProviderType(s.Provider))
-	if info, ok := ProviderInfo(ProviderType(s.Provider)); ok {
+	info, builtin := ProviderInfo(ProviderType(s.Provider))
+	if builtin {
 		s.Kind = info.ID
-		s.BaseURL = cmpOr(s.BaseURL, info.DefaultURL)
-		s.Model = cmpOr(s.Model, info.DefaultModel)
+		s.BaseURL = cmp.Or(s.BaseURL, info.DefaultURL)
+		s.Model = cmp.Or(s.Model, info.DefaultModel)
 		if s.APIKey == "" {
 			s.APIKey = strings.TrimSpace(os.Getenv(info.EnvVar))
 		}
 		if s.APIKey == "" {
 			return fmt.Errorf("API key is required for %s (or set %s)", info.DisplayName, info.EnvVar)
+		}
+	} else {
+		if s.Kind == "" || s.Kind == ProviderType(s.Provider) {
+			s.Kind = ProviderOpenAI
+		} else if parsed, ok := ParseWireProtocol(string(s.Kind)); ok {
+			s.Kind = parsed
+		} else {
+			return fmt.Errorf("unsupported wire protocol %q (use openai, responses, anthropic, or gemini)", s.Kind)
 		}
 	}
 	if s.Model == "" {
@@ -70,8 +111,13 @@ func (s *LoginSpec) Normalize() error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("base URL %q must be an http(s) URL", s.BaseURL)
 	}
-	if !builtin && s.APIKey == "" && !s.Keyless && !IsLoopbackURL(s.BaseURL) {
-		return fmt.Errorf("API key is required for remote custom provider %q (set keyless=true or use localhost for keyless endpoints)", s.Provider)
+	if !builtin {
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !IsLoopbackURL(s.BaseURL)) {
+			return fmt.Errorf("base URL %q must use HTTPS or loopback HTTP without credentials, query, or fragment", s.BaseURL)
+		}
+		if s.APIKey == "" && !s.Keyless && !IsLoopbackURL(s.BaseURL) {
+			return fmt.Errorf("API key is required for remote custom provider %q (set keyless=true or use localhost for keyless endpoints)", s.Provider)
+		}
 	}
 	if s.ContextWindow < 0 {
 		return fmt.Errorf("context_window must be non-negative")
@@ -93,67 +139,47 @@ func (s *LoginSpec) Normalize() error {
 	return nil
 }
 
-// SaveProviderLogin normalizes spec, atomically stores it in credentials.json,
-// and makes it the default provider.
-func SaveProviderLogin(spec LoginSpec) (*ProviderCredential, error) {
-	if err := spec.Normalize(); err != nil {
-		return nil, err
+// BuildProfile constructs the persisted ProviderProfile for a normalized LoginSpec.
+func (s LoginSpec) BuildProfile(existing *ProviderProfile) ProviderProfile {
+	var prof ProviderProfile
+	if existing != nil {
+		prof = *existing
 	}
-	creds, err := LoadCredentials()
-	if err != nil {
-		return nil, err
-	}
-	entry := ProviderCredential{
-		APIKey:          spec.APIKey,
-		BaseURL:         spec.BaseURL,
-		Model:           spec.Model,
-		ReasoningEffort: spec.ReasoningEffort,
-	}
-	if _, builtin := ProviderInfo(ProviderType(spec.Provider)); !builtin && spec.APIKey == "" {
-		noKey := false
-		entry.RequiresAPIKey = &noKey
-	}
-	creds.Providers[spec.Provider] = entry
-	creds.DefaultProvider = ProviderType(spec.Provider)
-	if err := SaveCredentials(creds); err != nil {
-		return nil, err
-	}
-	return &entry, nil
-}
+	prof.Provider = s.Kind
+	prof.BaseURL = s.BaseURL
+	prof.Model = s.Model
+	prof.ReasoningEffort = s.ReasoningEffort
 
-// ApplyLogin updates the in-memory config so a freshly saved credential takes
-// effect without a restart.
-func (c *Config) ApplyLogin(spec LoginSpec, entry ProviderCredential) {
-	prof := c.Profiles[spec.Provider]
-	prof.Provider = spec.Kind
-	prof.BaseURL = spec.BaseURL
-	prof.Model = spec.Model
-	prof.ReasoningEffort = spec.ReasoningEffort
-	prof.RequiresAPIKey = entry.RequiresAPIKey
-	if info, ok := ProviderInfo(ProviderType(spec.Provider)); ok {
+	info, builtin := ProviderInfo(ProviderType(s.Provider))
+	if builtin {
 		prof.APIKeyEnv = info.EnvVar
 		prof.RequiresAPIKey = nil
+	} else if s.APIKey == "" && (s.Keyless || IsLoopbackURL(s.BaseURL)) {
+		prof.RequiresAPIKey = new(false)
+	} else {
+		prof.RequiresAPIKey = nil
 	}
-	if spec.ContextWindow > 0 {
-		prof.ContextWindow = spec.ContextWindow
+
+	if s.ContextWindow > 0 {
+		prof.ContextWindow = s.ContextWindow
 	}
-	if spec.MaxTokens > 0 {
-		prof.MaxTokens = spec.MaxTokens
+	if s.MaxTokens > 0 {
+		prof.MaxTokens = s.MaxTokens
 	}
-	if spec.Vision != nil || spec.Reasoning != nil {
+	if s.Vision != nil || s.Reasoning != nil {
 		var caps ModelCapabilities
 		if prof.Capabilities != nil {
 			caps = *prof.Capabilities
 		}
-		if spec.Vision != nil {
-			caps.Vision = new(*spec.Vision)
+		if s.Vision != nil {
+			caps.Vision = new(*s.Vision)
 		}
-		if spec.Reasoning != nil {
-			caps.Reasoning = new(*spec.Reasoning)
+		if s.Reasoning != nil {
+			caps.Reasoning = new(*s.Reasoning)
 		}
 		prof.Capabilities = &caps
 	}
-	if catalogSpec, _, ok := LookupModelSpec(string(spec.Kind), spec.Model); ok {
+	if catalogSpec, _, ok := LookupModelSpec(string(s.Kind), s.Model); ok {
 		if prof.ContextWindow <= 0 && catalogSpec.Limits.Context > 0 {
 			prof.ContextWindow = catalogSpec.Limits.Context
 		}
@@ -162,11 +188,180 @@ func (c *Config) ApplyLogin(spec LoginSpec, entry ProviderCredential) {
 		}
 	}
 	if prof.MaxTokens <= 0 {
-		prof.MaxTokens = 16384
+		if builtin && info.ID == ProviderDeepSeek {
+			prof.MaxTokens = 65536
+		} else {
+			prof.MaxTokens = 16384
+		}
 	}
 	if prof.ContextWindow <= 0 {
 		prof.ContextWindow = 128000
 	}
+	if !builtin {
+		if prof.Capabilities == nil {
+			prof.Capabilities = &ModelCapabilities{
+				Vision:    new(true),
+				Reasoning: new(false),
+			}
+		}
+		if prof.Prices == nil {
+			prof.Prices = &Prices{}
+		}
+	}
+	return prof
+}
+
+// SaveGlobalProviderProfile atomically updates profiles[provider] (and optionally
+// default_provider) inside ~/.config/mote/config.json while preserving all other fields.
+func SaveGlobalProviderProfile(provider string, prof ProviderProfile, setDefault bool) error {
+	path := GlobalConfigPath()
+	root, err := loadRawGlobalConfig(path)
+	if err != nil {
+		return err
+	}
+	profiles := map[string]ProviderProfile{}
+	if rawProfs, ok := root["profiles"]; ok {
+		if err := json.Unmarshal(rawProfs, &profiles); err != nil {
+			return fmt.Errorf("parse profiles in %s: %w", path, err)
+		}
+	}
+	profiles[provider] = prof
+	encodedProfs, err := json.Marshal(profiles)
+	if err != nil {
+		return fmt.Errorf("marshal profiles: %w", err)
+	}
+	root["profiles"] = encodedProfs
+	if setDefault {
+		encodedDef, err := json.Marshal(provider)
+		if err != nil {
+			return fmt.Errorf("marshal default_provider: %w", err)
+		}
+		root["default_provider"] = encodedDef
+	}
+	return writeRawGlobalConfig(path, root)
+}
+
+// SaveGlobalDefaultProvider atomically updates default_provider in ~/.config/mote/config.json.
+func SaveGlobalDefaultProvider(provider ProviderType) error {
+	path := GlobalConfigPath()
+	root, err := loadRawGlobalConfig(path)
+	if err != nil {
+		return err
+	}
+	if provider == "" {
+		delete(root, "default_provider")
+	} else {
+		encodedDef, err := json.Marshal(string(provider))
+		if err != nil {
+			return fmt.Errorf("marshal default_provider: %w", err)
+		}
+		root["default_provider"] = encodedDef
+	}
+	return writeRawGlobalConfig(path, root)
+}
+
+func loadRawGlobalConfig(path string) (map[string]jsontext.Value, error) {
+	root := make(map[string]jsontext.Value)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return root, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return root, nil
+	}
+	if err := json.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return root, nil
+}
+
+func writeRawGlobalConfig(path string, root map[string]jsontext.Value) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	data, err := json.Marshal(root, jsontext.WithIndent("  "))
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", path, err)
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename %s: %w", path, err)
+	}
+	cleanup = false
+	return nil
+}
+
+// SaveProviderLogin normalizes spec, writes the provider profile & default_provider
+// into ~/.config/mote/config.json, and stores only the API key (when present) into
+// ~/.config/mote/credentials.json (0600).
+func SaveProviderLogin(spec LoginSpec) (*ProviderProfile, error) {
+	if err := spec.Normalize(); err != nil {
+		return nil, err
+	}
+
+	var existing *ProviderProfile
+	if rawRoot, err := loadRawGlobalConfig(GlobalConfigPath()); err == nil {
+		if rawProfs, ok := rawRoot["profiles"]; ok {
+			var profs map[string]ProviderProfile
+			if json.Unmarshal(rawProfs, &profs) == nil {
+				if p, ok := profs[spec.Provider]; ok {
+					existing = &p
+				}
+			}
+		}
+	}
+	prof := spec.BuildProfile(existing)
+	if err := SaveGlobalProviderProfile(spec.Provider, prof, true); err != nil {
+		return nil, err
+	}
+
+	creds, err := LoadCredentials()
+	if err != nil {
+		return nil, err
+	}
+	if spec.APIKey != "" {
+		creds.Providers[spec.Provider] = ProviderCredential{APIKey: spec.APIKey}
+		if err := SaveCredentials(creds); err != nil {
+			return nil, err
+		}
+	} else if _, ok := creds.Providers[spec.Provider]; ok {
+		delete(creds.Providers, spec.Provider)
+		if err := SaveCredentials(creds); err != nil {
+			return nil, err
+		}
+	}
+	return &prof, nil
+}
+
+// ApplyLogin updates the in-memory config so a freshly saved login takes
+// effect without a restart.
+func (c *Config) ApplyLogin(spec LoginSpec, prof ProviderProfile) {
 	if c.Profiles == nil {
 		c.Profiles = make(map[string]ProviderProfile)
 	}
@@ -256,13 +451,7 @@ func ClampThinkingLevel(kind ProviderType, model, level string) string {
 		}
 	}
 	order := []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
-	start := -1
-	for i, candidate := range order {
-		if candidate == level {
-			start = i
-			break
-		}
-	}
+	start := slices.Index(order, level)
 	if start < 0 {
 		return levels[0]
 	}
@@ -285,12 +474,7 @@ func ValidThinkingLevel(kind ProviderType, model, level string) bool {
 	if level == "" {
 		return true
 	}
-	for _, candidate := range ThinkingLevelsFor(kind, model) {
-		if candidate == level {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ThinkingLevelsFor(kind, model), level)
 }
 
 func cleanField(s string) string {
@@ -301,11 +485,4 @@ func cleanField(s string) string {
 		}
 		return r
 	}, s)
-}
-
-func cmpOr(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return a
-	}
-	return b
 }

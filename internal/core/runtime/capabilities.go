@@ -184,8 +184,7 @@ func (r *Runtime) ModelsCatalog(sessionID string) ModelsReport {
 	var creds *config.Credentials
 	if r.Credentials != nil {
 		creds = &config.Credentials{
-			DefaultProvider: r.Credentials.DefaultProvider,
-			Providers:       maps.Clone(r.Credentials.Providers),
+			Providers: maps.Clone(r.Credentials.Providers),
 		}
 	}
 	r.mu.RUnlock()

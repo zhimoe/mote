@@ -406,7 +406,10 @@ func TestSlashThinkingUpdatesProfileAndNotice(t *testing.T) {
 func TestLoginWizardAnthropicFlow(t *testing.T) {
 	m, rt := newTestModel(t, "")
 	m.login = newLoginWizard(m.contentWidth(), "deepseek")
-	m.login.chooseProvider(2)
+	if len(m.login.options) != 5 || m.login.options[2].value != "gemini" || m.login.options[4].value != "other" {
+		t.Fatalf("options = %+v, want 4 primary (deepseek/openai/gemini/anthropic) + other", m.login.options)
+	}
+	m.login.chooseProvider(3)
 	if m.login.kind != config.ProviderAnthropic || m.login.step != loginAPIKey {
 		t.Fatalf("kind=%v step=%v, want anthropic API key", m.login.kind, m.login.step)
 	}
@@ -424,6 +427,44 @@ func TestLoginWizardAnthropicFlow(t *testing.T) {
 	}
 	if prov, model := rt.SessionModel(m.sessionID); prov != "anthropic" || model != "claude-sonnet-4-20250514" {
 		t.Fatalf("session model = %s/%s", prov, model)
+	}
+}
+
+func TestLoginWizardCustomProtocolAndEditorPrompt(t *testing.T) {
+	m, rt := newTestModel(t, "")
+	m.login = newLoginWizard(m.contentWidth(), "deepseek")
+	m.login.chooseProvider(4) // Other
+	if m.login.step != loginCustomName {
+		t.Fatalf("step = %v, want loginCustomName", m.login.step)
+	}
+	m.login.input.SetValue("my-proxy")
+	m.submitLogin()
+	if m.login.step != loginCustomProtocol {
+		t.Fatalf("step = %v, want loginCustomProtocol", m.login.step)
+	}
+	m.login.index = 1 // openai-responses
+	m.submitLogin()
+	if m.login.step != loginCustomBase || m.login.kind != config.ProviderResponses {
+		t.Fatalf("step=%v kind=%v, want loginCustomBase + responses", m.login.step, m.login.kind)
+	}
+	m.login.input.SetValue("https://proxy.example.com/v1")
+	m.submitLogin()
+	m.login.input.SetValue("sk-proxy-key")
+	m.submitLogin()
+	m.login.input.SetValue("custom-coder")
+	m.submitLogin()
+	if m.login == nil || m.login.step != loginEditConfirm {
+		t.Fatalf("expected loginEditConfirm step after custom save, got %+v", m.login)
+	}
+	m.submitLogin() // default option: Done
+	if m.login != nil {
+		t.Fatal("wizard did not close after Done")
+	}
+	if prov, model := rt.SessionModel(m.sessionID); prov != "my-proxy" || model != "custom-coder" {
+		t.Fatalf("session model = %s/%s", prov, model)
+	}
+	if got := rt.Config.Profiles["my-proxy"].Provider; got != config.ProviderResponses {
+		t.Fatalf("wire protocol = %q, want responses", got)
 	}
 }
 
@@ -464,10 +505,17 @@ func TestLoginWizardDeepSeekFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"deepseek"`, `"sk-test-deepseek"`, `"reasoning_effort":"high"`} {
+	for _, want := range []string{`"deepseek"`, `"sk-test-deepseek"`} {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("credentials missing %s: %s", want, data)
 		}
+	}
+	cfgData, err := os.ReadFile(config.GlobalConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cfgData), `"reasoning_effort": "high"`) {
+		t.Fatalf("config.json missing reasoning_effort: %s", cfgData)
 	}
 	plain := xansi.Strip(m.View().Content)
 	if !strings.Contains(plain, "Logged in deepseek/deepseek-flash · thinking high") {
@@ -559,11 +607,16 @@ func TestLoginWizardCustomKeyless(t *testing.T) {
 	m.login.chooseProvider(len(m.login.options) - 1)
 	m.login.input.SetValue("local")
 	m.submitLogin()
+	m.submitLogin() // default wire API protocol: openai-completions
 	m.login.input.SetValue("http://127.0.0.1:1234/v1")
 	m.submitLogin()
 	m.submitLogin() // blank API key allowed on loopback
 	m.login.input.SetValue("qwen3")
 	m.submitLogin()
+	if m.login == nil || m.login.step != loginEditConfirm {
+		t.Fatalf("expected edit confirmation step: %+v", m.login)
+	}
+	m.submitLogin() // Done
 	if m.login != nil {
 		t.Fatalf("wizard did not close: %v", m.login.err)
 	}

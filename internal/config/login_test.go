@@ -1,14 +1,16 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
 
 func TestSaveProviderLoginCustomKeyless(t *testing.T) {
 	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
-	_, err := SaveProviderLogin(LoginSpec{
+	prof, err := SaveProviderLogin(LoginSpec{
 		Provider:        "Local",
+		Kind:            ProviderOpenAI,
 		BaseURL:         "http://127.0.0.1:1234/v1",
 		Model:           "qwen3",
 		ReasoningEffort: "low",
@@ -16,28 +18,72 @@ func TestSaveProviderLoginCustomKeyless(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if prof.RequiresAPIKey == nil || *prof.RequiresAPIKey {
+		t.Fatalf("profile = %+v", prof)
+	}
 	creds, err := LoadCredentials()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if creds.DefaultProvider != "local" {
-		t.Fatalf("default provider = %q", creds.DefaultProvider)
-	}
-	entry, ok := creds.Providers["local"]
-	if !ok || entry.RequiresAPIKey == nil || *entry.RequiresAPIKey {
-		t.Fatalf("credential = %+v", entry)
+	if _, ok := creds.Providers["local"]; ok {
+		t.Fatalf("keyless local provider should not store empty credential: %+v", creds.Providers["local"])
 	}
 
 	cfg, _, err := Load(t.TempDir(), "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	prof := cfg.Profiles["local"]
-	if prof.BaseURL != "http://127.0.0.1:1234/v1" || prof.Model != "qwen3" || prof.ReasoningEffort != "low" {
-		t.Fatalf("profile = %+v", prof)
+	if cfg.DefaultProvider != "local" {
+		t.Fatalf("default provider = %q, want local", cfg.DefaultProvider)
 	}
-	if !prof.Keyless() {
-		t.Fatalf("expected keyless custom profile: %+v", prof)
+	loaded := cfg.Profiles["local"]
+	if loaded.Provider != ProviderOpenAI || loaded.BaseURL != "http://127.0.0.1:1234/v1" || loaded.Model != "qwen3" || loaded.ReasoningEffort != "low" {
+		t.Fatalf("profile = %+v", loaded)
+	}
+	if !loaded.Keyless() {
+		t.Fatalf("expected keyless custom profile: %+v", loaded)
+	}
+}
+
+func TestSaveProviderLoginCustomProtocolAndSeparation(t *testing.T) {
+	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
+	_, err := SaveProviderLogin(LoginSpec{
+		Provider:      "my-gateway",
+		Kind:          ProviderResponses,
+		BaseURL:       "https://gateway.example.com/v1",
+		Model:         "custom-coder",
+		APIKey:        "sk-custom-secret",
+		ContextWindow: 256000,
+		MaxTokens:     32768,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Secret lives only in credentials.json, never in config.json.
+	rawCfg, err := os.ReadFile(GlobalConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawCfg), "sk-custom-secret") {
+		t.Fatalf("config.json must not contain API key: %s", rawCfg)
+	}
+	if err := ValidateGlobalConfigFile(GlobalConfigPath()); err != nil {
+		t.Fatalf("ValidateGlobalConfigFile failed: %v", err)
+	}
+	creds, err := LoadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds.Providers["my-gateway"].APIKey != "sk-custom-secret" {
+		t.Fatalf("credential = %+v", creds.Providers["my-gateway"])
+	}
+	cfg, _, err := Load(t.TempDir(), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := cfg.Profiles["my-gateway"]
+	if prof.Provider != ProviderResponses || prof.ContextWindow != 256000 || prof.MaxTokens != 32768 {
+		t.Fatalf("profile = %+v", prof)
 	}
 }
 
@@ -52,7 +98,7 @@ func TestSaveProviderLoginBuiltinKeyAndDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry := creds.Providers["deepseek"]
-	if entry.APIKey != "env-key" || entry.BaseURL != "https://api.deepseek.com/v1" {
+	if entry.APIKey != "env-key" {
 		t.Fatalf("entry = %+v", entry)
 	}
 	cfg, _, err := Load(t.TempDir(), "", false)
@@ -62,6 +108,19 @@ func TestSaveProviderLoginBuiltinKeyAndDefaults(t *testing.T) {
 	prof := cfg.Profiles["deepseek"]
 	if prof.Provider != ProviderDeepSeek || prof.Model != "deepseek-flash" || prof.ContextWindow != 1000000 {
 		t.Fatalf("profile = %+v", prof)
+	}
+}
+
+func TestPrimaryLoginProviders(t *testing.T) {
+	got := PrimaryLoginProviders()
+	if len(got) != 4 {
+		t.Fatalf("len(PrimaryLoginProviders) = %d, want 4", len(got))
+	}
+	want := []ProviderType{ProviderDeepSeek, ProviderOpenAI, ProviderGemini, ProviderAnthropic}
+	for i, w := range want {
+		if got[i].ID != w {
+			t.Fatalf("PrimaryLoginProviders[%d] = %q, want %q", i, got[i].ID, w)
+		}
 	}
 }
 
@@ -113,9 +172,10 @@ func TestClampThinkingLevel(t *testing.T) {
 func TestProviderLoginRejectsBadInput(t *testing.T) {
 	t.Setenv("MOTE_CONFIG_DIR", t.TempDir())
 	cases := []LoginSpec{
-		{Provider: "bad name", BaseURL: "http://x", Model: "m"},
-		{Provider: "custom", BaseURL: "ftp://example.com", Model: "m"},
-		{Provider: "custom", BaseURL: "http://example.com", Model: ""},
+		{Provider: "bad name", BaseURL: "https://example.com/v1", Model: "m", APIKey: "k"},
+		{Provider: "custom", BaseURL: "ftp://example.com", Model: "m", APIKey: "k"},
+		{Provider: "custom", BaseURL: "http://example.com/v1", Model: "m", APIKey: "k"},
+		{Provider: "custom", BaseURL: "https://example.com/v1", Model: "", APIKey: "k"},
 	}
 	for _, spec := range cases {
 		if _, err := SaveProviderLogin(spec); err == nil {

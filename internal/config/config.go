@@ -36,7 +36,7 @@ type BuiltinProviderInfo struct {
 	EnvVar       string
 }
 
-// BuiltinProviders lists the three primary providers supported out of the box.
+// BuiltinProviders lists the built-in providers supported out of the box.
 var BuiltinProviders = []BuiltinProviderInfo{
 	{
 		ID:           ProviderDeepSeek,
@@ -55,6 +55,14 @@ var BuiltinProviders = []BuiltinProviderInfo{
 		EnvVar:       "OPENAI_API_KEY",
 	},
 	{
+		ID:           ProviderGemini,
+		DisplayName:  "Gemini",
+		DefaultURL:   "https://generativelanguage.googleapis.com/v1beta",
+		DefaultModel: "gemini-4-neon",
+		Models:       []string{"gemini-4-neon", "gemini-2.5-pro", "gemini-2.5-flash"},
+		EnvVar:       "GEMINI_API_KEY",
+	},
+	{
 		ID:           ProviderAnthropic,
 		DisplayName:  "Anthropic",
 		DefaultURL:   "https://api.anthropic.com",
@@ -70,6 +78,31 @@ var BuiltinProviders = []BuiltinProviderInfo{
 		Models:       []string{"qwen3-coder-plus", "qwen3.5-plus", "qwen3-max", "qwen-vl-max", "qwen-plus", "qwen-turbo"},
 		EnvVar:       "DASHSCOPE_API_KEY",
 	},
+}
+
+// PrimaryLoginProviderIDs defines the four primary providers shown in the
+// top-level interactive login menu (followed by Other).
+var PrimaryLoginProviderIDs = []ProviderType{
+	ProviderDeepSeek,
+	ProviderOpenAI,
+	ProviderGemini,
+	ProviderAnthropic,
+}
+
+// PrimaryLoginProviders returns the ordered four primary providers for login menus.
+func PrimaryLoginProviders() []BuiltinProviderInfo {
+	out := make([]BuiltinProviderInfo, 0, len(PrimaryLoginProviderIDs))
+	for _, id := range PrimaryLoginProviderIDs {
+		if info, ok := ProviderInfo(id); ok {
+			out = append(out, info)
+		}
+	}
+	return out
+}
+
+// GlobalConfigPath returns the path to the global config.json file.
+func GlobalConfigPath() string {
+	return filepath.Join(ConfigDir(), "config.json")
 }
 
 // ProviderInfo looks up a built-in provider by ID.
@@ -441,6 +474,8 @@ func Default() Config {
 			cw = 200000
 		case ProviderDeepSeek, ProviderQwen:
 			cw = 1000000
+		case ProviderGemini:
+			cw = 1048576
 		}
 		maxTokens := 32768
 		if p.ID == ProviderDeepSeek {
@@ -553,28 +588,12 @@ func Load(workspace string, configPath string, trustProject bool) (Config, *Cred
 	if err != nil {
 		return cfg, nil, err
 	}
-	if creds.DefaultProvider != "" {
-		cfg.DefaultProvider = creds.DefaultProvider
-	}
 	if cfg.Profiles == nil {
 		cfg.Profiles = make(map[string]ProviderProfile)
 	}
-	for name, entry := range creds.Providers {
-		prof := cfg.Profiles[name]
+	for name, prof := range cfg.Profiles {
 		if prof.Provider == "" {
 			prof.Provider = ProviderType(name)
-		}
-		if entry.BaseURL != "" {
-			prof.BaseURL = entry.BaseURL
-		}
-		if entry.Model != "" {
-			prof.Model = entry.Model
-		}
-		if entry.ReasoningEffort != "" {
-			prof.ReasoningEffort = entry.ReasoningEffort
-		}
-		if entry.RequiresAPIKey != nil {
-			prof.RequiresAPIKey = entry.RequiresAPIKey
 		}
 		if prof.MaxTokens <= 0 {
 			prof.MaxTokens = 32768
@@ -825,6 +844,15 @@ func GlobalBrowserSettings() (Config, error) {
 	return cfg, nil
 }
 
+// ValidateGlobalConfigFile parses and validates a user config.json file strictly.
+func ValidateGlobalConfigFile(path string) error {
+	cfg := Default()
+	if err := mergeConfigFile(&cfg, path); err != nil {
+		return err
+	}
+	return cfg.Validate()
+}
+
 func mergeConfigFile(cfg *Config, path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -959,7 +987,11 @@ func validateProviderProfile(name string, p *ProviderProfile) error {
 	if p.ThinkingBudget != 0 && (p.ThinkingBudget < 1024 || p.ThinkingBudget >= cmp.Or(p.MaxTokens, 32768)) {
 		return fmt.Errorf("invalid thinking_budget in %q", name)
 	}
-	p.ReasoningEffort = ClampThinkingLevel(p.Provider, p.Model, p.ReasoningEffort)
+	if _, builtin := ProviderInfo(ProviderType(name)); builtin || ProviderType(name) == ProviderResponses {
+		p.ReasoningEffort = ClampThinkingLevel(p.Provider, p.Model, p.ReasoningEffort)
+	} else {
+		p.ReasoningEffort = NormalizeThinkingLevel(p.ReasoningEffort)
+	}
 	return nil
 }
 

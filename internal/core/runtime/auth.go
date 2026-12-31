@@ -42,7 +42,11 @@ func (r *Runtime) LogoutProvider(_ context.Context, sessionID, provider string) 
 
 	r.mu.Lock()
 	r.Credentials = creds
-	r.Config.DefaultProvider = creds.DefaultProvider
+	next := nextUsableProvider(r.Config.Profiles, creds)
+	if string(r.Config.DefaultProvider) == provider {
+		r.Config.DefaultProvider = config.ProviderType(next)
+		_ = config.SaveGlobalDefaultProvider(r.Config.DefaultProvider)
+	}
 	envKey := ""
 	if prof, ok := r.Config.Profiles[provider]; ok {
 		envKey = prof.APIKeyEnv
@@ -71,7 +75,6 @@ func (r *Runtime) LogoutProvider(_ context.Context, sessionID, provider string) 
 		return out, nil
 	}
 
-	next := nextUsableProvider(creds)
 	if next == "" {
 		r.engine.SetProvider("", "", nil)
 		if sessionID != "" {
@@ -86,19 +89,29 @@ func (r *Runtime) LogoutProvider(_ context.Context, sessionID, provider string) 
 	return out, nil
 }
 
-func nextUsableProvider(creds *config.Credentials) string {
-	if creds == nil || len(creds.Providers) == 0 {
-		return ""
+func nextUsableProvider(profiles map[string]config.ProviderProfile, creds *config.Credentials) string {
+	if creds != nil && len(creds.Providers) > 0 {
+		names := make([]string, 0, len(creds.Providers))
+		for name := range creds.Providers {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			if strings.TrimSpace(creds.Providers[name].APIKey) != "" {
+				return name
+			}
+		}
 	}
-	names := make([]string, 0, len(creds.Providers))
-	for name := range creds.Providers {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, name := range names {
-		entry := creds.Providers[name]
-		if entry.APIKey != "" || (entry.RequiresAPIKey != nil && !*entry.RequiresAPIKey) {
-			return name
+	if len(profiles) > 0 {
+		names := make([]string, 0, len(profiles))
+		for name := range profiles {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			if profiles[name].Keyless() {
+				return name
+			}
 		}
 	}
 	return ""

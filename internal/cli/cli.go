@@ -63,6 +63,33 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
+	case "auth":
+		if len(args) >= 2 && args[1] == "login" {
+			if err := runLogin(args[2:], stdin, stdout, stderr); err != nil {
+				fmt.Fprintf(stderr, "login error: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		if len(args) >= 2 && args[1] == "logout" {
+			if len(args) < 3 {
+				fmt.Fprintln(stderr, "usage: mote auth logout <provider>")
+				return 2
+			}
+			removed, err := config.RemoveProviderLogin(args[2])
+			if err != nil {
+				fmt.Fprintf(stderr, "logout error: %v\n", err)
+				return 1
+			}
+			if removed {
+				fmt.Fprintf(stdout, "Removed stored API key for %q\n", args[2])
+			} else {
+				fmt.Fprintf(stdout, "No stored API key for %q\n", args[2])
+			}
+			return 0
+		}
+		fmt.Fprintln(stderr, "usage: mote auth login|logout [options]")
+		return 2
 	case "tui":
 		return runTUIContext(args[1:], stdout, stderr)
 	case "run", "exec":
