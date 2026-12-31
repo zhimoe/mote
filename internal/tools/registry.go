@@ -16,6 +16,19 @@ import (
 	"github.com/zhimoe/mote/internal/protocol"
 )
 
+type searchLinkKey struct{}
+
+// WithSearchLinkRecorder collects structured targets, never snippets or model text.
+func WithSearchLinkRecorder(ctx context.Context, record func(string)) context.Context {
+	return context.WithValue(ctx, searchLinkKey{}, record)
+}
+
+func RecordSearchLink(ctx context.Context, raw string) {
+	if record, ok := ctx.Value(searchLinkKey{}).(func(string)); ok {
+		record(raw)
+	}
+}
+
 // Tool is the unified interface for built-in, MCP, plugin, browser, and codemode tools.
 type Tool interface {
 	Name() string

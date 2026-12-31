@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zhimoe/mote/internal/tools"
 )
 
 type redirectTransport struct{ url string }
@@ -20,6 +22,19 @@ func (rt redirectTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	rr.Header = r.Header.Clone()
 	return http.DefaultTransport.RoundTrip(rr)
 }
+func TestSearchLinksOnlyFromResultTargets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.org%2Fguide&amp;rut=abc" class="result__a">https://other.example.org</a>`))
+	}))
+	defer srv.Close()
+	var links []string
+	ctx := tools.WithSearchLinkRecorder(t.Context(), func(link string) { links = append(links, link) })
+	_, err := searchDuckDuckGo(ctx, &http.Client{Transport: redirectTransport{srv.URL}}, "docs", 5)
+	if err != nil || len(links) != 1 || links[0] != "https://docs.example.org/guide" {
+		t.Fatal(links, err)
+	}
+}
+
 func TestProviders(t *testing.T) {
 	for name, fn := range map[string]func(context.Context, *http.Client, string, string, int) (string, error){
 		"brave": searchBrave, "tavily": searchTavily, "searxng": searchSearXNG,

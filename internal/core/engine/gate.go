@@ -166,7 +166,8 @@ func (e *Engine) ExecuteToolGate(
 		ctx = tools.WithFullAccess(ctx, true)
 	}
 	decision, reason, provenance := e.policy.EvaluateModeDetailed(effectiveMode, sessionID, tc.Name, effectiveRisk, tc.Arguments, skipConfirm)
-	if decision == security.DecisionAllow && effectiveMode != "yolo" && state.Tainted() && !skipConfirm && !e.policy.HasSessionGrant(sessionID, tc.Name, tc.Arguments) && !isReadOnlyBrowserAction(tc.Name, tc.Arguments) && !isApprovedReadOnlyWebFetchRetry(tc.Name, tc.Arguments, state) {
+	searchRead := tc.Name == "web_fetch" && effectiveMode == "auto" && !readOnly && !e.cfg.Permissions.AllowPrivateNet && state.matchesSearchLinks(tc.Arguments)
+	if decision == security.DecisionAllow && !searchRead && effectiveMode != "yolo" && state.Tainted() && !skipConfirm && !e.policy.HasSessionGrant(sessionID, tc.Name, tc.Arguments) && !isReadOnlyBrowserAction(tc.Name, tc.Arguments) && !isApprovedReadOnlyWebFetchRetry(tc.Name, tc.Arguments, state) {
 		egress := false
 		if et, ok := tool.(tools.EgressTool); ok {
 			egress = et.Egress()
@@ -295,7 +296,7 @@ func (e *Engine) ExecuteToolGate(
 		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "prompt_allow", effectiveRisk, cmp.Or(dec.Reason, "approved by user"), tc.Arguments, provDetails)
 
 	case security.DecisionAllow:
-		if tc.Name == "web_fetch" {
+		if tc.Name == "web_fetch" && !searchRead {
 			state.RecordApprovedFetchURLs(extractFetchURLs(tc.Arguments))
 		}
 		e.recordAudit(ctx, sessionID, turnID, "permission", tc.Name, "allow", effectiveRisk, reason, tc.Arguments, provDetails)
@@ -353,6 +354,9 @@ func (e *Engine) ExecuteToolGate(
 		scanCtx, cancelScan := context.WithTimeout(ctx, 10*time.Second)
 		baseline, scanErr = e.shellImages(scanCtx, sessionID, effectiveMode)
 		cancelScan()
+	}
+	if tc.Name == "web_search" && state != nil && effectiveMode == "auto" {
+		ctx = tools.WithSearchLinkRecorder(ctx, state.recordSearchLink)
 	}
 	var out tools.Output
 	var execErr error

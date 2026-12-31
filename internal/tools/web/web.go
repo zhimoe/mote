@@ -298,6 +298,7 @@ func searchTavily(ctx context.Context, client *http.Client, apiKey, q string, li
 	}
 	var b strings.Builder
 	for i, r := range parsed.Results {
+		tools.RecordSearchLink(ctx, r.URL)
 		fmt.Fprintf(&b, "%d. %s\n   %s\n   %s\n\n", i+1, r.Title, r.URL, r.Content)
 	}
 	return b.String(), nil
@@ -335,6 +336,7 @@ func searchBrave(ctx context.Context, client *http.Client, apiKey, q string, lim
 	}
 	var b strings.Builder
 	for i, r := range parsed.Web.Results {
+		tools.RecordSearchLink(ctx, r.URL)
 		fmt.Fprintf(&b, "%d. %s\n   %s\n   %s\n\n", i+1, r.Title, r.URL, r.Description)
 	}
 	return b.String(), nil
@@ -372,12 +374,14 @@ func searchSearXNG(ctx context.Context, client *http.Client, baseURL, q string, 
 		if i >= limit {
 			break
 		}
+		tools.RecordSearchLink(ctx, r.URL)
 		fmt.Fprintf(&b, "%d. %s\n   %s\n   %s\n\n", i+1, r.Title, r.URL, r.Content)
 	}
 	return b.String(), nil
 }
 
-var ddgLinkRe = regexp.MustCompile(`<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>`)
+var ddgLinkRe = regexp.MustCompile(`(?is)<a\b[^>]*\sclass="result__a"[^>]*>(.*?)</a>`)
+var ddgHrefRe = regexp.MustCompile(`(?i)\shref="([^"]+)"`)
 
 func searchDuckDuckGo(ctx context.Context, client *http.Client, q string, limit int) (string, error) {
 	u := "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(q)
@@ -400,8 +404,20 @@ func searchDuckDuckGo(ctx context.Context, client *http.Client, q string, limit 
 	}
 	var b strings.Builder
 	for i, m := range matches {
-		title := htmlToText([]byte(m[2]))
-		fmt.Fprintf(&b, "%d. %s\n   %s\n\n", i+1, strings.TrimSpace(title), m[1])
+		tag, _, _ := strings.Cut(m[0], ">")
+		href := ddgHrefRe.FindStringSubmatch(tag)
+		if len(href) < 2 {
+			continue
+		}
+		title := htmlToText([]byte(m[1]))
+		link := html.UnescapeString(href[1])
+		if u, err := url.Parse(link); err == nil && u.Host == "duckduckgo.com" && u.Path == "/l/" {
+			if dest := u.Query().Get("uddg"); dest != "" {
+				link = dest
+			}
+		}
+		tools.RecordSearchLink(ctx, link)
+		fmt.Fprintf(&b, "%d. %s\n   %s\n\n", i+1, strings.TrimSpace(title), link)
 	}
 	return b.String(), nil
 }

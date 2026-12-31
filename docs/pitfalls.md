@@ -18,6 +18,7 @@
 - **外网域名规则与重定向**：`web.allowed_domains` / `denied_domains` 必须在初始请求、DNS 拨号前和每次重定向时校验，并拒绝 URL 内嵌凭据；`browser` 仅配 `denied_domains` 时只校验 `open` 初始 URL，配置 `allowed_domains` 才会向 `agent-browser` 传 `--allowed-domains`。
 - **污点（Taint）审批精细规则**：
   - 不可信输出进入轮次后，`auto` 模式下外发/变更型外部工具与具网络出口或敏感环境变量访问的 Shell 需重审；沙箱内纯本地校验命令（如 `go test`/`pytest`）或 `sandbox.no_network=true` 的非敏感本地命令不阻塞。
+  - `auto` 且未开启私网访问时，本轮内置搜索返回的 HTTPS 原链接（无查询串、片段、凭据或显式端口）可免污点重审。所有候选必须命中，显式策略和网络检查仍生效。链接不授予整站权限。
   - `web_fetch` 与 `browser(action="open")` 会话持续授权均按 **origin**（scheme+host+port）作用域隔离，放行同源后自动排空同源排队审批，跨到新 origin 仍重审。
   - `web_search` 与 `browser` 只读观察动作（`snapshot`/`get_text`/`diff`/`tabs`/`console`/`network`/`screenshot`）**免重复弹窗**，但输出仍包裹 `<untrusted-data>`（并转义内部闭合标签）且**维持轮次污点标记**。
   - 显式 `ReadOnlyHint=true` 且 `require_confirmation: false` 的 MCP 工具不追加 taint 审批，但同样维持污点包裹。

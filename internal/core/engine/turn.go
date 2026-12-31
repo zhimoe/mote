@@ -68,6 +68,7 @@ type TurnState struct {
 	tainted           atomic.Bool
 	approvalWaitMS    atomic.Int64
 	mu                sync.Mutex
+	searchLinks       map[string]bool
 	approvedFetchURLs map[string]bool
 	seenScopedRules   map[string]bool
 	nestedTools       []protocol.ToolTrace
@@ -139,6 +140,51 @@ func (s *TurnState) MarkTainted() {
 
 // Tainted reports whether untrusted tool output has entered this turn.
 func (s *TurnState) Tainted() bool { return s != nil && s.tainted.Load() }
+
+// Exact result links never grant access to the rest of the origin.
+// DNS and redirect checks remain the responsibility of the fetcher.
+func (s *TurnState) recordSearchLink(raw string) {
+	if len(raw) > 2048 || !strings.HasPrefix(raw, "https://") || strings.ContainsAny(raw, "?#@\\") {
+		return
+	}
+	host, _, _ := strings.Cut(raw[8:], "/")
+	if !strings.Contains(host, ".") || strings.Contains(host, ":") {
+		return
+	}
+	if _, ok := security.WebFetchOrigin(raw); !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.searchLinks == nil {
+		s.searchLinks = make(map[string]bool)
+	}
+	if len(s.searchLinks) < 256 {
+		s.searchLinks[raw] = true
+	}
+}
+
+func (s *TurnState) matchesSearchLinks(args map[string]any) bool {
+	if s == nil {
+		return false
+	}
+	for k := range args {
+		switch k {
+		case "url", "urls", "response_type", "select", "timeout_ms", "offset", "find", "max_chars":
+		default:
+			return false
+		}
+	}
+	urls := extractFetchURLs(args)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, u := range urls {
+		if !s.searchLinks[u] {
+			return false
+		}
+	}
+	return len(urls) > 0
+}
 
 // RecordApprovedFetchURLs remembers canonical HTTP(S) origins already approved
 // for read-only web_fetch in this turn so follow-up fetches to the same origin

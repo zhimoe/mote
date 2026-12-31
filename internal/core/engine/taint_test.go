@@ -390,7 +390,9 @@ func TestWebSearchSkipsTaintReapprovalWhileKeepingTaint(t *testing.T) {
 		Parallel:  true,
 		IsTainted: true,
 		IsEgress:  false,
-		ExecuteFn: func(_ context.Context, args map[string]any) (string, error) {
+		ExecuteFn: func(ctx context.Context, args map[string]any) (string, error) {
+			tools.RecordSearchLink(ctx, "https://example.com/docs")
+			tools.RecordSearchLink(ctx, "https://example.com/docs?q=x")
 			q, _ := args["query"].(string)
 			return "results for " + q, nil
 		},
@@ -426,6 +428,17 @@ func TestWebSearchSkipsTaintReapprovalWhileKeepingTaint(t *testing.T) {
 		t.Fatalf("follow-up web_search should not trigger taint_reapproval: %+v", r2)
 	}
 
+	fetch := func(args map[string]any) bool {
+		r, _ := e.ExecuteToolGate(ctx, "taint-search", "turn-1", protocol.ToolCall{ID: "fetch", Name: "web_fetch", Arguments: args}, false, nil, nil)
+		return !r.IsError
+	}
+	const link = "https://example.com/docs"
+	if !fetch(map[string]any{"url": link}) || !state.Tainted() {
+		t.Fatal("exact search result should remain tainted and readable")
+	}
+	if fetch(map[string]any{"urls": []any{link, link + "?q=x"}}) {
+		t.Fatal("mixed targets require approval")
+	}
 	// 3. Subsequent web_fetch to a new URL MUST still require taint_reapproval.
 	r3, _ := e.ExecuteToolGate(ctx, "taint-search", "turn-1", protocol.ToolCall{
 		ID: "3", Name: "web_fetch", Arguments: map[string]any{"url": "https://example.com"},
